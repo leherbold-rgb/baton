@@ -131,6 +131,17 @@ n1="$(grep -c -- '--auto' "$LEO/.baton/baton.log")"
 check "doesn't re-fire while still above" [ "$(grep -c -- '--auto' "$LEO/.baton/baton.log")" = "$n1" ]
 check "remote meta records usage" bash -c "git --git-dir='$T/remote.git' cat-file blob refs/baton/leo/session:meta.json | grep -q context-96"
 
+echo "efficiency: deltas, no project-repo bloat, capped backups"
+blob="$(git --git-dir="$T/remote.git" rev-parse refs/baton/leo/session:session.jsonl)"
+check "conversation blob is not in leo's project .git" bash -c "! git -C '$LR' cat-file -e $blob 2>/dev/null"
+check "it lives in the side store" bash -c "ls -d '$LEO/.baton/stores/'*.git >/dev/null"
+check "repeat pushes are chained (delta upload)" git --git-dir="$T/remote.git" cat-file -e "refs/baton/leo/session^"
+echo '{"type":"user","cwd":"'"$LR_REAL"'","sessionId":"'"$SID"'","message":{"role":"user","content":"one more line"}}' >> "$PD/$SID.jsonl"
+out="$(cd "$LR" && asleo "$BATON" push 2>&1)"
+check "push reports only the new part was sent" grep -q "only what's new" <<<"$out"
+for i in $(seq 1 12); do (cd "$LR" && asleo "$BATON" snapshot --reason "cap$i" >/dev/null); done
+check "only the newest 3 snapshots per session are kept" [ "$(ls -d "$LEO/.baton/backups/$(ls "$LEO/.baton/backups" | grep '^sunbreak' | head -1)/"[0-9]*-11111111 | wc -l)" -le 3 ]
+
 echo "install / uninstall keep existing settings"
 mkdir -p "$LEO/.claude"
 echo '{"statusLine":{"type":"command","command":"echo mine"},"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"other-tool hook"}]}]}}' > "$LEO/.claude/settings.json"
@@ -212,10 +223,10 @@ check "ignored .env not carried" [ ! -e "$R/.env" ]
 echo "hung git: conversation still backed up, statusline shows the error"
 mkdir -p "$T/fakebin"; REALGIT="$(command -v git)"
 printf '#!/bin/bash\n[ "$1" = add ] && sleep 5\nexec "%s" "$@"\n' "$REALGIT" > "$T/fakebin/git"; chmod +x "$T/fakebin/git"
-nb=$(ls -d "$LEO/.baton/backups/"*/[0-9]* | wc -l)
+nb="$(ls -td "$LEO/.baton/backups/"*/[0-9]* | head -1)"; sleep 1
 if (cd "$LR" && PATH="$T/fakebin:$PATH" BATON_GIT_TIMEOUT=1 asleo "$BATON" push >/dev/null 2>"$T/err"); then fail "hung git should fail"; fi
 check "error points at doctor --fix" grep -q "doctor --fix" "$T/err"
-check "a new local backup was still written" [ "$(ls -d "$LEO/.baton/backups/"*/[0-9]* | wc -l)" -gt "$nb" ]
+check "a new local backup was still written" [ "$(ls -td "$LEO/.baton/backups/"*/[0-9]* | head -1)" != "$nb" ]
 line="$(SJ 50 50 | asleo "$BATON" statusline)"
 check "statusline flags the failure" grep -q "baton doctor" <<<"$line"
 

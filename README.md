@@ -34,13 +34,21 @@ they're done, they hand it back the same way.
 
 ## Install
 
-One line, for both of you:
+**From inside Claude Code** (terminal or VS Code), as a plugin:
+
+```
+/plugin marketplace add leherbold-rgb/baton
+/plugin install baton@baton
+/baton:setup --partner leo
+```
+
+**Or from any terminal**, in one line (in Claude Code, type `!` first to run it as a shell command):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh | bash
 ```
 
-That's the whole setup. It installs `baton` to `~/.baton/app`, links it into `~/.local/bin`, and
+Either way, that's the whole setup. It installs `baton` to `~/.baton/app`, links it into `~/.local/bin`, and
 runs `baton setup`, which:
 
 - takes your name from your GitHub login (or `--name`),
@@ -122,14 +130,34 @@ compares the files on disk with the last commit, treats files that are still off
 unchanged, and tells you it did so. Nothing in the iCloud copy's files or branches is changed.
 It's safe to re-run, and you can delete the old folder when you're happy.
 
+## What a handoff costs
+
+The auto-handoff can fire every day, so it's built to stay small. Measured on a real
+333-message session, about 3 MB of transcript:
+
+| | first handoff of a session | every handoff after that |
+|---|---|---|
+| time | under 1 s | about 0.7 s |
+| upload | ~0.7 MB (whole conversation, compressed) | only what's new since the last one (~40–60 KB per 200–300 KB of new conversation) |
+| your project's `.git` | +0 (conversations never go there) | +0 |
+| side store `~/.baton/stores/` | ~1 MB | stays ~1–2 MB (repacks itself in ~0.2 s) |
+| local backups | one compressed copy | newest 3 per session, 10 per repo, 200 MB cap |
+
+How it stays small: each push is chained onto the previous one for the same session, so git sends
+a delta rather than the whole transcript. A chain restarts after 30 versions, or when you start a
+new session, and old versions become garbage that git collects. Code snapshots contain only your
+changed files.
+
 ## How it works
 
-- **Push.** The conversation is gzipped, redacted and saved to `~/.baton/backups/` *first*. That
-  step needs no git, so you always get a backup. Then the working tree is committed into a
-  dangling WIP commit through a temporary index. baton pushes it to `baton/<you>`, and pushes the
-  session bundle (transcript, side files, brief, metadata) to `refs/baton/<you>/session`. If the
-  remote refuses custom refs, it uses the branch `baton/<you>-session` instead.
-- **Pull.** Fetches those refs. Stashes your dirty tree if there is one. Refuses to clobber local
+- **Push.** The conversation is redacted and saved to `~/.baton/backups/` *first*. That step
+  needs no git, so you always get a backup. Then the working tree is committed into a dangling
+  WIP commit through a temporary index, and pushed to `baton/<you>`. The session bundle
+  (transcript, side files, brief, metadata) is built in a small side repo,
+  `~/.baton/stores/<repo>.git`, chained onto your last bundle, and pushed to
+  `refs/baton/<you>/session`. If the remote refuses custom refs, it uses the branch
+  `baton/<you>-session` instead.
+- **Pull.** Fetches the code into your repo and the session bundle into your side store. Stashes your dirty tree if there is one. Refuses to clobber local
   commits unless you pass `--force`, which keeps a `baton-backup/*` branch. Checks out their
   branch, lays their changes on top unstaged, and writes the conversation into your
   `~/.claude/projects/<your clone>/`.
@@ -152,7 +180,8 @@ It's safe to re-run, and you can delete the old folder when you're happy.
 
 ```bash
 python3 tests/test_units.py      # helpers: redaction, path rewriting, iCloud detection
-tests/e2e.sh                     # two fake machines + one bare remote, 85 checks
+tests/e2e.sh                     # two fake machines + one bare remote, 90 checks
+claude plugin validate --strict .   # plugin + marketplace manifests
 ```
 
 MIT licensed.

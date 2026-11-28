@@ -1,0 +1,17 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "baton",
+  "description": "Hand a live Claude Code session (conversation + uncommitted code) to a teammate and back.",
+  "owner": {
+    "name": "Leo Herbold"
+  },
+  "plugins": [
+    {
+      "name": "baton",
+      "description": "Hand a live Claude Code session (conversation + uncommitted code) to a teammate and back. Auto-handoff at 95% usage, iCloud-proof.",
+      "source": "./",
+      "category": "productivity",
+      "homepage": "https://github.com/leherbold-rgb/baton"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "name": "baton",
+  "description": "Hand a live Claude Code session (conversation + uncommitted code) to a teammate and back. Auto-handoff at 95% usage, iCloud-proof.",
+  "version": "0.3.0",
+  "author": {
+    "name": "Leo Herbold"
+  },
+  "homepage": "https://github.com/leherbold-rgb/baton",
+  "repository": "https://github.com/leherbold-rgb/baton",
+  "license": "MIT",
+  "keywords": ["handoff", "pair", "session", "resume", "collaboration", "usage-limits"]
+}

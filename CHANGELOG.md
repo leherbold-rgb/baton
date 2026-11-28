@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.0
+
+- **Install from inside Claude Code.** The repo is now a plugin marketplace:
+  `/plugin marketplace add leherbold-rgb/baton`, `/plugin install baton@baton`, then
+  `/baton:setup`.
+- **Daily handoffs stay small.** Bundles are chained per session, so each push uploads only the
+  new part of the conversation. In a test, a 200 KB addition went from 712 KB to 38 KB on the
+  wire.
+- Conversations live in a self-repacking side store (`~/.baton/stores/`) and never touch the
+  project's `.git`. Before, every push left a full copy there.
+- Transcripts are stored uncompressed in git, so deltas work; git compresses them anyway.
+  Subagent files are stored individually, so unchanged ones are never re-sent.
+- Local backups keep the newest 3 per session and 10 per repo, under a 200 MB cap (was 30 full
+  copies per repo).
+- `baton setup` run non-interactively (for example by Claude) only reports iCloud repos, and never
+  moves them unasked.
+- Reads handoffs made by 0.2.
+
 ## 0.2.0
 
 - **`baton doctor [--fix]`** finds repos that iCloud "Optimize Mac Storage" has offloaded. git

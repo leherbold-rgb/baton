@@ -31,7 +31,7 @@ import threading
 import time
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 REPO_SLUG = "leherbold-rgb/baton"
 INSTALL_URL = "https://raw.githubusercontent.com/%s/main/install.sh" % REPO_SLUG
 HOME = Path.home()
@@ -41,6 +41,7 @@ SELF = Path(__file__).resolve()
 GIT_TIMEOUT = int(os.environ.get("BATON_GIT_TIMEOUT", "60"))
 NET_TIMEOUT = int(os.environ.get("BATON_NET_TIMEOUT", "180"))
 SF_DATALESS = 0x40000000   # macOS: file content lives only in iCloud
+CHAIN_MAX = 30             # bundle versions chained per session before starting fresh
 
 DEFAULTS = {
     "name": None,              # who you are in handoffs ("leo")
@@ -51,7 +52,8 @@ DEFAULTS = {
     "auto_action": "push",     # push | snapshot (local only) | off
     "redact": True,            # scrub API keys/tokens from transcripts before they leave
     "exclude_untracked": [".env", ".env.*", "*.pem", "*.key", "*.p12", "id_rsa*", "*.keystore", "*.jks"],
-    "keep_backups": 30,
+    "keep_backups": 10,          # local snapshots kept per repo
+    "max_backup_mb": 200,        # hard cap for all local snapshots together
     "chain_statusline": None,  # your previous statusline command, rendered before baton's segment
     "allow_public": False,
     "session_ref_mode": "hidden",  # hidden (refs/baton/*) | branch (refs/heads/baton/*-session)
@@ -182,6 +184,13 @@ def short(sha):
     return (sha or "")[:8]
 
 
+def human(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return ("%d %s" if unit == "B" else "%.1f %s") % (n, unit)
+        n /= 1024.0
+
+
 def ago(ts):
     s = int(time.time() - ts)
     if s < 90:
@@ -246,7 +255,10 @@ def load_config():
     cfg = dict(DEFAULTS)
     f = BATON_HOME / "config.json"
     if f.exists():
-        cfg.update(json.loads(f.read_text()))
+        saved = json.loads(f.read_text())
+        if saved.get("keep_backups") == 30:      # v0.1/v0.2.0 wrote the old default explicitly
+            saved.pop("keep_backups")
+        cfg.update(saved)
     if not cfg["name"]:
         cfg["name"] = slug(os.environ.get("USER") or "me")
     return cfg
@@ -254,7 +266,7 @@ def load_config():
 
 def save_config(cfg):
     BATON_HOME.mkdir(parents=True, exist_ok=True)
-    out = {k: v for k, v in cfg.items() if k in DEFAULTS}
+    out = {k: v for k, v in cfg.items() if k in DEFAULTS and (v != DEFAULTS[k] or k in ("name", "partner"))}
     (BATON_HOME / "config.json").write_text(json.dumps(out, indent=2) + "\n")
 
 
@@ -716,29 +728,40 @@ def check_visibility(root, cfg):
 # --------------------------------------------------------------------------- bundle
 
 def bundle_session(transcript, cfg):
-    """Transcript + side files, redacted. Needs no git, so it always works."""
-    files, redactions = {}, 0
+    """Transcript + side files (subagents, big tool results), redacted. Needs no git."""
+    redactions = 0
     raw = transcript.read_text(encoding="utf-8", errors="replace")
     if cfg["redact"]:
         raw, redactions = redact(raw)
-    files["session.jsonl.gz"] = gzip.compress(raw.encode("utf-8"), mtime=0)
-    extra = transcript.with_suffix("")      # <session-id>/  (subagents, large tool results)
+    extras = {}
+    extra = transcript.with_suffix("")      # <session-id>/
     if extra.is_dir():
+        for f in sorted(extra.rglob("*")):
+            if not f.is_file() or f.stat().st_size > 25 * 1024 * 1024:
+                continue
+            data = f.read_bytes()
+            if cfg["redact"] and f.suffix in (".jsonl", ".json", ".txt", ".md", ".log", ""):
+                t, n = redact(data.decode("utf-8", "replace"))
+                redactions += n
+                data = t.encode("utf-8")
+            extras[str(f.relative_to(extra))] = data
+    return raw, extras, redactions
+
+
+def local_files(raw, extras, brief):
+    """Compact files for the local, git-free backup."""
+    files = {"session.jsonl.gz": gzip.compress(raw.encode("utf-8"), mtime=0)}
+    if extras:
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-            for f in sorted(extra.rglob("*")):
-                if not f.is_file() or f.stat().st_size > 25 * 1024 * 1024:
-                    continue
-                data = f.read_bytes()
-                if cfg["redact"] and f.suffix in (".jsonl", ".json", ".txt", ".md", ".log", ""):
-                    t, n = redact(data.decode("utf-8", "replace"))
-                    redactions += n
-                    data = t.encode("utf-8")
-                ti = tarfile.TarInfo(str(f.relative_to(extra)))
-                ti.size, ti.mtime = len(data), int(f.stat().st_mtime)
+            for rel, data in sorted(extras.items()):
+                ti = tarfile.TarInfo(rel)
+                ti.size = len(data)
                 tar.addfile(ti, io.BytesIO(data))
         files["session-extra.tar.gz"] = buf.getvalue()
-    return files, redactions, len(raw)
+    if brief:
+        files["HANDOFF.md"] = brief.encode("utf-8")
+    return files
 
 
 def make_meta(root, transcript, cfg, code, brief, reason, usage, to, redactions, nbytes, error=None):
@@ -775,34 +798,160 @@ def save_local(key, stamp, files, keep):
     for name, data in files.items():
         (d / name).write_bytes(data)
     snaps = sorted([p for p in base.iterdir() if p.is_dir() and p.name[:1].isdigit()])
-    for old in snaps[:-keep] if keep and len(snaps) > keep else []:
-        shutil.rmtree(str(old), ignore_errors=True)
+    # Transcripts only grow, so a newer snapshot of a session contains the older ones: 3 per session is plenty.
+    by_session = {}
+    for p in snaps:
+        by_session.setdefault(p.name.rsplit("-", 1)[-1], []).append(p)
+    doomed = [p for group in by_session.values() for p in group[:-3]]
+    rest = [p for p in snaps if p not in doomed]
+    doomed += rest[:-keep] if keep and len(rest) > keep else []
+    for old in doomed:
+        if old != d:
+            shutil.rmtree(str(old), ignore_errors=True)
     return d
 
 
-def write_bundle_commit(root, files, message):
-    entries = []
+def dir_size(p):
+    return sum(f.stat().st_size for f in Path(p).rglob("*") if f.is_file())
+
+
+def enforce_backup_cap(cfg, keep_dir=None):
+    """Delete the oldest local snapshots until all of them fit in max_backup_mb."""
+    root = BATON_HOME / "backups"
+    if not root.exists():
+        return
+    cap = int(cfg.get("max_backup_mb") or 0) * 1024 * 1024
+    for rep_dir in root.glob("*/replaced"):           # transcripts replaced by a pull: keep 5
+        olds = sorted(rep_dir.glob("*.jsonl"))
+        for f in olds[:-5]:
+            f.unlink()
+    if not cap:
+        return
+    snaps = sorted((p for p in root.glob("*/[0-9]*") if p.is_dir()), key=lambda p: p.stat().st_mtime)
+    sizes = {p: dir_size(p) for p in snaps}
+    total = sum(sizes.values()) + sum(dir_size(r) for r in root.glob("*/replaced"))
+    for p in snaps:
+        if total <= cap:
+            break
+        if keep_dir and p.resolve() == Path(keep_dir).resolve():
+            continue
+        shutil.rmtree(str(p), ignore_errors=True)
+        total -= sizes[p]
+
+
+# Session bundles live in a small side repo per project (~/.baton/stores/<repo>.git) whose
+# alternates point at the project's objects. So:
+#   * they never bloat the project's own .git, and are garbage-collected on their own;
+#   * each bundle is chained onto the previous one for the same session, so git sends only
+#     the new part of the conversation (a delta), not the whole transcript every time.
+
+def common_objects(root):
+    d = Path(git("rev-parse", "--git-common-dir", cwd=root))
+    return ((Path(root) / d) if not d.is_absolute() else d).resolve() / "objects"
+
+
+def store_for(root):
+    s = BATON_HOME / "stores" / (project_key(root) + ".git")
+    if not (s / "HEAD").exists():
+        s.parent.mkdir(parents=True, exist_ok=True)
+        git("init", "-q", "--bare", str(s))
+    alt = s / "objects" / "info" / "alternates"
+    want = str(common_objects(root)) + "\n"
+    if not alt.exists() or alt.read_text() != want:
+        alt.parent.mkdir(parents=True, exist_ok=True)
+        alt.write_text(want)
+    return s
+
+
+def sgit(store, *args, **kw):
+    return git("--git-dir=%s" % store, *args, **kw)
+
+
+def net_args(root):
+    """The project's repo-local auth/url settings, so the store talks to the remote the same way."""
+    p = _run_git(["config", "--local", "--get-regexp", r"^(credential|http|url)\."], root, None, None, None, True)
+    out = []
+    for line in p.stdout.splitlines():
+        k, _, v = line.partition(" ")
+        out += ["-c", "%s=%s" % (k, v)]
+    return out
+
+
+def mktree_nested(store, entries):
+    tree = {}
+    for path, sha in entries.items():
+        node, parts = tree, path.split("/")
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})
+        node[parts[-1]] = sha
+
+    def build(node):
+        lines = []
+        for name in sorted(node):
+            v = node[name]
+            if isinstance(v, dict):
+                lines.append("040000 tree %s\t%s" % (build(v), name))
+            else:
+                lines.append("100644 blob %s\t%s" % (v, name))
+        return sgit(store, "mktree", input="\n".join(lines) + "\n")
+    return build(tree)
+
+
+def write_bundle_commit(store, root, blobs, message, parent=None):
+    names = sorted(blobs)
     with tempfile.TemporaryDirectory() as td:
-        for name in sorted(files):
-            p = Path(td) / name
-            p.write_bytes(files[name])
-            entries.append("100644 blob %s\t%s" % (git("hash-object", "-w", str(p), cwd=root), name))
-    tree = git("mktree", cwd=root, input="\n".join(entries) + "\n")
-    return git("commit-tree", tree, "-m", message, cwd=root, env=git_env(root))
+        paths = []
+        for i, name in enumerate(names):
+            fp = Path(td) / str(i)
+            fp.write_bytes(blobs[name])
+            paths.append(str(fp))
+        shas = sgit(store, "hash-object", "-w", "--stdin-paths", input="\n".join(paths) + "\n").split()
+    tree = mktree_nested(store, dict(zip(names, shas)))
+    args = ["commit-tree", tree, "-m", message] + (["-p", parent] if parent else [])
+    return sgit(store, *args, env=git_env(root))
+
+
+def chain_file(store):
+    return Path(store) / "baton-chain.json"
+
+
+def chain_parent(store, sid):
+    try:
+        ch = json.loads(chain_file(store).read_text())
+    except (OSError, ValueError):
+        return None, 0, 0
+    tip = ch.get("tip")
+    if (tip and ch.get("sid") == sid and ch.get("len", 0) < CHAIN_MAX
+            and git_ok("--git-dir=%s" % store, "cat-file", "-e", tip + "^{commit}")):
+        return tip, ch["len"], ch.get("bytes", 0)
+    return None, 0, 0
+
+
+def record_chain(store, sid, tip, length, nbytes):
+    sgit(store, "update-ref", "refs/mine/session", tip)
+    chain_file(store).write_text(json.dumps({"sid": sid, "tip": tip, "len": length, "bytes": nbytes}))
+
+
+def maybe_gc(store):
+    p = _run_git(["--git-dir=%s" % store, "count-objects"], None, None, None, None, True)
+    m = re.match(r"(\d+) objects, (\d+) kilobytes", p.stdout or "")
+    if m and (int(m.group(1)) > 40 or int(m.group(2)) > 1500):    # repacking takes ~0.2s; versions become deltas
+        _run_git(["--git-dir=%s" % store, "gc", "-q", "--prune=now"], None, None, None, 300, True)
 
 
 def session_ref(name, mode):
     return "refs/heads/baton/%s-session" % name if mode == "branch" else "refs/baton/%s/session" % name
 
 
-def push_handoff(root, cfg, wip, bundle):
+def push_handoff(store, root, cfg, wip, bundle):
     """Push code + session. Falls back to a plain branch if the remote refuses custom refs."""
     mode = cfg.get("session_ref_mode", "hidden")
+    url = remote_url(root, cfg["remote"])
     for attempt in (mode, "branch"):
         try:
-            git("push", "-q", "--no-verify", cfg["remote"],
-                "+%s:refs/heads/baton/%s" % (wip, cfg["name"]),
-                "+%s:%s" % (bundle, session_ref(cfg["name"], attempt)), cwd=root, timeout=NET_TIMEOUT)
+            sgit(store, *net_args(root), "push", "-q", "--no-verify", url,
+                 "+%s:refs/heads/baton/%s" % (wip, cfg["name"]),
+                 "+%s:%s" % (bundle, session_ref(cfg["name"], attempt)), timeout=NET_TIMEOUT)
             if attempt != mode:
                 cfg["session_ref_mode"] = attempt
                 save_config(cfg)
@@ -920,11 +1069,12 @@ def cmd_push(args, push=True):
 
     with Lock(sid):
         # 1. Conversation backup first: needs no git, so it survives a broken/iCloud repo.
-        files, redactions, nbytes = bundle_session(transcript, cfg)
-        if brief:
-            files["HANDOFF.md"] = brief.encode("utf-8")
-        stamp = now_stamp() + "-" + slug(reason)
+        raw, extras, redactions = bundle_session(transcript, cfg)
+        nbytes = len(raw)
+        files = local_files(raw, extras, brief)
+        stamp = "%s-%s-%s" % (now_stamp(), slug(reason), short(sid))
         local = save_local(project_key(root or cwd), stamp, files, cfg["keep_backups"])
+        enforce_backup_cap(cfg, keep_dir=local)
 
         # 2. Code snapshot.
         code, error = None, None
@@ -934,8 +1084,8 @@ def cmd_push(args, push=True):
             except GitStuck as e:
                 error = str(e)
         meta = make_meta(root, transcript, cfg, code, brief, reason, usage, to, redactions, nbytes, error)
-        files["meta.json"] = (json.dumps(meta, indent=2) + "\n").encode("utf-8")
-        (local / "meta.json").write_bytes(files["meta.json"])
+        meta_bytes = (json.dumps(meta, indent=2) + "\n").encode("utf-8")
+        (local / "meta.json").write_bytes(meta_bytes)
         if error:
             st = load_state(sid)
             st.update({"last_backup": time.time(), "last_error": time.time(), "error": error})
@@ -952,15 +1102,25 @@ def cmd_push(args, push=True):
             say("baton: nothing changed since the last handoff, skipping push.")
             push = False
 
-        pushed = None
+        pushed, sent = None, None
         if push and not root:
             say("baton: %s isn't a git repo, so this is a local backup only." % cwd, err=True)
         if push and root:
             try:
                 check_visibility(root, cfg)
                 msg = "baton: %s -> %s | %s | %s" % (cfg["name"], to or "?", meta["session"]["title"] or sid, reason)
-                bundle = write_bundle_commit(root, files, msg)
-                pushed = push_handoff(root, cfg, code["wip"], bundle)
+                store = store_for(root)
+                parent, length, prev_bytes = chain_parent(store, sid)
+                blobs = {"meta.json": meta_bytes, "session.jsonl": raw.encode("utf-8")}
+                if brief:
+                    blobs["HANDOFF.md"] = brief.encode("utf-8")
+                for rel, data in extras.items():
+                    blobs["extra/" + rel] = data
+                bundle = write_bundle_commit(store, root, blobs, msg, parent)
+                pushed = push_handoff(store, root, cfg, code["wip"], bundle)
+                record_chain(store, sid, bundle, length + 1, nbytes)
+                sent = max(nbytes - prev_bytes, 0) if parent else nbytes
+                maybe_gc(store)
             except BatonError as e:
                 st = load_state(sid)
                 st.update({"last_backup": time.time(), "last_error": time.time(), "error": str(e)})
@@ -985,6 +1145,9 @@ def cmd_push(args, push=True):
                                          " -> %s/baton/%s" % (cfg["remote"], cfg["name"]) if pushed else ""))
         if code["skipped"]:
             say("  skipped  %s  (secret-looking untracked files stay on this machine)" % ", ".join(code["skipped"]))
+    if pushed:
+        say("  sent     %s of conversation%s" % (human(sent), " (only what's new since the last handoff; git compresses it further)"
+                                                 if sent < nbytes else ""))
     say("  backup   %s" % local)
     if pushed:
         say("  next     %s runs:  baton pull" % (to or "your teammate"))
@@ -1000,26 +1163,36 @@ def cmd_snapshot(args):
 # --------------------------------------------------------------------------- pull
 
 def fetch_handoffs(root, cfg):
+    """Code snapshots go into the project repo; session bundles into the side store."""
     r = cfg["remote"]
-    git("fetch", "-q", "--no-tags", r,
-        "+refs/baton/*:refs/baton-remote/*",
-        "+refs/heads/baton/*:refs/remotes/%s/baton/*" % r, cwd=root, timeout=NET_TIMEOUT)
+    url = remote_url(root, r)
+    if not url:
+        die("no git remote '%s' in %s." % (r, root))
+    code_spec = "+refs/heads/baton/*:refs/remotes/%s/baton/*" % r
+    try:
+        git("fetch", "-q", "--no-tags", r, code_spec, "^refs/heads/baton/*-session", cwd=root, timeout=NET_TIMEOUT)
+    except GitStuck:
+        raise
+    except BatonError:      # git < 2.29 has no negative refspecs
+        git("fetch", "-q", "--no-tags", r, code_spec, cwd=root, timeout=NET_TIMEOUT)
+    store = store_for(root)
+    sgit(store, *net_args(root), "fetch", "-q", "--no-tags", url, "+refs/baton/*:refs/baton-remote/*",
+         "+refs/heads/baton/*-session:refs/baton-branch/*-session", timeout=NET_TIMEOUT)
+    maybe_gc(store)
     out = {}
-    refs = git("for-each-ref", "--format=%(refname)", "refs/baton-remote/", "refs/remotes/%s/baton/" % r,
-               cwd=root).splitlines()
-    for ref in refs:
+    for ref in sgit(store, "for-each-ref", "--format=%(refname)", "refs/baton-remote/", "refs/baton-branch/").splitlines():
         m = (re.match(r"refs/baton-remote/([^/]+)/session$", ref)
-             or re.match(r"refs/remotes/%s/baton/(.+)-session$" % re.escape(r), ref))
+             or re.match(r"refs/baton-branch/(.+)-session$", ref))
         if not m:
             continue
         try:
-            meta = json.loads(git("cat-file", "blob", ref + ":meta.json", cwd=root))
+            meta = json.loads(sgit(store, "cat-file", "blob", ref + ":meta.json"))
         except (BatonError, ValueError):
             continue
         who = m.group(1)
         if who not in out or meta.get("created_ts", 0) > out[who][1].get("created_ts", 0):
             out[who] = (ref, meta)
-    return out
+    return store, out
 
 
 def pick_handoff(handoffs, cfg, who):
@@ -1076,8 +1249,12 @@ def restore_code(root, code, who, force):
     return note
 
 
-def import_session(root, ref, meta):
-    raw = gzip.decompress(git_bytes("cat-file", "blob", ref + ":session.jsonl.gz", cwd=root)).decode("utf-8")
+def import_session(root, store, ref, meta):
+    gd = "--git-dir=%s" % store
+    if git_ok(gd, "cat-file", "-e", ref + ":session.jsonl"):
+        raw = git_bytes(gd, "cat-file", "blob", ref + ":session.jsonl").decode("utf-8")
+    else:   # bundles from baton <= 0.2.0
+        raw = gzip.decompress(git_bytes(gd, "cat-file", "blob", ref + ":session.jsonl.gz")).decode("utf-8")
     src, s = meta["src"], meta["session"]
     rel = s.get("rel_cwd")
     dest_cwd = (root / rel).resolve() if rel not in (None, ".") else root
@@ -1088,8 +1265,14 @@ def import_session(root, ref, meta):
         inner = rewrite
         rewrite = lambda t: inner(cwd_rx.sub('"cwd":%s' % json.dumps(str(root)), t))  # noqa: E731
     extras = None
-    if git_ok("cat-file", "-e", ref + ":session-extra.tar.gz", cwd=root):
-        extras = read_tar(git_bytes("cat-file", "blob", ref + ":session-extra.tar.gz", cwd=root))
+    if git_ok(gd, "cat-file", "-e", ref + ":extra"):
+        extras = {}
+        for entry in sgit(store, "ls-tree", "-r", "-z", ref + ":extra").split("\0"):
+            if entry:
+                info, rel = entry.split("\t", 1)
+                extras[rel] = git_bytes(gd, "cat-file", "blob", info.split()[2])
+    elif git_ok(gd, "cat-file", "-e", ref + ":session-extra.tar.gz"):
+        extras = read_tar(git_bytes(gd, "cat-file", "blob", ref + ":session-extra.tar.gz"))
     target = install_transcript(raw, extras, dest_cwd, rewrite, s["id"], project_key(root))
     return s["id"], dest_cwd, target
 
@@ -1100,17 +1283,18 @@ def cmd_pull(args):
     root = repo_root(cwd)
     if not root:
         die("run `baton pull` inside your clone of the project repo.")
-    handoffs = fetch_handoffs(root, cfg)
+    store, handoffs = fetch_handoffs(root, cfg)
     who = pick_handoff(handoffs, cfg, args.frm)
     ref, meta = handoffs[who]
-    brief = git("cat-file", "blob", ref + ":HANDOFF.md", cwd=root) if meta.get("has_brief") else None
+    brief = sgit(store, "cat-file", "blob", ref + ":HANDOFF.md") if meta.get("has_brief") else None
 
     if args.info:
         say("baton ▸ waiting on %s's remote\n%s" % (cfg["remote"], describe(meta, brief)))
         return 0
 
     notes = restore_code(root, meta["code"], who, args.force) if meta.get("code") and not args.no_code else []
-    sid, dest_cwd, _ = import_session(root, ref, meta)
+    sid, dest_cwd, _ = import_session(root, store, ref, meta)
+    enforce_backup_cap(cfg)
 
     pend = BATON_HOME / "pending"
     pend.mkdir(parents=True, exist_ok=True)
@@ -1137,7 +1321,7 @@ def cmd_list(args):
     root = repo_root(Path(os.getcwd()))
     if not root:
         die("run inside a project repo.")
-    handoffs = fetch_handoffs(root, cfg)
+    _, handoffs = fetch_handoffs(root, cfg)
     if not handoffs:
         say("no handoffs on %s yet." % cfg["remote"])
     for who, (ref, meta) in sorted(handoffs.items(), key=lambda kv: -kv[1][1].get("created_ts", 0)):
@@ -1645,6 +1829,9 @@ def cmd_setup(args):
         for r, n in stuck:
             if args.no_fix:
                 break
+            if not args.yes and not tty():
+                say("    fix:  baton doctor --fix --path %s" % shlex.quote(str(r)))
+                continue
             if args.yes or confirm("\n  Move %s out of iCloud now (sessions + uncommitted work come along)?" % r.name):
                 say("")
                 try:
