@@ -111,6 +111,51 @@ class Hooks(unittest.TestCase):
         self.assertEqual(baton.session_ref("leo", "branch"), "refs/heads/baton/leo-session")
 
 
+class Cloud(unittest.TestCase):
+    def test_fire_url_shape(self):
+        ok = "https://api.anthropic.com/v1/claude_code/routines/trig_01ABCDEFGHJKLMNOPQRSTUVW/fire"
+        self.assertTrue(baton.FIRE_URL_RX.match(ok))
+        for bad in ("http://api.anthropic.com/v1/claude_code/routines/trig_1/fire",
+                    "https://evil.example/v1/claude_code/routines/trig_1/fire",
+                    "https://api.anthropic.com/v1/claude_code/routines/trig_1/fire?x=1"):
+            self.assertFalse(baton.FIRE_URL_RX.match(bad), bad)
+
+    def test_digest_keeps_conversation_drops_noise(self):
+        import json as j
+        rows = [
+            {"type": "user", "message": {"content": "please fix the parser"}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "Looking at it."},
+                                                           {"type": "tool_use", "name": "Bash",
+                                                            "input": {"command": "pytest -q tests/"}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "content": "HUGE OUTPUT"}]}},
+            {"type": "user", "message": {"content": "<system-reminder>noise</system-reminder>"}},
+            {"type": "assistant", "isSidechain": True, "message": {"content": "subagent chatter"}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "Fixed it."}]}},
+        ]
+        digest, n = baton.conversation_digest("\n".join(j.dumps(r) for r in rows))
+        self.assertIn("please fix the parser", digest)
+        self.assertIn("[Bash: pytest -q tests/]", digest)
+        self.assertIn("Fixed it.", digest)
+        for noise in ("HUGE OUTPUT", "noise", "subagent chatter"):
+            self.assertNotIn(noise, digest)
+        self.assertEqual(n, 2)          # USER, then CLAUDE (consecutive Claude turns merged)
+
+    def test_digest_respects_budget(self):
+        import json as j
+        raw = "\n".join(j.dumps({"type": "user" if i % 2 else "assistant",
+                                  "message": {"content": "x" * 1000}}) for i in range(200))
+        digest, n = baton.conversation_digest(raw, max_turns=40, max_chars=10000)
+        self.assertLessEqual(len(digest), 10000 + 40 * 20)
+        self.assertLessEqual(n, 40)
+
+    def test_wake_targets(self):
+        cfg = {"wake": {"sam": {"url": "u", "auto": True}, "alex": {"url": "u", "auto": False}}}
+        self.assertEqual(baton.wake_targets(cfg, "sam"), ["sam"])
+        self.assertEqual(sorted(baton.wake_targets(cfg, None)), ["alex", "sam"])
+        self.assertEqual(baton.wake_targets(cfg, None, auto_only=True), ["sam"])
+        self.assertEqual(baton.wake_targets(cfg, "nobody"), [])
+
+
 if __name__ == "__main__":
     sys.argv = [sys.argv[0], "-v"] + sys.argv[1:]
     unittest.main()

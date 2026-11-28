@@ -258,4 +258,71 @@ check "setup found the iCloud repo" grep -q "live in iCloud" <<<"$out"
 check "setup moved it to ~/code" [ -f "$NB/.claude/projects/$(ENC "$(cd "$NB" && pwd -P)/code/proj")/cccccccc-0000-0000-0000-00000000000c.jsonl" ]
 check "setup prints the invite line" grep -q "bash -s -- --partner newbie" <<<"$out"
 
+
+echo "cloud: register a teammate's routine and wake it"
+cat > "$T/mock.py" <<'PY'
+import http.server, json, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+        with open(sys.argv[2], "a") as f:
+            f.write(json.dumps({"path": self.path, "auth": self.headers.get("Authorization"),
+                                "beta": self.headers.get("anthropic-beta"), "body": body}) + "\n")
+        out = json.dumps({"type": "routine_fire", "claude_code_session_id": "session_x",
+                          "claude_code_session_url": "https://claude.ai/code/session_x"}).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(("127.0.0.1", 0), H)
+open(sys.argv[1], "w").write(str(s.server_address[1])); s.serve_forever()
+PY
+python3 "$T/mock.py" "$T/port" "$T/fires.jsonl" & MOCK=$!; disown $MOCK
+trap 'kill $MOCK 2>/dev/null; rm -rf "$T"' EXIT
+for _ in $(seq 1 50); do [ -s "$T/port" ] && break; sleep 0.1; done
+FIRE="http://127.0.0.1:$(cat "$T/port")/v1/claude_code/routines/trig_test/fire"
+if (echo tok | asleo "$BATON" cloud add eli --url "$FIRE" --token-stdin >/dev/null 2>&1); then fail "non-routine URL should be refused"; else ok "refuses a URL that isn't a routine fire URL"; fi
+echo "tok-123" | BATON_ALLOW_ANY_FIRE_URL=1 asleo "$BATON" cloud add eli --url "$FIRE" --token-stdin >/dev/null
+check "token is not in config.json" bash -c "! grep -q tok-123 '$LEO/.baton/config.json'"
+check "secrets file is owner-only" [ "$(stat -f %Lp "$LEO/.baton/secrets.json" 2>/dev/null || stat -c %a "$LEO/.baton/secrets.json")" = 600 ]
+out="$(cd "$LR" && asleo "$BATON" push --wake --note "finish the cron edge case" 2>&1)" || { echo "$out"; fail "push --wake failed"; }
+check "push --wake starts the cloud run" grep -q "woke     eli's cloud agent: https://claude.ai/code/session_x" <<<"$out"
+check "fire carries the bearer token" grep -q '"auth": "Bearer tok-123"' "$T/fires.jsonl"
+check "fire sends the routine beta header" grep -q 'experimental-cc-routine' "$T/fires.jsonl"
+check "payload says how to pick it up" grep -q 'pull --cloud --from leo' "$T/fires.jsonl"
+check "with a cloud agent registered, the handoff is also on a branch" git --git-dir="$T/remote.git" show-ref --verify --quiet refs/heads/baton/leo-session
+(cd "$LR" && asleo "$BATON" wake eli --note "also add tests" >/dev/null)
+check "baton wake fires with a note" grep -q 'also add tests' "$T/fires.jsonl"
+rm -f "$LEO/.baton/state/$SID.json"
+echo '{"type":"user","cwd":"'"$LR_REAL"'","sessionId":"'"$SID"'","message":{"role":"user","content":"late night"}}' >> "$PD/$SID.jsonl"
+(cd "$LR" && asleo "$BATON" push --auto --reason context-96% >/dev/null 2>&1)
+check "automatic 95% handoffs wake it too" grep -q 'context-96' "$T/fires.jsonl"
+prompt="$(aseli "$BATON" cloud prompt)"
+check "cloud prompt has install, pull and push steps" bash -c 'grep -q -- "--cloud --name eli-cloud" <<<"$1" && grep -q "pull --cloud" <<<"$1" && grep -q "push --brief" <<<"$1"' _ "$prompt"
+
+echo "cloud: the agent picks up, works, hands back; leo continues in the morning"
+CL="$T/Users/cloud"; mkdir -p "$CL"; gitc clone -q -b feature/schedule "$T/remote.git" "$CL/work" 2>/dev/null
+ascloud() { HOME="$CL" GIT_CONFIG_GLOBAL=/dev/null CLAUDE_CODE_SESSION_ID= CLAUDE_CODE_REMOTE=true "$@"; }
+ascloud "$BATON" setup --name eli-cloud >/dev/null    # cloud mode is detected from CLAUDE_CODE_REMOTE
+git --git-dir="$T/remote.git" config uploadpack.hideRefs refs/baton     # like a proxy that serves branches only
+ctx="$(cd "$CL/work" && ascloud "$BATON" pull --cloud --from leo 2>&1)" || { echo "$ctx"; fail "cloud pull failed"; }
+git --git-dir="$T/remote.git" config --unset uploadpack.hideRefs
+check "cloud agent finds the handoff via the branch" grep -q "baton handoff from leo" <<<"$ctx"
+check "briefing has leo's brief" grep -q "finish the cron edge case" <<<"$ctx"
+check "briefing has the end of the conversation" grep -q "End of their conversation" <<<"$ctx"
+check "briefing includes the latest message" grep -q "late night" <<<"$ctx"
+check "briefing has no secrets" bash -c '! grep -q sk-ant-api03 <<<"$1"' _ "$ctx"
+check "cloud mode doesn't import a transcript" [ ! -d "$CL/.claude/projects" ]
+check "leo's uncommitted file is there for the agent" [ -f "$CL/work/notes.md" ]
+( cd "$CL/work" && echo cloudwork > cloud.txt )
+printf 'Did the cron fix overnight.\n' > "$T/cloudbrief.md"
+out="$(cd "$CL/work" && ascloud "$BATON" push --brief "$T/cloudbrief.md" 2>&1)" || { echo "$out"; fail "cloud push failed"; }
+check "cloud push works without a local transcript" grep -q "code + brief only" <<<"$out"
+check "cloud code lands on a claude/ branch" git --git-dir="$T/remote.git" show-ref --verify --quiet refs/heads/claude/baton/eli-cloud
+check "cloud handoff lands on a claude/ branch" git --git-dir="$T/remote.git" show-ref --verify --quiet refs/heads/claude/baton/eli-cloud-session
+morning="$(cd "$LR" && asleo "$BATON" pull --from eli-cloud 2>&1)" || { echo "$morning"; fail "morning pull failed"; }
+check "leo gets the cloud agent's work" [ "$(cat "$LR/cloud.txt" 2>/dev/null)" = cloudwork ]
+check "and its brief" grep -q "Did the cron fix overnight" <<<"$morning"
+asleo "$BATON" cloud remove eli >/dev/null
+check "cloud remove deletes the token" bash -c "! grep -q tok-123 '$LEO/.baton/secrets.json'"
+
 printf '\n\033[32mall %d checks passed\033[0m\n' "$pass"

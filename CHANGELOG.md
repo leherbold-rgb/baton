@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.0
+
+- **Cloud agents.** A teammate can let your handoffs start a Claude cloud routine in their
+  account, so work continues while they're asleep:
+  - `baton cloud prompt` prints the routine prompt and setup steps.
+  - `baton cloud add <name> --url <fire url> --token-stdin` registers it. The token goes in
+    `~/.baton/secrets.json` with owner-only permissions.
+  - `baton push --wake` and `baton wake <name> --note "..."` start it, and automatic 95%
+    handoffs do too.
+- `baton pull --cloud` gives a cloud session a briefing (brief plus the end of the
+  conversation) instead of importing a transcript it can't resume.
+- `baton setup --cloud` sets up a cloud run, which pushes to `claude/baton/<name>` branches.
+- Handoffs without a conversation (code plus brief only) are supported, as cloud runs need them.
+- Automatic handoffs reuse the last brief written for the session.
+- While a cloud agent is registered, handoffs are also published on a `baton/<name>-session`
+  branch. Pulls fall back to branches when hidden refs can't be fetched. Cloud mode turns on
+  automatically when `CLAUDE_CODE_REMOTE=true`.
+- `/baton:cloud` plugin command for both sides; it never asks for the token in chat.
+- Docs and prompts use generic names: baton is for any two people sharing a repo.
+
 ## 0.3.0
 
 - **Install from inside Claude Code.** The repo is now a plugin marketplace:

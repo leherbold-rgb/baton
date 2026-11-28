@@ -11,9 +11,10 @@ working tree    ──┘                 branch baton/you                      
 (+ untracked)                       (WIP snapshot)                              changes, ready to keep going
 ```
 
-When you run out of context or plan usage, or just have to leave, your teammate picks up the
-*same conversation* with the *same uncommitted work* on their own machine and account. When
-they're done, they hand it back the same way.
+It works for any two people (or more) who share a git repo. When you run out of context or plan
+usage, or just have to leave, your teammate picks up the *same conversation* with the *same
+uncommitted work* on their own machine and account. When they're done, they hand it back the same
+way. If they're asleep, baton can start *their Claude cloud agent* to keep going until morning.
 
 - **One conversation.** The transcript, including subagents, is moved into the other person's
   `~/.claude/projects` with every absolute path rewritten for their clone. `claude --resume` and
@@ -25,6 +26,8 @@ they're done, they hand it back the same way.
 - **Auto-handoff at 95%.** The statusline watches context-window use and your 5-hour and weekly
   plan limits. When one crosses the threshold, baton hands off in the background. It also runs
   right before auto-compaction.
+- **Cloud agents.** Your teammate can let your handoffs start a Claude cloud routine in their
+  account, so work continues while they sleep and is waiting on a branch in the morning.
 - **No server.** Everything goes through the project's existing git remote.
 - **iCloud-proof.** `baton doctor --fix` moves a repo that iCloud has offloaded into a healthy
   clone, along with its conversations and uncommitted work.
@@ -39,8 +42,11 @@ they're done, they hand it back the same way.
 ```
 /plugin marketplace add leherbold-rgb/baton
 /plugin install baton@baton
-/baton:setup --partner leo
+/baton:setup
 ```
+
+Add `--partner <their-name>` if you like. It's optional: `baton pull` takes the newest handoff
+from anyone else on the repo.
 
 **Or from any terminal**, in one line (in Claude Code, type `!` first to run it as a shell command):
 
@@ -86,6 +92,50 @@ past-conversations list. The resumed Claude is told it was handed over, by whom,
 
 **Handing back.** Same as handing off.
 
+## Cloud agents: keep going while your teammate sleeps
+
+A Claude cloud routine can be started over HTTP. If your teammate creates one and gives you its
+**Fire URL** and **token**, your handoffs start it. The run happens in *their* account, on their
+plan usage. It picks up your branch, your uncommitted changes and your brief, works on the next
+steps, and pushes the result to `claude/baton/<their-name>-cloud`. In the morning, either of you
+runs `baton pull --from <their-name>-cloud`.
+
+**The teammate who receives** (once, about 2 minutes). In Claude Code, run `/baton:cloud receive`,
+or in a terminal:
+
+```bash
+baton cloud prompt     # prints the steps and the prompt to paste into the routine
+```
+
+Then create a routine at [claude.ai/code/routines](https://claude.ai/code/routines) on the shared
+repo, paste the prompt, add an **API** trigger, copy the Fire URL, generate a token, and send both
+to the other person privately.
+
+**The teammate who sends** (once). Copy the token to the clipboard, then run:
+
+```bash
+pbpaste | baton cloud add <their-name> --url <fire url> --token-stdin
+```
+
+Or use `/baton:cloud send` in Claude Code, which keeps the token out of the chat. The token is
+stored in `~/.baton/secrets.json` (owner-only permissions), never in the repo or config.
+
+**Then:**
+
+```bash
+baton push --wake                           # hand off and start their cloud agent
+baton wake <their-name> --note "also write tests for the parser"
+```
+
+Automatic 95% handoffs wake it too; add with `--no-auto` to opt out. The cloud agent gets a
+briefing rather than the raw transcript: your brief plus the readable end of your conversation,
+with no tool output and secrets redacted. Automatic handoffs reuse your last brief, so it always
+has your latest instructions. To revoke access, regenerate the token on the routine.
+
+Cloud sessions' git access is limited to branches, so while you have a cloud agent registered,
+baton also publishes each handoff on a `baton/<you>-session` branch. Inside a cloud session
+(`CLAUDE_CODE_REMOTE=true`), baton switches to cloud mode on its own.
+
 ### All commands
 
 | command | what it does |
@@ -97,6 +147,9 @@ past-conversations list. The resumed Claude is told it was handed over, by whom,
 | `baton snapshot` | local-only backup |
 | `baton status` | config, hooks, recent backups |
 | `baton invite` | the install line for your teammate |
+| `baton cloud add\|remove\|list\|prompt` | connect teammates' cloud agents |
+| `baton wake [name] [--note]` | start a teammate's cloud agent on your last handoff |
+| `baton push --wake` | hand off and start it in one go |
 | `baton update` | pull the latest baton |
 | `baton init --threshold 90 --watch context,five_hour --auto push\|snapshot\|off` | tune the auto-handoff |
 | `baton uninstall` | remove hooks, statusline and skills (config and backups stay) |
@@ -180,7 +233,7 @@ changed files.
 
 ```bash
 python3 tests/test_units.py      # helpers: redaction, path rewriting, iCloud detection
-tests/e2e.sh                     # two fake machines + one bare remote, 90 checks
+tests/e2e.sh                     # fake machines + a fake cloud routine + one bare remote, 112 checks
 claude plugin validate --strict .   # plugin + marketplace manifests
 ```
 
