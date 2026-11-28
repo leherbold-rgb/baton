@@ -40,7 +40,7 @@ class Redact(unittest.TestCase):
 
 class Paths(unittest.TestCase):
     def test_encode_project_matches_claude(self):
-        self.assertEqual(baton.encode_project("/Users/leo/Walkadoodle LLC"), "-Users-leo-Walkadoodle-LLC")
+        self.assertEqual(baton.encode_project("/Users/leo/Maple Bakery LLC"), "-Users-leo-Maple-Bakery-LLC")
         self.assertEqual(baton.encode_project("/Users/leo/my.app_v2"), "-Users-leo-my-app-v2")
 
     def test_rewriter_respects_boundaries(self):
@@ -154,6 +154,36 @@ class Cloud(unittest.TestCase):
         self.assertEqual(sorted(baton.wake_targets(cfg, None)), ["alex", "sam"])
         self.assertEqual(baton.wake_targets(cfg, None, auto_only=True), ["sam"])
         self.assertEqual(baton.wake_targets(cfg, "nobody"), [])
+
+
+class Visibility(unittest.TestCase):
+    URL = "https://github.com/someone/app.git"
+
+    def run_check(self, vis, cfg_extra=None, env=None):
+        cfg = dict(baton.DEFAULTS, **(cfg_extra or {}))
+        with mock.patch.object(baton, "remote_url", return_value=self.URL), \
+             mock.patch.object(baton, "gh_repo", return_value=(vis, None)), \
+             mock.patch.dict(os.environ, env or {}, clear=False):
+            if env is None:
+                os.environ.pop("CLAUDE_CODE_REMOTE", None)
+            baton.check_visibility(Path("."), cfg)
+
+    def test_private_passes(self):
+        self.run_check("PRIVATE")
+
+    def test_public_refused(self):
+        with self.assertRaises(baton.BatonError):
+            self.run_check("PUBLIC")
+
+    def test_unknown_refused(self):
+        with self.assertRaises(baton.BatonError):
+            self.run_check(None)
+
+    def test_unknown_allowed_when_opted_in(self):
+        self.run_check(None, {"allow_unverified": True})
+
+    def test_unknown_allowed_in_cloud_session(self):
+        self.run_check(None, env={"CLAUDE_CODE_REMOTE": "true"})
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 # Leo hands off -> Eli picks up, commits, hands back -> Leo picks up. Also exercises the
 # statusline auto-trigger, the SessionStart hook, install/uninstall and redaction.
 set -euo pipefail
+unset CLAUDE_CODE_REMOTE   # running inside a Claude cloud session would switch baton to cloud mode
 
 BATON="$(cd "$(dirname "$0")/.." && pwd)/baton"
 T="$(mktemp -d "${TMPDIR:-/tmp}/baton-e2e.XXXXXX")"
@@ -283,7 +284,7 @@ FIRE="http://127.0.0.1:$(cat "$T/port")/v1/claude_code/routines/trig_test/fire"
 if (echo tok | asleo "$BATON" cloud add eli --url "$FIRE" --token-stdin >/dev/null 2>&1); then fail "non-routine URL should be refused"; else ok "refuses a URL that isn't a routine fire URL"; fi
 echo "tok-123" | BATON_ALLOW_ANY_FIRE_URL=1 asleo "$BATON" cloud add eli --url "$FIRE" --token-stdin >/dev/null
 check "token is not in config.json" bash -c "! grep -q tok-123 '$LEO/.baton/config.json'"
-check "secrets file is owner-only" [ "$(stat -f %Lp "$LEO/.baton/secrets.json" 2>/dev/null || stat -c %a "$LEO/.baton/secrets.json")" = 600 ]
+check "secrets file is owner-only" [ "$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$LEO/.baton/secrets.json")" = 600 ]
 out="$(cd "$LR" && asleo "$BATON" push --wake --note "finish the cron edge case" 2>&1)" || { echo "$out"; fail "push --wake failed"; }
 check "push --wake starts the cloud run" grep -q "woke     eli's cloud agent: https://claude.ai/code/session_x" <<<"$out"
 check "fire carries the bearer token" grep -q '"auth": "Bearer tok-123"' "$T/fires.jsonl"

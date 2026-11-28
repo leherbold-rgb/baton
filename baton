@@ -33,7 +33,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 REPO_SLUG = "leherbold-rgb/baton"
 INSTALL_URL = "https://raw.githubusercontent.com/%s/main/install.sh" % REPO_SLUG
 HOME = Path.home()
@@ -58,6 +58,7 @@ DEFAULTS = {
     "max_backup_mb": 200,        # hard cap for all local snapshots together
     "chain_statusline": None,  # your previous statusline command, rendered before baton's segment
     "allow_public": False,
+    "allow_unverified": False,     # push to github.com even when `gh` can't confirm the repo is private
     "session_ref_mode": "hidden",  # hidden (refs/baton/*) | branch (refs/heads/baton/*-session)
     "ref_prefix": "",              # "claude/" in cloud sessions, which may only push claude/* branches
     "wake": {},                    # teammates' cloud routines: {"eli": {"url": <fire url>, "auto": true}}
@@ -731,7 +732,13 @@ def check_visibility(root, cfg):
         die("%s is a PUBLIC repo; baton won't push session transcripts there.\n"
             "  Set \"allow_public\": true in %s if you really mean it." % (url, BATON_HOME / "config.json"))
     if not vis:
-        say("baton: couldn't confirm %s is private (is `gh` installed and logged in?)" % url, err=True)
+        if cfg.get("allow_unverified") or os.environ.get("CLAUDE_CODE_REMOTE") == "true":
+            # Cloud sessions usually have no `gh`; they can only reach repos their owner connected.
+            say("baton: couldn't confirm %s is private (is `gh` installed and logged in?)" % url, err=True)
+            return
+        die("couldn't confirm %s is private, so baton won't push session transcripts there.\n"
+            "  Install the GitHub CLI and run `gh auth login`, then try again.\n"
+            "  Or set \"allow_unverified\": true in %s to push without checking." % (url, BATON_HOME / "config.json"))
 
 
 # --------------------------------------------------------------------------- bundle
@@ -809,7 +816,8 @@ def save_local(key, stamp, files, keep):
     d.mkdir(parents=True, exist_ok=True)
     for name, data in files.items():
         (d / name).write_bytes(data)
-    snaps = sorted([p for p in base.iterdir() if p.is_dir() and p.name[:1].isdigit()])
+    # Stamps have one-second resolution, so sort the others and put this one last: it is always the newest.
+    snaps = sorted([p for p in base.iterdir() if p.is_dir() and p.name[:1].isdigit() and p != d]) + [d]
     # Transcripts only grow, so a newer snapshot of a session contains the older ones: 3 per session is plenty.
     by_session = {}
     for p in snaps:
@@ -1887,7 +1895,7 @@ def cmd_doctor(args):
     install_ok = (CLAUDE_HOME / "settings.json").exists() and str(SELF) in (CLAUDE_HOME / "settings.json").read_text()
     say("baton %s doctor" % VERSION)
     check(install_ok, "Claude Code hooks + statusline", "" if install_ok else "not installed", "run: baton setup")
-    check(bool(shutil.which("gh")) or None, "GitHub CLI", "" if shutil.which("gh") else "optional, used to confirm repos are private")
+    check(bool(shutil.which("gh")) or None, "GitHub CLI", "" if shutil.which("gh") else "needed to confirm GitHub repos are private before pushing")
     bad = []
     for r in roots:
         say("")
@@ -2133,7 +2141,7 @@ def cmd_setup(args):
     say("  ✓ Claude Code statusline, PreCompact + SessionStart hooks, /handoff and /pickup")
     say("  ✓ auto handoff at %s%% of %s" % (cfg["threshold"], ", ".join(cfg["watch"])))
     if not shutil.which("gh"):
-        say("  ! GitHub CLI not found - optional, lets baton confirm repos are private (brew install gh)")
+        say("  ! GitHub CLI not found - baton needs it to confirm GitHub repos are private before pushing (brew install gh, then gh auth login)")
 
     roots = repos_with_sessions()
     stuck = []

@@ -33,7 +33,7 @@ way. If they're asleep, baton can start *their Claude cloud agent* to keep going
   clone, along with its conversations and uncommitted work.
 - **Careful with secrets.** API keys and tokens are scrubbed from transcripts before they leave
   your machine. Untracked `.env`, `*.pem` and `*.key` files are never sent. baton refuses to push
-  to a public GitHub repo.
+  to a GitHub repo unless it can confirm the repo is private.
 
 ## Install
 
@@ -65,8 +65,10 @@ runs `baton setup`, which:
 - prints the one line to send your teammate (`baton invite` prints it again).
 
 Restart Claude Code or reload the VS Code window afterwards. Both of you need push access to the
-project repo. Requires git and Python 3.8+ (both ship with macOS's command line tools). `gh` is
-optional; it lets baton confirm a repo is private before pushing.
+project repo. Requires git and Python 3.8+ (both ship with macOS's command line tools), plus the GitHub CLI
+(`gh`, logged in) for GitHub remotes: baton uses it to confirm a repo is private before pushing,
+and won't push if it can't. To push without that check, set `"allow_unverified": true` in
+`~/.baton/config.json`.
 
 ## Use
 

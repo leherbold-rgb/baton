@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.1
+
+- **Fails closed on privacy.** baton now refuses to push to a GitHub repo when it can't confirm
+  the repo is private (for example, `gh` isn't installed or logged in). Before, it only warned.
+  Set `"allow_unverified": true` in `~/.baton/config.json` to push anyway. Claude cloud
+  sessions, which usually have no `gh`, still only warn.
+- Local snapshots made within the same second no longer slip past the 3-per-session limit.
+- Tests: the owner-only permissions check works with Linux `stat`, and the end-to-end suite
+  runs correctly from inside a Claude cloud session.
+
 ## 0.4.0
 
 - **Cloud agents.** A teammate can let your handoffs start a Claude cloud routine in their
