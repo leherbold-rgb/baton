@@ -1,0 +1,116 @@
+"""Unit tests for baton's pure helpers. Run: python3 tests/test_units.py"""
+import importlib.machinery
+import importlib.util
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+loader = importlib.machinery.SourceFileLoader("baton", str(HERE.parent / "baton"))
+spec = importlib.util.spec_from_loader("baton", loader)
+baton = importlib.util.module_from_spec(spec)
+loader.exec_module(baton)
+
+
+class Redact(unittest.TestCase):
+    def test_known_secret_shapes(self):
+        samples = [
+            "sk-ant-api03-" + "a" * 40,
+            "ghp_" + "A" * 36,
+            "github_pat_" + "B" * 50,
+            "AKIA" + "C" * 16,
+            "xoxb-123456789012-abcdefghij",
+            "sk_live_" + "d" * 24,
+            "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiJ9.abcdefghijklmnop",
+            "-----BEGIN RSA PRIVATE KEY-----\\nMIIabc\\n-----END RSA PRIVATE KEY-----",
+        ]
+        for s in samples:
+            out, n = baton.redact("token=%s end" % s)
+            self.assertEqual(n, 1, s)
+            self.assertNotIn(s, out)
+            self.assertIn(baton.REDACTED, out)
+
+    def test_leaves_normal_text(self):
+        text = "commit 3394bf3, branch sk-feature, path /Users/leo/sk-ant"
+        self.assertEqual(baton.redact(text), (text, 0))
+
+
+class Paths(unittest.TestCase):
+    def test_encode_project_matches_claude(self):
+        self.assertEqual(baton.encode_project("/Users/leo/Walkadoodle LLC"), "-Users-leo-Walkadoodle-LLC")
+        self.assertEqual(baton.encode_project("/Users/leo/my.app_v2"), "-Users-leo-my-app-v2")
+
+    def test_rewriter_respects_boundaries(self):
+        rw = baton.path_rewriter([("/Users/leo", "/Users/eli"), ("/Users/leo/code/app", "/home/eli/app")])
+        self.assertEqual(rw('"cwd":"/Users/leo/code/app"'), '"cwd":"/home/eli/app"')
+        self.assertEqual(rw("/Users/leo/.zshrc"), "/Users/eli/.zshrc")
+        self.assertEqual(rw("/Users/leonard/x"), "/Users/leonard/x")     # not a prefix match
+        self.assertEqual(rw("/Users/leo/code/apple"), "/Users/eli/code/apple")
+
+    def test_within(self):
+        self.assertTrue(baton.within("/a/b/c", "/a/b"))
+        self.assertTrue(baton.within("/a/b", "/a/b/"))
+        self.assertFalse(baton.within("/a/bc", "/a/b"))
+
+    def test_norm_url(self):
+        same = ["https://github.com/UseSunBreak/DayBreak-Project.git",
+                "git@github.com:UseSunBreak/DayBreak-Project.git",
+                "ssh://git@github.com/usesunbreak/daybreak-project",
+                "https://github.com/UseSunBreak/DayBreak-Project/"]
+        self.assertEqual(len({baton.norm_url(u) for u in same}), 1)
+
+
+class ICloud(unittest.TestCase):
+    def test_dataless_flag(self):
+        with tempfile.NamedTemporaryFile() as f:
+            self.assertFalse(baton.is_dataless(f.name))
+            fake = mock.Mock(st_flags=baton.SF_DATALESS | 0x8060)
+            with mock.patch.object(baton.os, "lstat", return_value=fake):
+                self.assertTrue(baton.is_dataless(f.name))
+
+    def test_scan_counts_and_skips_offloaded_dirs(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d).resolve()
+            (d / "a").mkdir()
+            (d / "a" / "f1").write_text("x")
+            (d / "f2").write_text("y")
+            with mock.patch.dict(os.environ, {"BATON_FAKE_DATALESS": str(d / "a")}):
+                ev, total = baton.scan_dataless(d)
+            self.assertEqual(total, 2)                 # f2 + the offloaded dir itself (not descended)
+            self.assertEqual(ev, [str(d / "a")])
+
+    def test_materialize_reads_dirs_and_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "sub").mkdir()
+            (d / "sub" / "x").write_text("1")
+            (d / "y").write_text("2")
+            done, failed = baton.materialize([str(d / "sub"), str(d / "y")], timeout=10)
+            self.assertEqual((done, failed), (3, 0))
+
+    def test_icloud_location(self):
+        with mock.patch.object(baton, "finder_syncs_desktop_documents", return_value=True):
+            self.assertTrue(baton.icloud_location(baton.HOME / "Documents" / "x"))
+        with mock.patch.object(baton, "finder_syncs_desktop_documents", return_value=False):
+            self.assertIsNone(baton.icloud_location(baton.HOME / "Documents" / "x"))
+        self.assertIsNone(baton.icloud_location("/tmp/nowhere"))
+
+
+class Hooks(unittest.TestCase):
+    def test_is_ours(self):
+        self.assertTrue(baton.is_ours("%s statusline" % baton.SELF))
+        self.assertTrue(baton.is_ours("/opt/bin/baton push --hook"))
+        self.assertFalse(baton.is_ours("impeccable hook"))
+        self.assertFalse(baton.is_ours(None))
+
+    def test_session_ref_modes(self):
+        self.assertEqual(baton.session_ref("leo", "hidden"), "refs/baton/leo/session")
+        self.assertEqual(baton.session_ref("leo", "branch"), "refs/heads/baton/leo-session")
+
+
+if __name__ == "__main__":
+    sys.argv = [sys.argv[0], "-v"] + sys.argv[1:]
+    unittest.main()

@@ -1,0 +1,19 @@
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: compile
+        run: python3 -m py_compile baton
+      - name: unit tests
+        run: python3 tests/test_units.py
+      - name: end-to-end (two fake machines, one remote)
+        run: BATON_NO_NOTIFY=1 bash tests/e2e.sh

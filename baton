@@ -1,0 +1,1827 @@
+#!/usr/bin/env python3
+"""baton - pass a live Claude Code session to a teammate and get it back.
+
+What gets handed over:
+  * the full conversation transcript (so `claude --resume` continues it), and
+  * the exact code state: current branch + uncommitted and untracked changes.
+
+Both travel through the project's own git remote. Code goes to the branch
+`baton/<name>`; the session goes to the hidden ref `refs/baton/<name>/session`
+(or the branch `baton/<name>-session` on remotes that refuse custom refs).
+
+Standard library only. Python 3.8+.
+"""
+import argparse
+import datetime as dt
+import fnmatch
+import gzip
+import hashlib
+import io
+import json
+import os
+import queue
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+VERSION = "0.2.0"
+REPO_SLUG = "leherbold-rgb/baton"
+INSTALL_URL = "https://raw.githubusercontent.com/%s/main/install.sh" % REPO_SLUG
+HOME = Path.home()
+BATON_HOME = Path(os.environ.get("BATON_HOME", str(HOME / ".baton")))
+CLAUDE_HOME = Path(os.environ.get("CLAUDE_CONFIG_DIR", str(HOME / ".claude")))
+SELF = Path(__file__).resolve()
+GIT_TIMEOUT = int(os.environ.get("BATON_GIT_TIMEOUT", "60"))
+NET_TIMEOUT = int(os.environ.get("BATON_NET_TIMEOUT", "180"))
+SF_DATALESS = 0x40000000   # macOS: file content lives only in iCloud
+
+DEFAULTS = {
+    "name": None,              # who you are in handoffs ("leo")
+    "partner": None,           # default person to pull from / hand to ("eli"); optional
+    "remote": "origin",
+    "threshold": 95,           # % at which the auto-handoff fires
+    "watch": ["context", "five_hour", "seven_day"],
+    "auto_action": "push",     # push | snapshot (local only) | off
+    "redact": True,            # scrub API keys/tokens from transcripts before they leave
+    "exclude_untracked": [".env", ".env.*", "*.pem", "*.key", "*.p12", "id_rsa*", "*.keystore", "*.jks"],
+    "keep_backups": 30,
+    "chain_statusline": None,  # your previous statusline command, rendered before baton's segment
+    "allow_public": False,
+    "session_ref_mode": "hidden",  # hidden (refs/baton/*) | branch (refs/heads/baton/*-session)
+}
+
+SECRET_PATTERNS = [re.compile(p) for p in (
+    r"sk-ant-[A-Za-z0-9_\-]{20,}",
+    r"sk-(?:proj-)?[A-Za-z0-9_\-]{32,}",
+    r"gh[pousr]_[A-Za-z0-9]{30,}",
+    r"github_pat_[A-Za-z0-9_]{40,}",
+    r"AKIA[0-9A-Z]{16}",
+    r"xox[abprs]-[A-Za-z0-9\-]{10,}",
+    r"(?:sk|rk)_live_[A-Za-z0-9]{20,}",
+    r"eyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}",  # JWTs (Supabase keys etc.)
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
+)]
+REDACTED = "[REDACTED-by-baton]"
+
+
+class BatonError(Exception):
+    pass
+
+
+class GitStuck(BatonError):
+    """git hung or couldn't read its own files - almost always iCloud eviction."""
+
+
+def die(msg):
+    raise BatonError(msg)
+
+
+# --------------------------------------------------------------------------- utils
+
+def now_stamp():
+    return dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def now_iso():
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def slug(s):
+    return re.sub(r"[^a-z0-9_-]+", "-", (s or "").lower()).strip("-") or "me"
+
+
+def say(msg="", err=False):
+    print(msg, file=sys.stderr if err else sys.stdout, flush=True)
+
+
+STUCK_MARKERS = ("Operation timed out", "unable to map index", "Resource deadlock avoided",
+                 "Input/output error", "mmap failed")
+
+
+def stuck_hint(cwd):
+    return ("git couldn't read %s in time.\n"
+            "  If this folder is in iCloud (Documents/Desktop), run:  baton doctor --fix" % (cwd or "this repo"))
+
+
+def _run_git(args, cwd, env, input, timeout, text):
+    try:
+        return subprocess.run(["git", *args], cwd=None if cwd is None else str(cwd), env=env, input=input,
+                              capture_output=True, text=text, timeout=timeout or GIT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise GitStuck(stuck_hint(cwd))
+
+
+def _git_fail(args, cwd, err):
+    if any(m in err for m in STUCK_MARKERS):
+        raise GitStuck("%s\n  (%s)" % (stuck_hint(cwd), err.strip().splitlines()[-1]))
+    die("git %s failed:\n%s" % (" ".join(args), err.strip()))
+
+
+def git(*args, cwd=None, env=None, input=None, timeout=None):
+    p = _run_git(args, cwd, env, input, timeout, True)
+    if p.returncode != 0:
+        _git_fail(args, cwd, p.stderr or p.stdout)
+    return p.stdout.strip()
+
+
+def git_ok(*args, cwd=None, timeout=None):
+    p = _run_git(args, cwd, None, None, timeout, True)
+    if p.returncode != 0 and any(m in (p.stderr or "") for m in STUCK_MARKERS):
+        raise GitStuck(stuck_hint(cwd))
+    return p.returncode == 0
+
+
+def git_bytes(*args, cwd=None):
+    p = _run_git(args, cwd, None, None, None, False)
+    if p.returncode != 0:
+        _git_fail(args, cwd, p.stderr.decode(errors="replace"))
+    return p.stdout
+
+
+def git_env(root, extra=None):
+    """Env that guarantees commit-tree has an identity even on a fresh machine."""
+    env = dict(os.environ, **(extra or {}))
+    if not git_ok("config", "user.email", cwd=root):
+        env.setdefault("GIT_AUTHOR_NAME", "baton")
+        env.setdefault("GIT_AUTHOR_EMAIL", "baton@localhost")
+        env.setdefault("GIT_COMMITTER_NAME", "baton")
+        env.setdefault("GIT_COMMITTER_EMAIL", "baton@localhost")
+    return env
+
+
+def find_git_root(path):
+    """Repo root by walking up for .git - pure filesystem, never hangs."""
+    p = Path(path).resolve()
+    for d in [p, *p.parents]:
+        if (d / ".git").exists():
+            return d
+    return None
+
+
+def repo_root(path):
+    try:
+        p = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=str(path),
+                           capture_output=True, text=True, timeout=GIT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise GitStuck(stuck_hint(path))
+    if p.returncode == 0:
+        return Path(p.stdout.strip()).resolve()
+    if any(m in p.stderr for m in STUCK_MARKERS):
+        raise GitStuck(stuck_hint(path))
+    return None
+
+
+def short(sha):
+    return (sha or "")[:8]
+
+
+def ago(ts):
+    s = int(time.time() - ts)
+    if s < 90:
+        return "%ds ago" % s
+    if s < 5400:
+        return "%dm ago" % (s // 60)
+    if s < 172800:
+        return "%dh ago" % (s // 3600)
+    return "%dd ago" % (s // 86400)
+
+
+def notify(title, msg):
+    if os.environ.get("BATON_NO_NOTIFY"):
+        return
+    if sys.platform == "darwin" and shutil.which("osascript"):
+        script = 'display notification %s with title %s' % (json.dumps(msg), json.dumps(title))
+        subprocess.run(["osascript", "-e", script], capture_output=True)
+    elif shutil.which("notify-send"):
+        subprocess.run(["notify-send", title, msg], capture_output=True)
+
+
+def redact(text):
+    total = 0
+    for pat in SECRET_PATTERNS:
+        text, n = pat.subn(REDACTED, text)
+        total += n
+    return text, total
+
+
+def path_rewriter(pairs):
+    """Replace absolute path prefixes (longest first), only at path boundaries."""
+    pairs = [(a, b) for a, b in pairs if a and b and a != b]
+    pairs.sort(key=lambda ab: len(ab[0]), reverse=True)
+    regs = [(re.compile(re.escape(a) + r"(?![A-Za-z0-9._\-])"), b) for a, b in pairs]
+
+    def rewrite(text):
+        for rx, b in regs:
+            text = rx.sub(lambda _m, b=b: b, text)
+        return text
+    return rewrite
+
+
+def within(child, parent):
+    c, p = str(child).rstrip("/"), str(parent).rstrip("/")
+    return c == p or c.startswith(p + "/")
+
+
+def tty():
+    return sys.stdin is not None and sys.stdin.isatty()
+
+
+def confirm(question, default=True):
+    if not tty():
+        return default
+    ans = input("%s [%s] " % (question, "Y/n" if default else "y/N")).strip().lower()
+    return default if not ans else ans.startswith("y")
+
+
+# --------------------------------------------------------------------------- config
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    f = BATON_HOME / "config.json"
+    if f.exists():
+        cfg.update(json.loads(f.read_text()))
+    if not cfg["name"]:
+        cfg["name"] = slug(os.environ.get("USER") or "me")
+    return cfg
+
+
+def save_config(cfg):
+    BATON_HOME.mkdir(parents=True, exist_ok=True)
+    out = {k: v for k, v in cfg.items() if k in DEFAULTS}
+    (BATON_HOME / "config.json").write_text(json.dumps(out, indent=2) + "\n")
+
+
+def detect_name():
+    if shutil.which("gh"):
+        try:
+            p = subprocess.run(["gh", "api", "user", "-q", ".login"], capture_output=True, text=True, timeout=10)
+            if p.returncode == 0 and p.stdout.strip():
+                return slug(p.stdout.strip())
+        except subprocess.TimeoutExpired:
+            pass
+    try:
+        p = subprocess.run(["git", "config", "--global", "user.name"], capture_output=True, text=True, timeout=5)
+        if p.stdout.strip():
+            return slug(p.stdout.split()[0])
+    except subprocess.TimeoutExpired:
+        pass
+    return slug(os.environ.get("USER") or "me")
+
+
+# --------------------------------------------------------------------------- iCloud
+
+def _fake_dataless(path):
+    fake = os.environ.get("BATON_FAKE_DATALESS")
+    return bool(fake) and any(within(path, f) for f in fake.split(os.pathsep) if f)
+
+
+def is_dataless(path):
+    if _fake_dataless(path):
+        return True
+    try:
+        return bool(getattr(os.lstat(str(path)), "st_flags", 0) & SF_DATALESS)
+    except OSError:
+        return False
+
+
+def finder_syncs_desktop_documents():
+    if os.environ.get("BATON_FAKE_ICLOUD"):
+        return True
+    if sys.platform != "darwin":
+        return False
+    for key in ("FXICloudDriveDocuments", "FXICloudDriveDesktop"):
+        try:
+            p = subprocess.run(["defaults", "read", "com.apple.finder", key], capture_output=True, text=True, timeout=5)
+            if p.stdout.strip() == "1":
+                return True
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    return False
+
+
+def icloud_location(path):
+    p = Path(path).resolve()
+    fake = os.environ.get("BATON_FAKE_ICLOUD")
+    if fake and within(p, fake):
+        return "iCloud (test)"
+    if within(p, HOME / "Library" / "Mobile Documents"):
+        return "iCloud Drive"
+    for name in ("Documents", "Desktop"):
+        if within(p, HOME / name) and finder_syncs_desktop_documents():
+            return "iCloud-synced ~/%s" % name
+    return None
+
+
+def git_dir_of(root):
+    g = Path(root) / ".git"
+    if g.is_file():
+        m = re.match(r"gitdir:\s*(.+)", g.read_text().strip())
+        if m:
+            return (Path(root) / m.group(1).strip()).resolve()
+    return g
+
+
+def scan_dataless(base, limit=200000, skip=()):
+    """(dataless files, total files) under base. lstat only - never triggers a download."""
+    evicted, total = [], 0
+    stack = [str(base)]
+    while stack and total < limit:
+        d = stack.pop()
+        try:
+            it = os.scandir(d)
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                if e.name in skip:
+                    continue
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        if is_dataless(e.path):      # listing it would trigger a download
+                            evicted.append(e.path)
+                            total += 1
+                        else:
+                            stack.append(e.path)
+                    elif e.is_file(follow_symlinks=False):
+                        total += 1
+                        if is_dataless(e.path):
+                            evicted.append(e.path)
+                except OSError:
+                    continue
+    return evicted, total
+
+
+def icloud_status(root):
+    gd = git_dir_of(root)
+    ev_git, tot_git = scan_dataless(gd)
+    ev_tree, tot_tree = scan_dataless(root, limit=60000, skip={".git", "node_modules"})
+    return {"location": icloud_location(root), "git_dir": str(gd),
+            "git_evicted": ev_git, "git_total": tot_git,
+            "tree_evicted": len(ev_tree), "tree_total": tot_tree}
+
+
+def materialize(paths, timeout=600, workers=8, label="files"):
+    """Force iCloud to download files by reading one byte of each. Returns (done, failed)."""
+    paths = list(paths)
+    if not paths:
+        return 0, 0
+    q, done, failed, total, lock = queue.Queue(), [0], [0], [len(paths)], threading.Lock()
+    for p in paths:
+        q.put(p)
+
+    def work():
+        while True:
+            try:
+                p = q.get(timeout=0.5)
+            except queue.Empty:
+                return
+            try:
+                if os.path.isdir(p):           # listing an offloaded folder downloads it
+                    kids = [e.path for e in os.scandir(p)]
+                    with lock:
+                        total[0] += len(kids)
+                    for k in kids:
+                        q.put(k)
+                else:
+                    with open(p, "rb") as f:
+                        f.read(1)
+                with lock:
+                    done[0] += 1
+            except OSError:
+                with lock:
+                    failed[0] += 1
+
+    threads = [threading.Thread(target=work, daemon=True) for _ in range(min(workers, len(paths)))]
+    for t in threads:
+        t.start()
+    deadline, last = time.time() + timeout, -1
+    while any(t.is_alive() for t in threads) and time.time() < deadline:
+        time.sleep(0.25)
+        if tty() and done[0] != last:
+            last = done[0]
+            sys.stdout.write("\r  downloading %s from iCloud… %d/%d" % (label, done[0] + failed[0], total[0]))
+            sys.stdout.flush()
+    if tty():
+        sys.stdout.write("\n")
+    return done[0], total[0] - done[0]
+
+
+# --------------------------------------------------------------------------- claude sessions
+
+def encode_project(path):
+    """Claude Code's project folder name: every non-alphanumeric char becomes '-'."""
+    return re.sub(r"[^A-Za-z0-9]", "-", str(path))
+
+
+def projects_dir():
+    return CLAUDE_HOME / "projects"
+
+
+def transcript_info(path):
+    """cwd, title and message counts from a transcript without loading it all."""
+    info = {"cwd": None, "title": None, "user": 0, "assistant": 0, "last_prompt": None}
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if not line.startswith("{"):
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            t = row.get("type")
+            if not info["cwd"] and row.get("cwd"):
+                info["cwd"] = row["cwd"]
+            if t == "ai-title" and row.get("aiTitle"):
+                info["title"] = row["aiTitle"]
+            elif t == "summary" and row.get("summary") and not info["title"]:
+                info["title"] = row["summary"]
+            elif t == "last-prompt":
+                lp = row.get("lastPrompt") or row.get("prompt")
+                if isinstance(lp, str):
+                    info["last_prompt"] = lp[:200]
+            elif t in ("user", "assistant") and not row.get("isSidechain"):
+                info[t] += 1
+    return info
+
+
+def first_cwd(path, limit=400):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for i, line in enumerate(f):
+                if i > limit:
+                    break
+                if '"cwd"' in line:
+                    try:
+                        c = json.loads(line).get("cwd")
+                    except ValueError:
+                        continue
+                    if c:
+                        return c
+    except OSError:
+        pass
+    return None
+
+
+def sessions_under(root):
+    """Transcripts whose cwd is inside root."""
+    pdir, prefix, out = projects_dir(), encode_project(root), []
+    if pdir.exists():
+        for d in pdir.iterdir():
+            if d.is_dir() and (d.name == prefix or d.name.startswith(prefix + "-")):
+                for f in d.glob("*.jsonl"):
+                    c = first_cwd(f)
+                    if c and within(c, root):
+                        out.append(f)
+    return out
+
+
+def find_transcript(root, session_id=None, transcript=None):
+    if transcript and Path(transcript).is_file():
+        return Path(transcript)
+    if session_id:
+        hits = sorted(projects_dir().glob("*/%s.jsonl" % session_id), key=lambda p: p.stat().st_mtime, reverse=True)
+        if hits:
+            return hits[0]
+        die("no transcript found for session %s under %s" % (session_id, projects_dir()))
+    cands = sessions_under(root)
+    if not cands:
+        die("no Claude Code session found for %s.\n"
+            "  Start one there first, or pass --session <id>." % root)
+    return max(cands, key=lambda p: p.stat().st_mtime)
+
+
+def read_tar(tar_bytes):
+    out = {}
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:gz") as tar:
+        for m in tar.getmembers():
+            if m.isfile():
+                out[m.name] = tar.extractfile(m).read()
+    return out
+
+
+def install_transcript(raw, extras, dest_cwd, rewrite, sid, backup_key):
+    """Write a (rewritten) transcript + its side files where Claude Code looks for dest_cwd."""
+    ddir = projects_dir() / encode_project(dest_cwd)
+    ddir.mkdir(parents=True, exist_ok=True)
+    target = ddir / ("%s.jsonl" % sid)
+    new = rewrite(raw)
+    if target.exists():
+        if target.read_text(encoding="utf-8", errors="replace") == new:
+            return target
+        bk = BATON_HOME / "backups" / backup_key / "replaced"
+        bk.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(target), str(bk / ("%s-%s.jsonl" % (now_stamp(), sid))))
+    target.write_text(new, encoding="utf-8")
+    base = (ddir / sid).resolve()
+    for rel, data in (extras or {}).items():
+        out = (base / rel).resolve()
+        if not within(out, base):
+            continue
+        out.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            data = rewrite(data.decode("utf-8")).encode("utf-8")
+        except UnicodeDecodeError:
+            pass
+        out.write_bytes(data)
+    return target
+
+
+# --------------------------------------------------------------------------- code snapshot
+
+def snapshot_code(root, cfg):
+    """Commit HEAD + every uncommitted/untracked change into a dangling commit.
+
+    Uses a throwaway copy of the index, so your working tree, your real index and your
+    branch are never touched.
+    """
+    if not git_ok("rev-parse", "--verify", "-q", "HEAD", cwd=root):
+        die("%s has no commits yet - make an initial commit first." % root)
+    head = git("rev-parse", "HEAD", cwd=root)
+    p = _run_git(["symbolic-ref", "--short", "-q", "HEAD"], root, None, None, None, True)
+    branch = p.stdout.strip() or None
+    real_index = Path(root, git("rev-parse", "--git-path", "index", cwd=root))
+    if real_index.exists() and is_dataless(real_index):
+        return snapshot_without_index(root, cfg, head, branch)
+    with tempfile.TemporaryDirectory() as td:
+        idx = Path(td) / "index"
+        if real_index.exists():
+            shutil.copy2(str(real_index), str(idx))
+        env = git_env(root, {"GIT_INDEX_FILE": str(idx)})
+        if not real_index.exists():
+            git("read-tree", "HEAD", cwd=root, env=env)
+        git("add", "-A", cwd=root, env=env)
+        added = [x for x in git("diff", "--cached", "--name-only", "-z", "--diff-filter=A", "HEAD",
+                                cwd=root, env=env).split("\0") if x]
+        skipped = [x for x in added
+                   if any(fnmatch.fnmatch(Path(x).name, pat) for pat in cfg["exclude_untracked"])]
+        if skipped:
+            git("rm", "--cached", "-q", "--", *skipped, cwd=root, env=env)
+        tree = git("write-tree", cwd=root, env=env)
+    wip, changed = head, []
+    if tree != git("rev-parse", "HEAD^{tree}", cwd=root):
+        msg = ("baton: work in progress from %s\n\n"
+               "Not a real commit. `baton pull` turns it back into uncommitted changes." % cfg["name"])
+        wip = git("commit-tree", tree, "-p", head, "-m", msg, cwd=root, env=git_env(root))
+        changed = [x for x in git("diff", "--name-only", "-z", head, wip, cwd=root).split("\0") if x]
+    return {"head": head, "branch": branch, "wip": wip, "tree": tree, "changed": changed, "skipped": skipped}
+
+
+def snapshot_without_index(root, cfg, head, branch):
+    """Snapshot when .git/index is stuck in iCloud, without downloading the project.
+
+    Compares the files that are actually on disk against HEAD. Offloaded (dataless) files are
+    assumed unchanged: iCloud only offloads files nobody has touched in a while, so recent
+    edits are on disk. Tracked files that are gone entirely count as deleted.
+    """
+    tracked = {}
+    for entry in git("ls-tree", "-r", "-z", "--full-tree", "HEAD", cwd=root).split("\0"):
+        if not entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        mode, kind, sha = meta.split()
+        if kind == "blob":
+            tracked[path] = (mode, sha)
+    present, offloaded = [], set()
+    rootp = Path(root)
+    stack = [rootp]
+    while stack:
+        d = stack.pop()
+        try:
+            it = os.scandir(str(d))
+        except OSError:
+            continue
+        with it:
+            for e in it:
+                rel = os.path.relpath(e.path, str(rootp))
+                if rel == ".git" or rel.startswith(".git/"):
+                    continue
+                try:
+                    if e.is_symlink():
+                        continue
+                    if is_dataless(e.path):
+                        offloaded.add(rel)
+                    elif e.is_dir():
+                        stack.append(Path(e.path))
+                    elif e.is_file():
+                        present.append(rel)
+                except OSError:
+                    continue
+    untracked = [p for p in present if p not in tracked]
+    if untracked:
+        p = _run_git(["check-ignore", "--no-index", "--stdin", "-z"], root, None, "\0".join(untracked), None, True)
+        ignored = set(x for x in p.stdout.split("\0") if x)
+        untracked = [x for x in untracked if x not in ignored]
+    skipped = [x for x in untracked if any(fnmatch.fnmatch(Path(x).name, pat) for pat in cfg["exclude_untracked"])]
+    untracked = [x for x in untracked if x not in skipped]
+    to_hash = [p for p in present if p in tracked] + untracked
+    shas = git("hash-object", "-w", "--stdin-paths", cwd=root, input="\n".join(to_hash) + "\n").split() if to_hash else []
+    updates = []
+    for path, sha in zip(to_hash, shas):
+        if path in tracked:
+            if tracked[path][1] != sha:
+                updates.append("%s %s\t%s" % (tracked[path][0], sha, path))
+        else:
+            mode = "100755" if os.access(str(rootp / path), os.X_OK) else "100644"
+            updates.append("%s %s\t%s" % (mode, sha, path))
+    off_dirs = set(o for o in offloaded if (rootp / o).is_dir())
+
+    def under_offloaded_dir(path):
+        parts = path.split("/")[:-1]
+        return any("/".join(parts[:i]) in off_dirs for i in range(1, len(parts) + 1))
+    deleted = [p for p in tracked if p not in offloaded and not under_offloaded_dir(p)
+               and not os.path.lexists(str(rootp / p))]
+    with tempfile.TemporaryDirectory() as td:
+        env = git_env(root, {"GIT_INDEX_FILE": str(Path(td) / "index")})
+        git("read-tree", "HEAD", cwd=root, env=env)
+        if updates:
+            git("update-index", "--add", "--index-info", cwd=root, env=env, input="\n".join(updates) + "\n")
+        if deleted:
+            git("update-index", "--force-remove", "-z", "--stdin", cwd=root, env=env, input="\0".join(deleted))
+        tree = git("write-tree", cwd=root, env=env)
+    wip, changed = head, []
+    if tree != git("rev-parse", "HEAD^{tree}", cwd=root):
+        msg = ("baton: work in progress from %s (rebuilt without the git index)\n\n"
+               "Not a real commit. `baton pull` turns it back into uncommitted changes." % cfg["name"])
+        wip = git("commit-tree", tree, "-p", head, "-m", msg, cwd=root, env=git_env(root))
+        changed = [x for x in git("diff", "--name-only", "-z", head, wip, cwd=root).split("\0") if x]
+    return {"head": head, "branch": branch, "wip": wip, "tree": tree, "changed": changed, "skipped": skipped,
+            "assumed_unchanged": len(offloaded)}
+
+
+def remote_url(root, remote):
+    p = _run_git(["remote", "get-url", remote], root, None, None, None, True)
+    return p.stdout.strip() if p.returncode == 0 else None
+
+
+def norm_url(url):
+    u = (url or "").strip().lower()
+    u = re.sub(r"^(https?://|ssh://|git://)", "", u)
+    u = re.sub(r"^[^@/]+@", "", u)
+    u = u.replace(":", "/", 1) if ":" in u.split("/")[0] else u
+    return re.sub(r"(\.git)?/?$", "", u)
+
+
+def gh_repo(root, cfg):
+    """(visibility, permission) from gh, cached per remote url. (None, None) if unknown."""
+    url = remote_url(root, cfg["remote"])
+    if not url or "github.com" not in url:
+        return None, None
+    cache_f = BATON_HOME / "visibility.json"
+    try:
+        cache = json.loads(cache_f.read_text())
+    except (OSError, ValueError):
+        cache = {}
+    hit = cache.get(url)
+    if isinstance(hit, dict) and time.time() - hit.get("ts", 0) < 86400:
+        return hit.get("visibility"), hit.get("permission")
+    if not shutil.which("gh"):
+        return None, None
+    try:
+        p = subprocess.run(["gh", "repo", "view", url, "--json", "visibility,viewerPermission"],
+                           capture_output=True, text=True, cwd=str(root), timeout=20)
+    except subprocess.TimeoutExpired:
+        return None, None
+    if p.returncode != 0:
+        return None, None
+    d = json.loads(p.stdout)
+    vis, perm = (d.get("visibility") or "").upper() or None, d.get("viewerPermission")
+    cache[url] = {"visibility": vis, "permission": perm, "ts": time.time()}
+    BATON_HOME.mkdir(parents=True, exist_ok=True)
+    cache_f.write_text(json.dumps(cache, indent=2))
+    return vis, perm
+
+
+def check_visibility(root, cfg):
+    """Refuse to put transcripts on a public GitHub repo."""
+    url = remote_url(root, cfg["remote"])
+    if not url:
+        die("no git remote '%s' in %s (set one, or `baton init --remote <name>`)." % (cfg["remote"], root))
+    if cfg.get("allow_public") or "github.com" not in url:
+        return
+    vis, _ = gh_repo(root, cfg)
+    if vis == "PUBLIC":
+        die("%s is a PUBLIC repo; baton won't push session transcripts there.\n"
+            "  Set \"allow_public\": true in %s if you really mean it." % (url, BATON_HOME / "config.json"))
+    if not vis:
+        say("baton: couldn't confirm %s is private (is `gh` installed and logged in?)" % url, err=True)
+
+
+# --------------------------------------------------------------------------- bundle
+
+def bundle_session(transcript, cfg):
+    """Transcript + side files, redacted. Needs no git, so it always works."""
+    files, redactions = {}, 0
+    raw = transcript.read_text(encoding="utf-8", errors="replace")
+    if cfg["redact"]:
+        raw, redactions = redact(raw)
+    files["session.jsonl.gz"] = gzip.compress(raw.encode("utf-8"), mtime=0)
+    extra = transcript.with_suffix("")      # <session-id>/  (subagents, large tool results)
+    if extra.is_dir():
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            for f in sorted(extra.rglob("*")):
+                if not f.is_file() or f.stat().st_size > 25 * 1024 * 1024:
+                    continue
+                data = f.read_bytes()
+                if cfg["redact"] and f.suffix in (".jsonl", ".json", ".txt", ".md", ".log", ""):
+                    t, n = redact(data.decode("utf-8", "replace"))
+                    redactions += n
+                    data = t.encode("utf-8")
+                ti = tarfile.TarInfo(str(f.relative_to(extra)))
+                ti.size, ti.mtime = len(data), int(f.stat().st_mtime)
+                tar.addfile(ti, io.BytesIO(data))
+        files["session-extra.tar.gz"] = buf.getvalue()
+    return files, redactions, len(raw)
+
+
+def make_meta(root, transcript, cfg, code, brief, reason, usage, to, redactions, nbytes, error=None):
+    info = transcript_info(transcript)
+    cwd = info["cwd"] or str(root)
+    rel = os.path.relpath(cwd, str(root)) if root and within(cwd, root) else None
+    return {
+        "baton": VERSION,
+        "from": cfg["name"],
+        "to": to,
+        "created_at": now_iso(),
+        "created_ts": time.time(),
+        "reason": reason,
+        "usage": usage or {},
+        "src": {"root": str(root) if root else None, "home": str(HOME), "cwd": cwd},
+        "session": {"id": transcript.stem, "rel_cwd": rel, "title": info["title"],
+                    "messages": info["user"] + info["assistant"], "last_prompt": info["last_prompt"],
+                    "bytes": nbytes},
+        "code": code,
+        "redactions": redactions,
+        "has_brief": bool(brief),
+        "error": error,
+    }
+
+
+def project_key(path):
+    return "%s-%s" % (Path(path).name, hashlib.sha1(str(path).encode()).hexdigest()[:6])
+
+
+def save_local(key, stamp, files, keep):
+    base = BATON_HOME / "backups" / key
+    d = base / stamp
+    d.mkdir(parents=True, exist_ok=True)
+    for name, data in files.items():
+        (d / name).write_bytes(data)
+    snaps = sorted([p for p in base.iterdir() if p.is_dir() and p.name[:1].isdigit()])
+    for old in snaps[:-keep] if keep and len(snaps) > keep else []:
+        shutil.rmtree(str(old), ignore_errors=True)
+    return d
+
+
+def write_bundle_commit(root, files, message):
+    entries = []
+    with tempfile.TemporaryDirectory() as td:
+        for name in sorted(files):
+            p = Path(td) / name
+            p.write_bytes(files[name])
+            entries.append("100644 blob %s\t%s" % (git("hash-object", "-w", str(p), cwd=root), name))
+    tree = git("mktree", cwd=root, input="\n".join(entries) + "\n")
+    return git("commit-tree", tree, "-m", message, cwd=root, env=git_env(root))
+
+
+def session_ref(name, mode):
+    return "refs/heads/baton/%s-session" % name if mode == "branch" else "refs/baton/%s/session" % name
+
+
+def push_handoff(root, cfg, wip, bundle):
+    """Push code + session. Falls back to a plain branch if the remote refuses custom refs."""
+    mode = cfg.get("session_ref_mode", "hidden")
+    for attempt in (mode, "branch"):
+        try:
+            git("push", "-q", "--no-verify", cfg["remote"],
+                "+%s:refs/heads/baton/%s" % (wip, cfg["name"]),
+                "+%s:%s" % (bundle, session_ref(cfg["name"], attempt)), cwd=root, timeout=NET_TIMEOUT)
+            if attempt != mode:
+                cfg["session_ref_mode"] = attempt
+                save_config(cfg)
+            return attempt
+        except GitStuck:
+            raise
+        except BatonError as e:
+            stderr = str(e).split("failed:\n", 1)[-1]
+            refused = re.search(r"remote rejected|deny|declined|refus|not allowed|invalid ref|funny refname", stderr, re.I)
+            if attempt == "branch" or not refused:
+                raise
+            say("baton: remote refused refs/baton/*; using branch baton/%s-session instead." % cfg["name"], err=True)
+
+
+# --------------------------------------------------------------------------- locking / state
+
+class Lock:
+    def __init__(self, name):
+        self.path = BATON_HOME / "locks" / (name + ".lock")
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if self.path.exists() and time.time() - self.path.stat().st_mtime > 600:
+                self.path.unlink()
+            self.fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            die("another baton run is in progress for this session.")
+        return self
+
+    def __exit__(self, *a):
+        os.close(self.fd)
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def state_file(sid):
+    return BATON_HOME / "state" / ("%s.json" % sid)
+
+
+def load_state(sid):
+    try:
+        return json.loads(state_file(sid).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(sid, st):
+    f = state_file(sid)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(st))
+
+
+# --------------------------------------------------------------------------- push / snapshot
+
+def read_hook_stdin():
+    if sys.stdin is None or sys.stdin.isatty():
+        return {}
+    try:
+        return json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        return {}
+
+
+def spawn_detached(argv):
+    BATON_HOME.mkdir(parents=True, exist_ok=True)
+    log = open(str(BATON_HOME / "baton.log"), "a")
+    log.write("\n[%s] %s\n" % (now_iso(), " ".join(shlex.quote(a) for a in argv)))
+    log.flush()
+    subprocess.Popen([sys.executable, str(SELF), *argv], stdin=subprocess.DEVNULL, stdout=log,
+                     stderr=log, start_new_session=True, close_fds=True)
+
+
+def cmd_push(args, push=True):
+    cfg = load_config()
+    if args.hook:
+        # Called from a Claude Code hook: grab the payload and get out of Claude's way.
+        data = read_hook_stdin()
+        argv = ["push" if push else "snapshot", "--auto", "--reason",
+                args.reason or data.get("hook_event_name", "hook").lower()]
+        for flag, key in (("--session", "session_id"), ("--transcript", "transcript_path"), ("--cwd", "cwd")):
+            if data.get(key):
+                argv += [flag, data[key]]
+        spawn_detached(argv)
+        return 0
+
+    cwd = Path(args.cwd or os.getcwd()).resolve()
+    root = find_git_root(cwd)
+    sid = args.session or (None if args.transcript else os.environ.get("CLAUDE_CODE_SESSION_ID"))
+    transcript = find_transcript(root or cwd, sid, args.transcript)
+    sid = transcript.stem
+    scwd = first_cwd(transcript)
+    if root and scwd and not within(scwd, root) and not args.auto:
+        say("baton: note - session %s was started in %s, outside this repo.\n"
+            "  It will be handed over anyway (it lands in the repo root on the other side)." % (short(sid), scwd), err=True)
+    to = args.to or cfg.get("partner")
+    reason = args.reason or ("auto" if args.auto else "manual")
+
+    st = load_state(sid)
+    if args.auto:
+        if time.time() - st.get("last_auto", 0) < 120:
+            say("baton: auto handoff for %s ran <2 min ago, skipping." % short(sid))
+            return 0
+        st["last_auto"] = time.time()
+        save_state(sid, st)
+
+    brief = None
+    if args.brief:
+        brief = Path(args.brief).read_text() if args.brief != "-" else sys.stdin.read()
+    if args.note:
+        brief = (brief + "\n\n" if brief else "") + "**Note from %s:** %s\n" % (cfg["name"], args.note)
+    usage = json.loads(args.usage) if args.usage else None
+
+    with Lock(sid):
+        # 1. Conversation backup first: needs no git, so it survives a broken/iCloud repo.
+        files, redactions, nbytes = bundle_session(transcript, cfg)
+        if brief:
+            files["HANDOFF.md"] = brief.encode("utf-8")
+        stamp = now_stamp() + "-" + slug(reason)
+        local = save_local(project_key(root or cwd), stamp, files, cfg["keep_backups"])
+
+        # 2. Code snapshot.
+        code, error = None, None
+        if root:
+            try:
+                code = snapshot_code(root, cfg)
+            except GitStuck as e:
+                error = str(e)
+        meta = make_meta(root, transcript, cfg, code, brief, reason, usage, to, redactions, nbytes, error)
+        files["meta.json"] = (json.dumps(meta, indent=2) + "\n").encode("utf-8")
+        (local / "meta.json").write_bytes(files["meta.json"])
+        if error:
+            st = load_state(sid)
+            st.update({"last_backup": time.time(), "last_error": time.time(), "error": error})
+            save_state(sid, st)
+            if args.auto:
+                notify("baton couldn't hand off", "Repo looks stuck in iCloud. Conversation saved locally; run `baton doctor --fix`.")
+            die("%s\n  The conversation itself is backed up: %s" % (error, local))
+
+        # 3. Skip a redundant auto push (same transcript + same code as last time).
+        tstat = transcript.stat()
+        sig = hashlib.sha1(("%s:%s:%s:%s" % (tstat.st_size, tstat.st_mtime, code and code["tree"],
+                                             brief or "")).encode()).hexdigest()
+        if args.auto and push and st.get("last_sig") == sig:
+            say("baton: nothing changed since the last handoff, skipping push.")
+            push = False
+
+        pushed = None
+        if push and not root:
+            say("baton: %s isn't a git repo, so this is a local backup only." % cwd, err=True)
+        if push and root:
+            try:
+                check_visibility(root, cfg)
+                msg = "baton: %s -> %s | %s | %s" % (cfg["name"], to or "?", meta["session"]["title"] or sid, reason)
+                bundle = write_bundle_commit(root, files, msg)
+                pushed = push_handoff(root, cfg, code["wip"], bundle)
+            except BatonError as e:
+                st = load_state(sid)
+                st.update({"last_backup": time.time(), "last_error": time.time(), "error": str(e)})
+                save_state(sid, st)
+                if args.auto:
+                    notify("baton couldn't hand off", "Push failed; conversation saved locally. Run `baton doctor`.")
+                die("%s\n  The conversation itself is backed up: %s" % (e, local))
+        st = load_state(sid)
+        st.update({"last_backup": time.time(), "to": to, "last_reason": reason, "last_error": None, "error": None})
+        if pushed:
+            st.update({"last_push": time.time(), "last_sig": sig})
+        save_state(sid, st)
+
+    title = meta["session"]["title"] or "untitled"
+    say("baton ▸ %s" % ("handed off%s" % (" to " + to if to else "") if pushed else "backed up locally"))
+    say("  session  %s  \"%s\"  (%d messages%s)" % (
+        short(sid), title, meta["session"]["messages"],
+        ", %d secret(s) redacted" % redactions if redactions else ""))
+    if code:
+        dirty = "+ %d uncommitted file(s)" % len(code["changed"]) if code["changed"] else "clean tree"
+        say("  code     %s @ %s %s%s" % (code["branch"] or "detached", short(code["head"]), dirty,
+                                         " -> %s/baton/%s" % (cfg["remote"], cfg["name"]) if pushed else ""))
+        if code["skipped"]:
+            say("  skipped  %s  (secret-looking untracked files stay on this machine)" % ", ".join(code["skipped"]))
+    say("  backup   %s" % local)
+    if pushed:
+        say("  next     %s runs:  baton pull" % (to or "your teammate"))
+    if args.auto and pushed:
+        notify("baton", "Auto handoff (%s): session pushed%s." % (reason, " for " + to if to else ""))
+    return 0
+
+
+def cmd_snapshot(args):
+    return cmd_push(args, push=False)
+
+
+# --------------------------------------------------------------------------- pull
+
+def fetch_handoffs(root, cfg):
+    r = cfg["remote"]
+    git("fetch", "-q", "--no-tags", r,
+        "+refs/baton/*:refs/baton-remote/*",
+        "+refs/heads/baton/*:refs/remotes/%s/baton/*" % r, cwd=root, timeout=NET_TIMEOUT)
+    out = {}
+    refs = git("for-each-ref", "--format=%(refname)", "refs/baton-remote/", "refs/remotes/%s/baton/" % r,
+               cwd=root).splitlines()
+    for ref in refs:
+        m = (re.match(r"refs/baton-remote/([^/]+)/session$", ref)
+             or re.match(r"refs/remotes/%s/baton/(.+)-session$" % re.escape(r), ref))
+        if not m:
+            continue
+        try:
+            meta = json.loads(git("cat-file", "blob", ref + ":meta.json", cwd=root))
+        except (BatonError, ValueError):
+            continue
+        who = m.group(1)
+        if who not in out or meta.get("created_ts", 0) > out[who][1].get("created_ts", 0):
+            out[who] = (ref, meta)
+    return out
+
+
+def pick_handoff(handoffs, cfg, who):
+    if who:
+        if who not in handoffs:
+            die("no handoff from '%s' on this remote. Available: %s" % (who, ", ".join(handoffs) or "none"))
+        return who
+    others = {k: v for k, v in handoffs.items() if k != cfg["name"]}
+    if cfg.get("partner") in others:
+        return cfg["partner"]
+    if not others:
+        die("nothing to pull - no one else has handed off on this repo yet.")
+    return max(others, key=lambda k: others[k][1].get("created_ts", 0))
+
+
+def describe(meta, brief=None):
+    s, c, u = meta["session"], meta.get("code") or {}, meta.get("usage") or {}
+    lines = ["  from     %s, %s (%s)" % (meta["from"], ago(meta["created_ts"]), meta["reason"]),
+             "  session  %s  \"%s\"  (%d messages)" % (short(s["id"]), s.get("title") or "untitled", s.get("messages", 0))]
+    if c:
+        lines.append("  code     %s @ %s%s" % (c.get("branch") or "detached", short(c["head"]),
+                                             " + %d uncommitted file(s)" % len(c["changed"]) if c.get("changed") else ""))
+    if u:
+        lines.append("  usage    " + "  ".join("%s %s%%" % (k, round(v)) for k, v in u.items() if v is not None))
+    if brief:
+        lines += ["", "  ── handoff brief " + "─" * 40] + ["  " + l for l in brief.rstrip().splitlines()]
+    return "\n".join(lines)
+
+
+def restore_code(root, code, who, force):
+    base, wip, branch = code["head"], code["wip"], code.get("branch")
+    if not git_ok("cat-file", "-e", wip + "^{commit}", cwd=root):
+        die("code snapshot %s isn't available locally - did the fetch fail?" % short(wip))
+    note = []
+    if branch and git_ok("rev-parse", "--verify", "-q", "refs/heads/" + branch, cwd=root):
+        local = git("rev-parse", "refs/heads/" + branch, cwd=root)
+        if local != base and not git_ok("merge-base", "--is-ancestor", local, base, cwd=root):
+            if not force:
+                die("your local '%s' has commits %s doesn't have.\n"
+                    "  Push them / merge first, or re-run with --force (your branch is saved as baton-backup/%s)."
+                    % (branch, who, branch))
+            bk = "baton-backup/%s-%s" % (branch, now_stamp())
+            git("branch", bk, local, cwd=root)
+            note.append("old '%s' saved as %s" % (branch, bk))
+    if git("status", "--porcelain", cwd=root):
+        git("stash", "push", "-u", "-q", "-m", "baton: auto-stash before taking over from %s (%s)" % (who, now_stamp()),
+            cwd=root)
+        note.append("your uncommitted changes were stashed (git stash list)")
+    if branch:
+        git("checkout", "-q", "-B", branch, wip, cwd=root)
+    else:
+        git("checkout", "-q", "--detach", wip, cwd=root)
+    git("reset", "-q", "--mixed", base, cwd=root)
+    return note
+
+
+def import_session(root, ref, meta):
+    raw = gzip.decompress(git_bytes("cat-file", "blob", ref + ":session.jsonl.gz", cwd=root)).decode("utf-8")
+    src, s = meta["src"], meta["session"]
+    rel = s.get("rel_cwd")
+    dest_cwd = (root / rel).resolve() if rel not in (None, ".") else root
+    rewrite = path_rewriter([(src.get("root"), str(root)), (src.get("home"), str(HOME))])
+    if rel is None and src.get("cwd"):
+        # Session lived outside the repo: only re-point its cwd fields at the repo.
+        cwd_rx = re.compile(r'"cwd":"%s"' % re.escape(src["cwd"]))
+        inner = rewrite
+        rewrite = lambda t: inner(cwd_rx.sub('"cwd":%s' % json.dumps(str(root)), t))  # noqa: E731
+    extras = None
+    if git_ok("cat-file", "-e", ref + ":session-extra.tar.gz", cwd=root):
+        extras = read_tar(git_bytes("cat-file", "blob", ref + ":session-extra.tar.gz", cwd=root))
+    target = install_transcript(raw, extras, dest_cwd, rewrite, s["id"], project_key(root))
+    return s["id"], dest_cwd, target
+
+
+def cmd_pull(args):
+    cfg = load_config()
+    cwd = Path(args.cwd or os.getcwd()).resolve()
+    root = repo_root(cwd)
+    if not root:
+        die("run `baton pull` inside your clone of the project repo.")
+    handoffs = fetch_handoffs(root, cfg)
+    who = pick_handoff(handoffs, cfg, args.frm)
+    ref, meta = handoffs[who]
+    brief = git("cat-file", "blob", ref + ":HANDOFF.md", cwd=root) if meta.get("has_brief") else None
+
+    if args.info:
+        say("baton ▸ waiting on %s's remote\n%s" % (cfg["remote"], describe(meta, brief)))
+        return 0
+
+    notes = restore_code(root, meta["code"], who, args.force) if meta.get("code") and not args.no_code else []
+    sid, dest_cwd, _ = import_session(root, ref, meta)
+
+    pend = BATON_HOME / "pending"
+    pend.mkdir(parents=True, exist_ok=True)
+    (pend / ("%s.json" % sid)).write_text(json.dumps({"from": who, "meta": meta, "brief": brief,
+                                                     "cwd": str(dest_cwd), "ts": time.time()}))
+
+    say("baton ▸ took over from %s\n%s" % (who, describe(meta, brief)))
+    for n in notes:
+        say("  note     " + n)
+    say("")
+    say("  resume   cd %s && claude --resume %s" % (shlex.quote(str(dest_cwd)), sid))
+    say("           (VS Code: open the folder, then pick it from Claude's past conversations)")
+    say("  hand back with /handoff in Claude, or:  baton push")
+    if args.resume:
+        if not shutil.which("claude"):
+            die("`claude` isn't on PATH.")
+        os.chdir(str(dest_cwd))
+        os.execvp("claude", ["claude", "--resume", sid])
+    return 0
+
+
+def cmd_list(args):
+    cfg = load_config()
+    root = repo_root(Path(os.getcwd()))
+    if not root:
+        die("run inside a project repo.")
+    handoffs = fetch_handoffs(root, cfg)
+    if not handoffs:
+        say("no handoffs on %s yet." % cfg["remote"])
+    for who, (ref, meta) in sorted(handoffs.items(), key=lambda kv: -kv[1][1].get("created_ts", 0)):
+        say("%s%s\n%s\n" % (who, "  (you)" if who == cfg["name"] else "", describe(meta)))
+    return 0
+
+
+# --------------------------------------------------------------------------- doctor (iCloud fix)
+
+CLONE_SEARCH = ("code", "dev", "src", "Projects", "projects", "repos", "git", "Developer", "work", "")
+
+
+def config_remote_url(repo, remote="origin"):
+    """Read a remote url straight from .git/config (no git process; skips evicted files)."""
+    cfgf = git_dir_of(repo) / "config"
+    if not cfgf.exists():
+        return None
+    try:
+        text = cfgf.read_text(errors="replace")
+    except OSError:
+        return None
+    m = re.search(r'\[remote "%s"\][^\[]*?url\s*=\s*(\S+)' % re.escape(remote), text)
+    return m.group(1) if m else None
+
+
+def find_clones(url, exclude):
+    want, hits = norm_url(url), []
+    for sub in CLONE_SEARCH:
+        base = HOME / sub if sub else HOME
+        if not base.is_dir():
+            continue
+        try:
+            entries = list(base.iterdir())
+        except OSError:
+            continue
+        for d in entries:
+            if not d.is_dir() or d.name.startswith(".") or d.name in ("Library", "Documents", "Desktop", "node_modules"):
+                continue
+            try:
+                d = d.resolve()
+            except OSError:
+                continue
+            if within(d, exclude) or icloud_location(d):
+                continue
+            if (d / ".git").exists() and norm_url(config_remote_url(d) or "") == want and d not in hits:
+                hits.append(d)
+    return hits
+
+
+def rescue_work(old_root, new_root, cfg):
+    """Carry the iCloud copy's uncommitted work into new_root. Returns a status line."""
+    try:
+        code = snapshot_code(old_root, cfg)
+    except BatonError as e:
+        return "couldn't read the old copy's changes (%s) - uncommitted work NOT rescued" % str(e).splitlines()[0]
+    caveat = ""
+    if code.get("assumed_unchanged"):
+        caveat = (" [git index was stuck in iCloud: compared the files on disk to %s; %d offloaded file(s) "
+                  "assumed unchanged]" % (short(code["head"]), code["assumed_unchanged"]))
+    if not code["changed"]:
+        return "no uncommitted work in the old copy (it was at %s %s)%s" % (
+            code["branch"] or "detached", short(code["head"]), caveat)
+    tmp_ref = "refs/baton-rescue/wip"
+    git("push", "-q", "--no-verify", str(new_root), "+%s:%s" % (code["wip"], tmp_ref), cwd=old_root, timeout=NET_TIMEOUT)
+    try:
+        br = code["branch"]
+        cur = _run_git(["symbolic-ref", "--short", "-q", "HEAD"], new_root, None, None, None, True).stdout.strip()
+        clean = not git("status", "--porcelain", cwd=new_root)
+        same_line = cur == br and git_ok("merge-base", "--is-ancestor", "HEAD", code["head"], cwd=new_root)
+        if clean and same_line:
+            restore_code(new_root, code, "your iCloud copy", False)
+            return "restored %d uncommitted file(s) on %s, exactly as they were%s" % (len(code["changed"]), br, caveat)
+        name = "baton-rescue/%s-%s" % (slug(br or "detached"), now_stamp())
+        git("branch", name, code["wip"], cwd=new_root)
+        return ("saved %d uncommitted file(s) as branch %s (the old copy was on %s; review with "
+                "`git diff %s %s`)%s" % (len(code["changed"]), name, br or "a detached HEAD", short(code["head"]), name, caveat))
+    finally:
+        _run_git(["update-ref", "-d", tmp_ref], new_root, None, None, None, True)
+
+
+def rescue_refs(old_root, new_root):
+    """Carry over what only lives in the old copy: unpushed branches and stashes. Idempotent."""
+    notes = []
+    for line in git("for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads", cwd=old_root).splitlines():
+        b, sha = line.rsplit(" ", 1)
+        if git_ok("cat-file", "-e", sha + "^{commit}", cwd=new_root):
+            continue
+        target = b
+        if git_ok("rev-parse", "--verify", "-q", "refs/heads/" + b, cwd=new_root):
+            target = "baton-rescue/%s-%s" % (b, now_stamp())
+        git("push", "-q", "--no-verify", str(new_root), "+%s:refs/heads/%s" % (sha, target), cwd=old_root,
+            timeout=NET_TIMEOUT)
+        notes.append("unpushed branch %s -> %s" % (b, target))
+    p = _run_git(["stash", "list", "--format=%H%x09%gs"], old_root, None, None, None, True)
+    stashes = [l.split("\t", 1) for l in p.stdout.splitlines() if "\t" in l] if p.returncode == 0 else []
+    have = set(_run_git(["stash", "list", "--format=%H"], new_root, None, None, None, True).stdout.split())
+    for sha, msg in reversed(stashes):          # oldest first, so stash order is kept
+        if sha in have:
+            continue
+        tmp = "refs/baton-rescue/stash"
+        git("push", "-q", "--no-verify", str(new_root), "+%s:%s" % (sha, tmp), cwd=old_root, timeout=NET_TIMEOUT)
+        try:
+            git("stash", "store", "-m", "baton rescue (iCloud copy): %s" % msg, sha, cwd=new_root)
+        finally:
+            _run_git(["update-ref", "-d", tmp], new_root, None, None, None, True)
+        notes.append("stash \"%s\" -> git stash list" % msg)
+    return notes
+
+
+def migrate_sessions(old_root, new_root):
+    """Copy Claude sessions (and project memory) from old_root to new_root, paths rewritten."""
+    rewrite = path_rewriter([(str(old_root), str(new_root))])
+    moved, key = [], project_key(new_root)
+    for f in sessions_under(old_root):
+        rel = os.path.relpath(first_cwd(f), str(old_root))
+        dest_cwd = new_root if rel == "." else (new_root / rel)
+        extra, extras = f.with_suffix(""), {}
+        if extra.is_dir():
+            for x in extra.rglob("*"):
+                if x.is_file():
+                    extras[str(x.relative_to(extra))] = x.read_bytes()
+        install_transcript(f.read_text(encoding="utf-8", errors="replace"), extras, dest_cwd, rewrite, f.stem, key)
+        moved.append(f.stem)
+    mem_src = projects_dir() / encode_project(old_root) / "memory"
+    mem_dst = projects_dir() / encode_project(new_root) / "memory"
+    if mem_src.is_dir():
+        for x in mem_src.rglob("*"):
+            out = mem_dst / x.relative_to(mem_src)
+            if x.is_file() and not out.exists():
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(rewrite(x.read_text(errors="replace")))
+    return moved
+
+
+def fix_icloud(old_root, cfg, dest=None):
+    ev, _ = scan_dataless(git_dir_of(old_root))
+    if ev:   # .git is small (MBs); pull it down first so git and the remote url are readable
+        _, failed = materialize(ev, label="%d git files" % len(ev))
+        if failed:
+            say("  ! %d git file(s) wouldn't download from iCloud; continuing with what's readable" % failed)
+    url = config_remote_url(old_root, cfg["remote"])
+    if not dest:
+        clones = find_clones(url, old_root) if url else []
+        dest = clones[0] if clones else HOME / "code" / old_root.name
+    dest = Path(dest).expanduser().resolve()
+    if icloud_location(dest):
+        die("%s is also in iCloud - pick a folder outside it with --to." % dest)
+    say("baton ▸ moving work out of iCloud")
+    say("  from     %s" % old_root)
+    say("  to       %s%s" % (dest, "  (existing clone)" if dest.exists() else ""))
+    if not dest.exists():
+        if not url:
+            die("couldn't read the remote url of %s; clone it yourself and re-run with --to <clone>." % old_root)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        head = (git_dir_of(old_root) / "HEAD").read_text(errors="replace").strip()
+        branch = head[len("ref: refs/heads/"):] if head.startswith("ref: refs/heads/") else None
+        try:   # same branch as the old copy, so rescued work lands exactly where it was
+            if not branch:
+                raise BatonError("detached")
+            git("clone", "-q", "-b", branch, url, str(dest), timeout=NET_TIMEOUT * 3)
+        except GitStuck:
+            raise
+        except BatonError:
+            shutil.rmtree(str(dest), ignore_errors=True)
+            git("clone", "-q", url, str(dest), timeout=NET_TIMEOUT * 3)
+    elif not (dest / ".git").exists():
+        die("%s exists and isn't a git repo." % dest)
+    say("  work     " + rescue_work(old_root, dest, cfg))
+    try:
+        for n in rescue_refs(old_root, dest):
+            say("  rescued  " + n)
+    except BatonError as e:
+        say("  ! couldn't check branches/stashes: %s" % str(e).splitlines()[0])
+    moved = migrate_sessions(old_root, dest)
+    say("  sessions %d Claude conversation(s) now resumable from %s" % (len(moved), dest))
+    say("")
+    say("  open it  code %s      (or: cd %s && claude --resume)" % (shlex.quote(str(dest)), shlex.quote(str(dest))))
+    say("  The iCloud copy was left untouched - delete it whenever you like.")
+    return dest
+
+
+def check(ok, label, detail="", hint=""):
+    mark = "\033[32m✓\033[0m" if ok is True else "\033[33m!\033[0m" if ok is None else "\033[31m✗\033[0m"
+    say("  %s %s%s" % (mark, label, ("  - " + detail) if detail else ""))
+    if hint and ok is not True:
+        say("      %s" % hint)
+    return ok
+
+
+def doctor_repo(root, cfg, fix=False, dest=None):
+    say("%s" % root)
+    st = icloud_status(root)
+    problem = False
+    if st["git_evicted"]:
+        problem = True
+        check(False, "iCloud has offloaded %d of %d git files" % (len(st["git_evicted"]), st["git_total"]),
+              st["location"] or "", "git (and baton) will time out here. Fix: baton doctor --fix")
+    elif st["location"]:
+        check(None, "repo is inside %s" % st["location"],
+              "works now, but iCloud can offload it at any time", "Recommended: baton doctor --fix")
+        problem = True
+    else:
+        check(True, "not in iCloud")
+    if st["tree_evicted"]:
+        check(None, "%d of %d project files are offloaded" % (st["tree_evicted"], st["tree_total"]))
+    n = len(sessions_under(root))
+    check(True if n else None, "%d Claude session(s) for this folder" % n)
+    if not st["git_evicted"]:
+        url = remote_url(root, cfg["remote"])
+        check(bool(url), "remote %s" % cfg["remote"], url or "missing")
+        if url and "github.com" in url:
+            vis, perm = gh_repo(root, cfg)
+            if vis:
+                check(vis != "PUBLIC" or cfg["allow_public"], "visibility %s" % vis.lower())
+                check(perm in ("ADMIN", "MAINTAIN", "WRITE"), "your permission: %s" % (perm or "?").lower())
+            else:
+                check(None, "couldn't ask GitHub about this repo", hint="install/login gh:  brew install gh && gh auth login")
+    if problem and fix:
+        say("")
+        return fix_icloud(root, cfg, dest)
+    return None if not problem else False
+
+
+def repos_with_sessions():
+    roots = []
+    pdir = projects_dir()
+    if not pdir.exists():
+        return roots
+    for d in pdir.iterdir():
+        if not d.is_dir():
+            continue
+        js = sorted(d.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+        c = first_cwd(js[0]) if js else None
+        r = find_git_root(c) if c and Path(c).exists() else None
+        if r and r not in roots:
+            roots.append(r)
+    return roots
+
+
+def cmd_doctor(args):
+    cfg = load_config()
+    if args.all:
+        roots = repos_with_sessions()
+    else:
+        start = Path(args.path or os.getcwd()).expanduser().resolve()
+        r = find_git_root(start)
+        if not r:
+            die("%s isn't inside a git repo (use --all to check every repo you've used Claude in)." % start)
+        roots = [r]
+    install_ok = (CLAUDE_HOME / "settings.json").exists() and str(SELF) in (CLAUDE_HOME / "settings.json").read_text()
+    say("baton %s doctor" % VERSION)
+    check(install_ok, "Claude Code hooks + statusline", "" if install_ok else "not installed", "run: baton setup")
+    check(bool(shutil.which("gh")) or None, "GitHub CLI", "" if shutil.which("gh") else "optional, used to confirm repos are private")
+    bad = []
+    for r in roots:
+        say("")
+        res = doctor_repo(r, cfg, fix=args.fix, dest=args.to)
+        if res is False:
+            bad.append(r)
+    if bad and not args.fix:
+        say("\nfix with:  baton doctor --fix%s" % ("" if len(bad) == 1 and not args.all else "  --path <repo>"))
+    return 1 if bad and not args.fix else 0
+
+
+# --------------------------------------------------------------------------- statusline + hooks
+
+def color(pct, th):
+    if pct is None:
+        return ""
+    return "\033[31m" if pct >= th else "\033[33m" if pct >= th - 15 else "\033[2m"
+
+
+def cmd_statusline(args):
+    cfg = load_config()
+    raw = sys.stdin.read() if not sys.stdin.isatty() else "{}"
+    try:
+        data = json.loads(raw or "{}")
+    except ValueError:
+        data = {}
+    th = float(cfg["threshold"])
+    sid = data.get("session_id")
+    rl = data.get("rate_limits") or {}
+    metrics = {
+        "context": (data.get("context_window") or {}).get("used_percentage"),
+        "five_hour": (rl.get("five_hour") or {}).get("used_percentage"),
+        "seven_day": (rl.get("seven_day") or {}).get("used_percentage"),
+    }
+    resets = {k: (rl.get(k) or {}).get("resets_at") for k in ("five_hour", "seven_day")}
+
+    fired = None
+    if sid and cfg["auto_action"] != "off":
+        st, changed = load_state(sid), False
+        for m in cfg["watch"]:
+            v = metrics.get(m)
+            if v is None:
+                continue
+            key = "armed_" + m
+            if m == "context":
+                armed = st.get(key, True)
+                if v >= th and armed:
+                    fired, st[key], changed = m, False, True
+                elif v < th - 10 and not armed:       # context dropped (compaction): re-arm
+                    st[key], changed = True, True
+            else:
+                window = resets.get(m) or "?"
+                if v >= th and st.get(key) != window:
+                    fired, st[key], changed = m, window, True
+            if fired:
+                break
+        if changed:
+            save_state(sid, st)
+        if fired:
+            cwd = data.get("cwd") or (data.get("workspace") or {}).get("current_dir") or os.getcwd()
+            argv = [cfg["auto_action"], "--auto", "--reason", "%s-%d%%" % (fired.replace("_", "-"), metrics[fired]),
+                    "--session", sid, "--cwd", cwd, "--usage", json.dumps(metrics)]
+            if data.get("transcript_path"):
+                argv += ["--transcript", data["transcript_path"]]
+            spawn_detached(argv)
+
+    out = []
+    if cfg.get("chain_statusline"):
+        try:
+            p = subprocess.run(cfg["chain_statusline"], shell=True, input=raw, capture_output=True,
+                               text=True, timeout=3)
+            if p.stdout.strip():
+                out.append(p.stdout.rstrip("\n"))
+        except subprocess.TimeoutExpired:
+            pass
+    labels = {"context": "ctx", "five_hour": "5h", "seven_day": "7d"}
+    seg = []
+    for m in ("context", "five_hour", "seven_day"):
+        v = metrics[m]
+        if v is not None:
+            seg.append("%s%s %d%%\033[0m" % (color(v, th), labels[m], round(v)))
+    st = load_state(sid) if sid else {}
+    if fired:
+        seg.append("\033[35m⇄ handing off…\033[0m")
+    elif st.get("last_error") and st["last_error"] >= (st.get("last_push") or 0):
+        seg.append("\033[31m⇄ baton ✗ run: baton doctor\033[0m")
+    elif st.get("last_push"):
+        seg.append("\033[35m⇄ baton %s\033[0m" % ago(st["last_push"]))
+    elif st.get("last_backup"):
+        seg.append("\033[2m⇄ backup %s\033[0m" % ago(st["last_backup"]))
+    line = " · ".join(seg)
+    if out:
+        say(out[0] + ("  " + line if line else ""))
+        for extra in out[1:]:
+            say(extra)
+    else:
+        say(line)
+    return 0
+
+
+def cmd_hook(args):
+    if args.event != "session-start":
+        return 0
+    data = read_hook_stdin()
+    pend = BATON_HOME / "pending"
+    sid, cwd = data.get("session_id"), data.get("cwd")
+    f = pend / ("%s.json" % sid) if sid else None
+    if not (f and f.exists()) and pend.exists():
+        # resume may fork a new id: fall back to a fresh pending import for the same folder
+        recent = [p for p in pend.glob("*.json")
+                  if time.time() - p.stat().st_mtime < 6 * 3600 and json.loads(p.read_text()).get("cwd") == cwd]
+        f = max(recent, key=lambda p: p.stat().st_mtime) if recent else None
+    if not (f and f.exists()):
+        return 0
+    p = json.loads(f.read_text())
+    f.unlink()
+    meta, code = p["meta"], p["meta"].get("code") or {}
+    cfg = load_config()
+    ctx = ["[baton] This conversation was just handed over: %s worked on it on their machine and passed it to %s "
+           "(%s). Everything above is %s's session; you are now on %s's machine at %s." % (
+               p["from"], cfg["name"], meta["created_at"], p["from"], cfg["name"], p["cwd"])]
+    if code:
+        ctx.append("Their code state was restored here: branch %s at %s, with %d uncommitted file(s) as unstaged changes."
+                   % (code.get("branch") or "(detached)", short(code["head"]), len(code.get("changed") or [])))
+    if meta.get("redactions"):
+        ctx.append("%d secret(s) were replaced with %s in the transcript; ask %s for real values if needed."
+                   % (meta["redactions"], REDACTED, p["from"]))
+    if p.get("brief"):
+        ctx.append("Their handoff brief:\n" + p["brief"])
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "\n".join(ctx)}}))
+    return 0
+
+
+# --------------------------------------------------------------------------- install / setup
+
+HANDOFF_SKILL = """---
+name: handoff
+description: Hand this Claude Code session and its uncommitted work to a teammate with baton, so they can resume this exact conversation on their machine. Use when the user types /handoff or asks to hand off, pass the baton, or give this task to their partner.
+---
+
+Hand this session off with baton. Extra instructions from the user: $ARGUMENTS
+
+1. Write a handoff brief to a new temp file (`mktemp -t baton-brief`). The reader is the teammate who will
+   resume this exact conversation, so they will also have the full history, but they need the current state
+   in 30 seconds. Use these headings and keep it under ~40 lines:
+   - **Goal**: what we're trying to get done, in one or two lines
+   - **Done**: what's finished and verified
+   - **In flight**: what was happening at the moment of handoff (half-edited files, running processes, open questions)
+   - **Next steps**: an ordered, concrete list (file paths, commands)
+   - **Gotchas**: decisions made and why, dead ends to avoid, env/setup quirks
+   - **How to verify**: the commands that prove it works
+2. Run `__BATON__ push --brief <that file>`. Add `--to <name>` if the user named someone other than the default partner.
+3. Report the result in two or three lines. Do not commit, stash or reset anything yourself; baton snapshots the
+   working tree without touching it. If baton says git timed out or mentions iCloud, tell the user to run
+   `__BATON__ doctor --fix` (the conversation itself was still backed up locally).
+"""
+
+PICKUP_SKILL = """---
+name: pickup
+description: Take over a Claude Code session a teammate handed off with baton. Restores their branch and uncommitted changes and imports their conversation. Use when the user types /pickup or says to pick up or take over their partner's work.
+---
+
+Pick up a teammate's handoff with baton. Extra instructions from the user: $ARGUMENTS
+
+1. Run `__BATON__ pull --info` (add `--from <name>` if the user named someone) and show the user what is waiting.
+2. If `git status --porcelain` shows local changes, say that baton will stash them, then run `__BATON__ pull`
+   (same `--from`).
+3. Summarise the brief in a few lines. Tell the user the full conversation was imported: to continue *that*
+   conversation (with all its context), run the printed `claude --resume <id>` command, or open it from the
+   past-conversations list in the VS Code extension. Offer to start on the first next step here as well.
+"""
+
+
+def is_ours(cmd):
+    return str(SELF) in (cmd or "") or bool(
+        re.search(r"(^|/)baton['\"]?\s+(statusline|snapshot|push|hook)\b", cmd or ""))
+
+
+def install_claude(cfg):
+    settings = CLAUDE_HOME / "settings.json"
+    data = json.loads(settings.read_text()) if settings.exists() else {}
+    if settings.exists():
+        shutil.copy2(str(settings), str(settings.with_name("settings.json.baton-backup-%s" % now_stamp())))
+    exe = shlex.quote(str(SELF))
+
+    sl = data.get("statusLine") or {}
+    if sl.get("command") and not is_ours(sl["command"]):
+        cfg["chain_statusline"] = sl["command"]
+    data["statusLine"] = {"type": "command", "command": "%s statusline" % exe, "padding": 0}
+
+    hooks = data.setdefault("hooks", {})
+    for event in list(hooks):
+        for grp in hooks[event]:
+            grp["hooks"] = [h for h in grp.get("hooks", []) if not is_ours(h.get("command"))]
+        hooks[event] = [g for g in hooks[event] if g.get("hooks")]
+    hooks.setdefault("PreCompact", []).append(
+        {"matcher": "auto", "hooks": [{"type": "command", "command": "%s push --hook --reason pre-compact" % exe, "timeout": 15}]})
+    hooks.setdefault("SessionStart", []).append(
+        {"matcher": "resume", "hooks": [{"type": "command", "command": "%s hook session-start" % exe, "timeout": 10}]})
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(json.dumps(data, indent=2) + "\n")
+    save_config(cfg)
+    for name, body in (("handoff", HANDOFF_SKILL), ("pickup", PICKUP_SKILL)):
+        d = CLAUDE_HOME / "skills" / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "SKILL.md").write_text(body.replace("__BATON__", exe))
+    return settings
+
+
+def cmd_install(args):
+    cfg = load_config()
+    settings = install_claude(cfg)
+    say("baton ▸ installed into %s" % settings)
+    say("  statusline  context / 5h / 7d usage; auto %s at %s%%%s" % (
+        cfg["auto_action"], cfg["threshold"], "  (your old statusline is kept in front)" if cfg.get("chain_statusline") else ""))
+    say("  hooks       PreCompact(auto) -> %s,  SessionStart(resume) -> handoff context" % cfg["auto_action"])
+    say("  skills      /handoff  /pickup")
+    say("  Restart Claude Code (or reload the VS Code window) to pick it up.")
+    return 0
+
+
+def cmd_setup(args):
+    """Everything in one go: identity, Claude Code wiring, health check, iCloud fix, invite line."""
+    cfg = load_config()
+    fresh = not (BATON_HOME / "config.json").exists()
+    if args.name:
+        cfg["name"] = slug(args.name)
+    elif fresh:
+        cfg["name"] = detect_name()
+    if args.partner:
+        cfg["partner"] = slug(args.partner)
+    save_config(cfg)
+    install_claude(cfg)
+    say("baton %s ▸ set up as '%s'%s" % (VERSION, cfg["name"],
+                                       ", partner '%s'" % cfg["partner"] if cfg.get("partner") else ""))
+    say("  ✓ Claude Code statusline, PreCompact + SessionStart hooks, /handoff and /pickup")
+    say("  ✓ auto handoff at %s%% of %s" % (cfg["threshold"], ", ".join(cfg["watch"])))
+    if not shutil.which("gh"):
+        say("  ! GitHub CLI not found - optional, lets baton confirm repos are private (brew install gh)")
+
+    roots = repos_with_sessions()
+    stuck = []
+    for r in roots:
+        ev, _ = scan_dataless(git_dir_of(r))
+        if ev or icloud_location(r):
+            stuck.append((r, len(ev)))
+    if stuck:
+        say("")
+        say("  iCloud check - these repos have Claude sessions but live in iCloud:")
+        for r, n in stuck:
+            say("    %s%s" % (r, "  (%d git files offloaded - git is broken here)" % n if n else ""))
+        for r, n in stuck:
+            if args.no_fix:
+                break
+            if args.yes or confirm("\n  Move %s out of iCloud now (sessions + uncommitted work come along)?" % r.name):
+                say("")
+                try:
+                    fix_icloud(r, cfg)
+                except BatonError as e:
+                    say("  couldn't fix %s: %s" % (r, e))
+    say("")
+    say("  Send your partner this one line:")
+    say("    curl -fsSL %s | bash -s -- --partner %s" % (INSTALL_URL, cfg["name"]))
+    say("  Restart Claude Code (or reload the VS Code window) to load the hooks.")
+    return 0
+
+
+def cmd_invite(args):
+    cfg = load_config()
+    say("curl -fsSL %s | bash -s -- --partner %s" % (INSTALL_URL, cfg["name"]))
+    return 0
+
+
+def cmd_update(args):
+    app = SELF.parent
+    if not (app / ".git").exists():
+        die("%s isn't a git checkout; reinstall with:  curl -fsSL %s | bash" % (app, INSTALL_URL))
+    before = git("rev-parse", "--short", "HEAD", cwd=app)
+    git("pull", "-q", "--ff-only", cwd=app, timeout=NET_TIMEOUT)
+    after = git("rev-parse", "--short", "HEAD", cwd=app)
+    say("baton ▸ %s" % ("already up to date (%s)" % after if before == after else "updated %s -> %s" % (before, after)))
+    if before != after:
+        subprocess.run([sys.executable, str(SELF), "install"], capture_output=True)
+    return 0
+
+
+def cmd_uninstall(args):
+    cfg = load_config()
+    settings = CLAUDE_HOME / "settings.json"
+    if settings.exists():
+        data = json.loads(settings.read_text())
+        shutil.copy2(str(settings), str(settings.with_name("settings.json.baton-backup-%s" % now_stamp())))
+        if is_ours((data.get("statusLine") or {}).get("command")):
+            if cfg.get("chain_statusline"):
+                data["statusLine"] = {"type": "command", "command": cfg["chain_statusline"]}
+            else:
+                data.pop("statusLine", None)
+        hooks = data.get("hooks", {})
+        for event in list(hooks):
+            for grp in hooks[event]:
+                grp["hooks"] = [h for h in grp.get("hooks", []) if not is_ours(h.get("command"))]
+            hooks[event] = [g for g in hooks[event] if g.get("hooks")]
+            if not hooks[event]:
+                del hooks[event]
+        settings.write_text(json.dumps(data, indent=2) + "\n")
+    for name in ("handoff", "pickup"):
+        shutil.rmtree(str(CLAUDE_HOME / "skills" / name), ignore_errors=True)
+    say("baton ▸ removed hooks, statusline and skills. Config and backups stay in %s." % BATON_HOME)
+    return 0
+
+
+def cmd_status(args):
+    cfg = load_config()
+    say("baton %s   you: %s   partner: %s   auto at %s%% (%s) -> %s" % (
+        VERSION, cfg["name"], cfg.get("partner") or "-", cfg["threshold"], ",".join(cfg["watch"]), cfg["auto_action"]))
+    settings = CLAUDE_HOME / "settings.json"
+    hooked = settings.exists() and str(SELF) in settings.read_text()
+    say("claude hooks: %s   (%s)" % ("installed" if hooked else "NOT installed - run `baton setup`", settings))
+    b = BATON_HOME / "backups"
+    if b.exists():
+        snaps = sorted(b.glob("*/[0-9]*"), key=lambda p: p.stat().st_mtime, reverse=True)[:5]
+        if snaps:
+            say("recent backups:")
+            for p in snaps:
+                say("  %s  %s" % (ago(p.stat().st_mtime).rjust(8), p))
+    return 0
+
+
+def cmd_init(args):
+    cfg = load_config()
+    interactive = tty()
+    for key, prompt in (("name", "Your handle (e.g. leo)"), ("partner", "Your partner's handle (e.g. eli)")):
+        val = getattr(args, key)
+        if val is None and interactive and not (BATON_HOME / "config.json").exists():
+            val = input("%s [%s]: " % (prompt, cfg.get(key) or "")).strip() or cfg.get(key)
+        if val is not None:
+            cfg[key] = slug(val)
+    if args.threshold is not None:
+        cfg["threshold"] = args.threshold
+    if args.auto is not None:
+        cfg["auto_action"] = args.auto
+    if args.remote:
+        cfg["remote"] = args.remote
+    if args.watch:
+        cfg["watch"] = [w.strip() for w in args.watch.split(",") if w.strip()]
+    save_config(cfg)
+    say("saved %s" % (BATON_HOME / "config.json"))
+    say(json.dumps({k: cfg[k] for k in ("name", "partner", "threshold", "watch", "auto_action", "remote")}, indent=2))
+    return 0
+
+
+# --------------------------------------------------------------------------- main
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="baton", description="Hand a live Claude Code session to a teammate and back.")
+    ap.add_argument("--version", action="version", version="baton " + VERSION)
+    sub = ap.add_subparsers(dest="cmd")
+
+    def push_args(p):
+        p.add_argument("--brief", help="markdown file with a handoff brief ('-' for stdin)")
+        p.add_argument("--note", help="one-line note for your teammate")
+        p.add_argument("--to", help="who it's for (default: partner from config)")
+        p.add_argument("--session", help="session id (default: this Claude session, else newest for this repo)")
+        for hidden in ("--transcript", "--cwd", "--usage", "--reason"):
+            p.add_argument(hidden, help=argparse.SUPPRESS)
+        p.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
+        p.add_argument("--hook", action="store_true", help=argparse.SUPPRESS)
+
+    p = sub.add_parser("setup", help="one-shot setup: identity, Claude Code hooks, iCloud check, invite line")
+    p.add_argument("--name")
+    p.add_argument("--partner")
+    p.add_argument("--yes", "-y", action="store_true", help="fix iCloud repos without asking")
+    p.add_argument("--no-fix", action="store_true", help="only report iCloud repos")
+    p.set_defaults(fn=cmd_setup)
+
+    p = sub.add_parser("push", help="snapshot session + code and push them for your teammate")
+    push_args(p)
+    p.set_defaults(fn=cmd_push)
+    p = sub.add_parser("snapshot", help="local backup only (nothing leaves this machine)")
+    push_args(p)
+    p.set_defaults(fn=cmd_snapshot)
+
+    p = sub.add_parser("pull", help="take over the latest handoff: restore code + import the conversation")
+    p.add_argument("--from", dest="frm", help="whose handoff (default: partner, else newest)")
+    p.add_argument("--info", action="store_true", help="just show what's waiting")
+    p.add_argument("--resume", action="store_true", help="launch `claude --resume` straight after")
+    p.add_argument("--force", action="store_true", help="take it even if your local branch diverged")
+    p.add_argument("--no-code", action="store_true", help="import the conversation only")
+    p.add_argument("--cwd", help=argparse.SUPPRESS)
+    p.set_defaults(fn=cmd_pull)
+
+    p = sub.add_parser("doctor", help="check this repo (iCloud, remote, access); --fix moves it out of iCloud")
+    p.add_argument("--fix", action="store_true", help="move the repo's sessions + uncommitted work to a clone outside iCloud")
+    p.add_argument("--to", help="where to put the clone (default: an existing clone, else ~/code/<repo>)")
+    p.add_argument("--path", help="repo to check (default: current folder)")
+    p.add_argument("--all", action="store_true", help="check every repo you've used Claude Code in")
+    p.set_defaults(fn=cmd_doctor)
+
+    sub.add_parser("list", help="show handoffs waiting on the remote").set_defaults(fn=cmd_list)
+    sub.add_parser("status", help="config, hook status and recent backups").set_defaults(fn=cmd_status)
+    sub.add_parser("invite", help="print the one-line install command for your partner").set_defaults(fn=cmd_invite)
+    sub.add_parser("update", help="update baton to the latest version").set_defaults(fn=cmd_update)
+
+    p = sub.add_parser("init", help="set your name, partner and thresholds")
+    p.add_argument("--name")
+    p.add_argument("--partner")
+    p.add_argument("--threshold", type=int)
+    p.add_argument("--auto", choices=["push", "snapshot", "off"])
+    p.add_argument("--watch", help="comma list of: context,five_hour,seven_day")
+    p.add_argument("--remote")
+    p.set_defaults(fn=cmd_init)
+
+    sub.add_parser("install", help="(re)wire baton into Claude Code").set_defaults(fn=cmd_install)
+    sub.add_parser("uninstall", help="remove baton from Claude Code settings").set_defaults(fn=cmd_uninstall)
+    sub.add_parser("statusline", help=argparse.SUPPRESS).set_defaults(fn=cmd_statusline)
+    p = sub.add_parser("hook", help=argparse.SUPPRESS)
+    p.add_argument("event")
+    p.set_defaults(fn=cmd_hook)
+
+    args = ap.parse_args(argv)
+    if not getattr(args, "fn", None):
+        ap.print_help()
+        return 0
+    try:
+        return args.fn(args) or 0
+    except BatonError as e:
+        say("baton: %s" % e, err=True)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
