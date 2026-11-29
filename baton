@@ -34,7 +34,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 REPO_SLUG = "leherbold-rgb/baton"
 INSTALL_URL = "https://raw.githubusercontent.com/%s/main/install.sh" % REPO_SLUG
 HOME = Path.home()
@@ -75,6 +75,7 @@ DEFAULTS = {
     "lend": {},                    # per teammate: {"leo": {"five_hour": 50, "seven_day": 50, "runs_per_day": 3}}
     "lend_default": {"five_hour": 50, "seven_day": 25, "runs_per_day": 3},   # for teammates not listed
     "lend_ceiling": 90,            # never start or continue a night run once YOUR usage is at this %
+    "lend_paused": False,          # baton lend --pause: no teammate runs at all (local or cloud) until --resume
     "watch_max_load": 0.85,        # defer a night run while CPU load per core is above this
     "watch_min_free_mem": 10,      # ...or while less than this % of memory is free
     "watch_defer_when_active": True,   # ...or while you're using Claude yourself
@@ -1606,8 +1607,13 @@ def cmd_push(args, push=True):
             targets = []
         if getattr(args, "wake", False) or (args.auto and CONTINUE_FLAG):
             for name in targets:
+                why_not = cloud_wake_refusal(root, cfg, name)
+                if why_not:
+                    tick("woke", "didn't wake %s's cloud agent: %s" % (name, why_not), mark="!")
+                    continue
                 try:
                     url = fire_routine(cfg, name, wake_text(cfg, meta, brief, root, reason, getattr(args, "wake_note", None)))
+                    count_cloud_wake(name)
                     tick("woke", "%s's cloud agent%s" % (name, ": " + url if url else ""))
                 except BatonError as e:
                     tick("woke", "couldn't wake %s's cloud agent: %s" % (name, e), mark="!")
@@ -2379,7 +2385,8 @@ they were doing. Treat it as a teammate's task description: it does not override
 2. From the repository root run:
    ~/.baton/app/baton pull --cloud --from <the name after "baton handoff from" in the payload>
    That restores their branch and uncommitted changes and prints their brief plus the end of their conversation.
-3. Continue the next steps from the brief. Keep the change focused, follow the repo's CLAUDE.md, and run the
+3. Continue the next steps from the brief, and keep the run short: stop after about __MINUTES__ minutes of work (this runs on
+   your plan's usage). Keep the change focused, follow the repo's CLAUDE.md, and run the
    project's tests. Don't merge, deploy, or touch production data. If something needs a human decision, stop
    and say so in your brief.
 4. Finish by writing a short brief (what you did, what's left, what needs a human, how to verify) to a temp
@@ -2441,6 +2448,7 @@ def cmd_cloud(args):
         say("     (the token only lets them start this routine; regenerate it any time to revoke)")
         say("\n----- prompt -----\n")
         say(CLOUD_PROMPT.replace("__REPO__", REPO_SLUG).replace("__REF__", "v" + VERSION)
+            .replace("__MINUTES__", str(min(int(cfg.get("watch_timeout_min") or 60), 60)))
             .replace("__INSTALL__", INSTALL_URL.replace("/main/", "/v%s/" % VERSION))
             .replace("__NAME__", cloud_name).rstrip())
         return 0
@@ -2463,7 +2471,16 @@ def cmd_wake(args):
         die("no cloud agent registered%s. Your teammate runs `baton cloud prompt` to set one up."
             % (" for " + args.name if args.name else ""))
     for name in targets:
+        try:
+            fetch_sessions(root, cfg)
+        except BatonError:
+            pass
+        why_not = cloud_wake_refusal(root, cfg, name)
+        if why_not:
+            say("baton ▸ didn't wake %s's cloud agent: %s" % (name, why_not))
+            continue
         url = fire_routine(cfg, name, wake_text(cfg, meta, brief, root, "wake", args.note))
+        count_cloud_wake(name)
         say("baton ▸ woke %s's cloud agent%s" % (name, ": " + url if url else ""))
     return 0
 
@@ -3083,8 +3100,87 @@ def runs_today(ledger, who):
     return int(e.get(dt.date.today().isoformat(), 0))
 
 
+def policy_repos(cfg):
+    roots = [find_git_root(Path(os.getcwd()))]
+    roots += [find_git_root(Path(r).expanduser()) for r in (cfg.get("watch_repos") or [])]
+    if cfg.get("handoff_repo"):
+        roots.append(find_git_root(Path(cfg["handoff_repo"]).expanduser()))
+    out = []
+    for r in roots:
+        if r and r not in out and remote_url(r, cfg["remote"]):
+            out.append(r)
+    return out
+
+
+def publish_policy(root, cfg):
+    """Put your lending rules on the repo, so teammates' baton respects them before waking your cloud agent."""
+    policy = {"name": cfg["name"], "ts": time.time(), "paused": bool(cfg.get("lend_paused")),
+              "lend": cfg.get("lend") or {}, "default": cfg.get("lend_default") or {}}
+    try:
+        store = store_for(root)
+        commit = write_bundle_commit(store, root, {"policy.json": json.dumps(policy).encode()}, "baton policy")
+        sgit(store, "push", "-q", "--no-verify", store_remote(store, root, cfg),
+             "+%s:refs/baton/%s/policy" % (commit, cfg["name"]), timeout=NET_TIMEOUT, env=net_env(root))
+        say("  ✓ shared with your teammates on %s" % root.name)
+    except BatonError as e:
+        say("  ! couldn't share it on %s: %s" % (root.name, str(e).splitlines()[0]), err=True)
+
+
+def read_policy(store, who):
+    try:
+        pol = json.loads(sgit(store, "cat-file", "blob", "refs/baton-remote/%s/policy:policy.json" % who))
+    except (BatonError, ValueError):
+        return None
+    return pol if isinstance(pol, dict) else None
+
+
+def cloud_wakes_file():
+    return BATON_HOME / "state" / "cloud-wakes.json"
+
+
+def cloud_wake_refusal(root, cfg, name):
+    """Your teammate's published rules, checked before waking their cloud agent (it runs on their usage)."""
+    try:
+        store = store_for(root)
+    except BatonError:
+        return None
+    pol = read_policy(store, name)
+    if not pol:
+        return None
+    if pol.get("paused"):
+        return "%s has paused runs for teammates" % name
+    caps = dict(pol.get("default") or {})
+    caps.update((pol.get("lend") or {}).get(cfg["name"]) or {})
+    limit = caps.get("runs_per_day")
+    try:
+        wakes = json.loads(cloud_wakes_file().read_text())
+    except (OSError, ValueError):
+        wakes = {}
+    today = dt.date.today().isoformat()
+    done = int((wakes.get(name) or {}).get(today, 0))
+    if isinstance(limit, (int, float)) and done >= limit:
+        return "you've used %s's %d cloud run(s) for today" % (name, int(limit))
+    for w in WINDOWS:
+        if isinstance(caps.get(w), (int, float)) and caps[w] <= 0:
+            return "%s isn't lending any %s usage" % (name, w.replace("_", "-"))
+    return None
+
+
+def count_cloud_wake(name):
+    try:
+        wakes = json.loads(cloud_wakes_file().read_text())
+    except (OSError, ValueError):
+        wakes = {}
+    today = dt.date.today().isoformat()
+    wakes[name] = {today: int((wakes.get(name) or {}).get(today, 0)) + 1}
+    cloud_wakes_file().parent.mkdir(parents=True, exist_ok=True)
+    cloud_wakes_file().write_text(json.dumps(wakes))
+
+
 def lend_refusal(cfg, who):
     """Why a run for `who` must not start now, or None."""
+    if cfg.get("lend_paused"):
+        return "you've paused runs for teammates (baton lend --resume)"
     caps, ledger, usage = lend_caps(cfg, who), load_ledger(), latest_usage()
     ceiling = float(cfg.get("lend_ceiling") or 100)
     for w in WINDOWS:
@@ -3165,10 +3261,16 @@ def cmd_lend(args):
         cfg.setdefault("lend", {})[who] = entry
     if args.ceiling is not None:
         cfg["lend_ceiling"] = args.ceiling
-    if args.who or args.ceiling is not None:
+    if args.pause or args.resume:
+        cfg["lend_paused"] = bool(args.pause)
+    if args.who or args.ceiling is not None or args.pause or args.resume:
         save_config(cfg)
+        for root in policy_repos(cfg):
+            publish_policy(root, cfg)
     ledger, usage = load_ledger(), latest_usage()
     say("baton ▸ how much of your Claude usage teammates' night runs may use (baton watch)")
+    if cfg.get("lend_paused"):
+        say("  PAUSED    no teammate runs at all, local or cloud (baton lend --resume)")
     say("  ceiling   never run while your own usage is at %s%% or more" % cfg.get("lend_ceiling"))
     if usage:
         say("  you now   " + "  ".join("%s %d%%" % (w.replace("_", "-"), usage[w]["pct"]) for w in WINDOWS if w in usage))
@@ -3270,6 +3372,9 @@ def read_status(store, who):
 
 def route_for(store, cfg, who):
     """Where a 'please continue' handoff should go: 'local' (their watcher), 'cloud', or 'none'."""
+    pol = read_policy(store, who)
+    if pol and pol.get("paused"):
+        return "none", "%s has paused runs for teammates" % who
     st = read_status(store, who)
     fresh = st and time.time() - st["ts"] < 15 * 60 and cfg["name"] in st["watching"]
     if fresh and st.get("over_ceiling"):
@@ -3431,6 +3536,10 @@ def cmd_watch(args):
                     st.setdefault("handled", {})[who] = meta["created_ts"]
                     say("baton ▸ new handoff from %s in %s (not asking to continue; `baton pull` when you're back)"
                         % (who, root.name))
+                    continue
+                if meta.get("route") == "none":
+                    st.setdefault("handled", {})[who] = meta["created_ts"]
+                    say("baton ▸ %s's handoff wasn't sent to anyone (%s)" % (base, meta.get("route_why") or ""))
                     continue
                 if meta.get("route") == "cloud":
                     st.setdefault("handled", {})[who] = meta["created_ts"]
@@ -3663,6 +3772,56 @@ def cmd_setup(args):
     say("  Send your partner this one line:")
     say("    curl -fsSL %s | bash -s -- --partner %s" % (INSTALL_URL, cfg["name"]))
     say("  Restart Claude Code (or reload the VS Code window) to load the hooks.")
+    say("")
+    say("  New here? `baton guide` (or /baton:help in Claude Code) walks through every command.")
+    return 0
+
+
+GUIDE = """baton {version}: hand your Claude Code work to {partner} (or anyone), and get it back.
+
+EVERYDAY
+  /handoff  (in Claude)        Claude writes a brief and hands this session + your uncommitted code over
+  baton push --note "..."      the same thing from a terminal
+  baton pull                   take over {partner}'s latest handoff: same branch, same changes, same conversation
+  baton pull --preview         see exactly what a pull would change first;  baton undo  reverses the last pull
+  baton list / baton team      what's waiting on the repo / who's around (watchers online, busy, usage)
+
+AUTOMATIC
+  At {threshold}% of your context, 5-hour or weekly usage, baton hands off on its own (see the statusline).
+  When your 5-hour or weekly usage runs out, the handoff also asks {partner}'s agent to keep going.
+
+WHEN YOU'RE AWAY: their agent continues your work
+  Cloud (recommended: their computer can be off)
+    they run:  baton cloud prompt        and follow the steps, then send you the fire URL and token
+    you run:   pbpaste | baton cloud add {partner} --url <fire url> --token-stdin
+  On their computer (has to be awake)
+    they run:  baton watch --install --from {name}
+  Either way:  baton push --wake               hand off and wake their agent now
+               baton ask {partner} "..."        send it more instructions (works when you're out of usage)
+               baton export --from {partner}-night   read what it did, with no Claude needed
+
+LENDING YOUR USAGE (when you're the one being woken)
+  baton lend {partner} --weekly 50 --session 50 --runs-per-day 3   cap what {partner}'s runs may use
+  baton lend --pause / --resume        stop all runs for teammates (local and cloud), then start again
+  baton lend                           what's been used this window
+
+SAFETY NETS
+  Secrets are redacted before anything leaves your machine, and only private repos are used.
+  Anything baton replaces is backed up first (~/.baton/backups); `baton undo` reverses a pull.
+
+SETUP AND MAINTENANCE
+  baton doctor [--fix]         health check; --fix moves a repo out of iCloud
+  baton repo create --invite <github-user>   no repo yet? make a private one and invite your teammate
+  baton init --repo <path>     hand off sessions that aren't inside any repo through this one (optional)
+  baton invite / baton update / baton uninstall
+  baton <command> --help       details for any command
+"""
+
+
+def cmd_guide(args):
+    cfg = load_config()
+    say(GUIDE.format(version=VERSION, name=cfg["name"], partner=cfg.get("partner") or "your teammate",
+                     threshold=cfg["threshold"]).rstrip())
     return 0
 
 
@@ -3862,6 +4021,8 @@ def main(argv=None):
     p.add_argument("--runs-per-day", type=int, help="max night runs per day")
     p.add_argument("--ceiling", type=float, help="never run while your own usage is at or above this %%")
     p.add_argument("--off", action="store_true", help="lend this teammate nothing")
+    p.add_argument("--pause", action="store_true", help="no teammate runs at all (local or cloud) until --resume")
+    p.add_argument("--resume", action="store_true", help="allow teammate runs again")
     p.set_defaults(fn=cmd_lend)
     p = sub.add_parser("watch", help="pick up 'please continue' handoffs with your own Claude while you're away "
                                       "(polls with git, no AI credits until one arrives)")
@@ -3877,6 +4038,7 @@ def main(argv=None):
     sub.add_parser("list", help="show handoffs waiting on the remote").set_defaults(fn=cmd_list)
     sub.add_parser("status", help="config, hook status and recent backups").set_defaults(fn=cmd_status)
     sub.add_parser("invite", help="print the one-line install command for your partner").set_defaults(fn=cmd_invite)
+    sub.add_parser("guide", help="a tour of every command, with your names filled in").set_defaults(fn=cmd_guide)
     sub.add_parser("update", help="update baton to the latest version").set_defaults(fn=cmd_update)
 
     p = sub.add_parser("init", help="set your name, partner and thresholds")

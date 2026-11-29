@@ -94,11 +94,23 @@ past-conversations list. The resumed Claude is told it was handed over, by whom,
 
 **Handing back.** Same as handing off.
 
-## Night shift: your teammate's own Claude keeps going (no credits on your side)
+## When you're away: your teammate's agent keeps going (no credits on your side)
 
 When your 5-hour or weekly usage runs out, or you hand off with `--wake`, the handoff carries a
-"please continue" flag. A teammate who runs the watcher picks it up with **their** Claude, on their
-plan, while they're away:
+"please continue" flag. Your teammate's agent picks it up on **their** plan. There are two ways,
+and they can use both:
+
+| | their **cloud agent** (recommended) | **`baton watch`** on their computer |
+|---|---|---|
+| their computer | can be off | must be on and awake |
+| setup | once: `baton cloud prompt`, about 2 min at claude.ai/code/routines | once: `baton watch --install --from <you>` |
+| limits | runs per day and a pause switch (`baton lend`); each run is time-boxed | the same, plus live caps on % of their 5-hour and weekly usage |
+| resumes your exact conversation | no: gets a briefing (your brief plus the end of the conversation) | yes, `claude --resume` |
+
+If both are set up, an idle, online computer takes the handoff, otherwise the cloud agent does.
+Never both. Nobody gets it while the teammate has paused lending (`baton lend --pause`).
+
+### The watcher on their computer
 
 ```bash
 baton watch --install --from <your-name>     # on the teammate's machine; starts at login
@@ -113,12 +125,14 @@ baton watch --install --from <your-name>     # on the teammate's machine; starts
   stops to ask instead of guessing. When it's done it hands back as `<them>-night`, with a brief.
 - **Doesn't fry the machine.** It waits while they're using Claude themselves, while the CPU is
   busy, or while memory is low, then runs once it's free. Only one run happens at a time.
-- **Usage caps.** The teammate decides how much of their usage your runs may use:
+- **Usage caps.** The teammate decides how much of their usage your runs may use. These caps
+  are shared on the repo, so your baton also respects them before waking their cloud agent:
 
   ```bash
   baton lend <you> --weekly 50 --session 50 --runs-per-day 3
   baton lend --ceiling 85        # never run while their own usage is at 85% or more
   baton lend                     # what each teammate has used in the current windows
+  baton lend --pause             # no teammate runs at all (local or cloud) until --resume
   ```
 
   baton reads live usage from the run's own rate-limit events, stops the run the moment a cap is
@@ -210,6 +224,7 @@ baton also publishes each handoff on a `baton/<you>-session` branch. Inside a cl
 | `baton repo create [--invite USER] [--handoff]` | no repo for this project yet? make a private one |
 | `baton init --repo PATH` | hand off sessions that aren't inside a repo through this one |
 | `baton init --webhook URL` | tell Slack, Discord or any webhook about handoffs |
+| `baton guide` (or `/baton:help`) | a tour of every command, with your names filled in |
 | `baton update` | pull the latest baton |
 | `baton init --threshold 90 --watch context,five_hour --auto push\|snapshot\|off` | tune the auto-handoff |
 | `baton uninstall` | remove hooks, statusline and skills (config and backups stay) |
@@ -323,7 +338,7 @@ changed files.
 
 ```bash
 python3 tests/test_units.py      # helpers: redaction, path rewriting, iCloud detection
-tests/e2e.sh                     # fake machines, a fake cloud routine, a fake Claude, bare remotes: 190 checks
+tests/e2e.sh                     # fake machines, a fake cloud routine, a fake Claude, bare remotes: 196 checks
 claude plugin validate --strict .   # plugin + marketplace manifests
 ```
 

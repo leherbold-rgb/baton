@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.1
+
+- `baton guide` and `/baton:help`: a tour of every command with your names filled in. Setup ends
+  with it.
+- Cloud agents are now limited too. `baton lend` shares your rules on the repo (runs per day, per
+  teammate), and a teammate's baton won't wake your cloud agent past them. Cloud runs are
+  time-boxed by the routine prompt.
+- `baton lend --pause` / `--resume` stops every teammate run, local and cloud.
+- Docs: the cloud agent is the recommended way to continue while you're away, since your computer
+  can be off. The local watcher is the alternative for when you want live usage caps and an exact
+  `--resume`.
+
 ## 0.5.0
 
 Hardening after three independent review agents (data safety, security, UX), plus the night shift.

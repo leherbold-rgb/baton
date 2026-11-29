@@ -611,4 +611,32 @@ check "the next run is refused until the week resets" grep -q "not running leo's
 out="$(cd "$T" && mkdir -p newproj && cd newproj && asleo "$BATON" repo create --dry-run --name newproj --invite elik 2>&1)"
 check "repo create makes a private GitHub repo and invites the teammate" bash -c 'grep -q "gh repo create newproj --private" <<<"$1" && grep -q "collaborators/elik" <<<"$1"' _ "$out"
 
+
+echo "guide, and the teammate's published lend policy caps cloud wakes too"
+guide="$(asleo "$BATON" guide)"
+check "baton guide covers every area, with names filled in" bash -c 'grep -q "WHEN YOU.RE AWAY" <<<"$1" && grep -q "baton lend eli" <<<"$1" && grep -q "SAFETY NETS" <<<"$1"' _ "$guide"
+(cd "$B" && aseli "$BATON" lend leo --runs-per-day 1 >/dev/null)
+check "baton lend shares the policy on the repo" git --git-dir="$T/r5.git" show-ref --verify --quiet refs/baton/eli/policy
+export BATON_ALLOW_ANY_FIRE_URL=1
+echo "tok-p" | asleo "$BATON" cloud add eli --url "$FIRE" --token-stdin >/dev/null
+rm -f "$LEO/.baton/state/cloud-wakes.json"
+BATON_NOT_BUSY= BATON_FAKE_BUSY="the CPU is busy" W >/dev/null        # eli's machine busy -> cloud gets it
+f0="$(wc -l < "$T/fires.jsonl")"
+(cd "$A" && asleo "$BATON" pull --from eli-night --no-code --force >/dev/null 2>&1; true)
+(cd "$A" && asleo "$BATON" push --session "$S8" --wake --force >/dev/null 2>&1)
+check "first cloud wake of the day goes through" [ "$(wc -l < "$T/fires.jsonl")" -gt "$f0" ]
+f1="$(wc -l < "$T/fires.jsonl")"
+(cd "$A" && asleo "$BATON" pull --from eli-night --no-code --force >/dev/null 2>&1; true)
+out="$(cd "$A" && asleo "$BATON" push --session "$S8" --wake --force 2>&1)"
+check "the second is refused: eli lends 1 cloud run a day" bash -c '[ "$(wc -l < "$2")" = "$3" ] && grep -q "cloud run(s) for today" <<<"$1"' _ "$out" "$T/fires.jsonl" "$f1"
+(cd "$B" && aseli "$BATON" lend --pause >/dev/null)
+rm -f "$LEO/.baton/state/cloud-wakes.json"
+(cd "$A" && asleo "$BATON" pull --from eli-night --no-code --force >/dev/null 2>&1; true)
+out="$(cd "$A" && asleo "$BATON" push --session "$S8" --wake --force 2>&1)"
+check "a paused teammate's cloud agent is never woken" bash -c '[ "$(wc -l < "$2")" = "$3" ] && grep -q "paused runs for teammates" <<<"$1"' _ "$out" "$T/fires.jsonl" "$f1"
+out="$(W)"
+check "and their own machine doesn't run it either" bash -c '! grep -q "starting your Claude" <<<"$1"' _ "$out"
+(cd "$B" && aseli "$BATON" lend --resume >/dev/null)
+asleo "$BATON" cloud remove eli >/dev/null; unset BATON_ALLOW_ANY_FIRE_URL
+
 printf '\n\033[32mall %d checks passed\033[0m\n' "$pass"
