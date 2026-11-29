@@ -282,7 +282,8 @@ open(sys.argv[1], "w").write(str(s.server_address[1])); s.serve_forever()
 PY
 python3 "$T/mock.py" "$T/port" "$T/fires.jsonl" & MOCK=$!; disown $MOCK
 trap 'kill $MOCK 2>/dev/null; [ -n "${BATON_TEST_KEEP:-}" ] && cp -r "$ELI/.baton/runs" "$BATON_TEST_KEEP/" 2>/dev/null && cp "${FAKE_LOG:-/dev/null}" "$BATON_TEST_KEEP/" 2>/dev/null; rm -rf "$T"' EXIT
-for _ in $(seq 1 50); do [ -s "$T/port" ] && break; sleep 0.1; done
+for _ in $(seq 1 300); do [ -s "$T/port" ] && break; sleep 0.1; done
+[ -s "$T/port" ] || fail "the mock routine server didn't start"
 FIRE="http://127.0.0.1:$(cat "$T/port")/v1/claude_code/routines/trig_test/fire"
 if (echo tok | asleo "$BATON" cloud add eli --url "$FIRE" --token-stdin >/dev/null 2>&1); then fail "non-routine URL should be refused"; else ok "refuses a URL that isn't a routine fire URL"; fi
 export BATON_ALLOW_ANY_FIRE_URL=1    # the mock routine is plain http on localhost; real ones must match the API URL

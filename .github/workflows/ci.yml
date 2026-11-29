@@ -8,16 +8,26 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python: ["3.8", "3.12"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python }}
+          python-version: "3.12"
       - name: compile
         run: python3 -m py_compile baton
       - name: unit tests
         run: python3 tests/test_units.py
-      - name: end-to-end (two fake machines, one remote)
+      - name: end-to-end (fake machines, fake cloud routine, fake Claude)
+        run: BATON_NO_NOTIFY=1 bash tests/e2e.sh
+  python38:
+    # the oldest Python baton supports; runner images no longer ship it, so use the official image
+    runs-on: ubuntu-latest
+    container: python:3.8-slim
+    steps:
+      - run: apt-get update -qq && apt-get install -y -qq git >/dev/null
+      - uses: actions/checkout@v4
+      - name: unit tests
+        run: python3 tests/test_units.py
+      - name: end-to-end
         run: BATON_NO_NOTIFY=1 bash tests/e2e.sh
