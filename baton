@@ -98,6 +98,25 @@ def now_stamp():
     return dt.datetime.now().strftime("%Y%m%d-%H%M%S")
 
 
+def snap_stamp():
+    """Millisecond stamp for snapshot dirs: several can be written in the same second."""
+    n = dt.datetime.now()
+    return n.strftime("%Y%m%d-%H%M%S-") + "%03d" % (n.microsecond // 1000)
+
+
+SNAP_RX = re.compile(r"^(\d{8}-\d{6})(?:-(\d{3})(?=-))?")
+
+
+def snap_order(p):
+    """Creation order of a snapshot dir: its stamp (ms precision when present), then mtime."""
+    m = SNAP_RX.match(p.name)
+    try:
+        mt = p.stat().st_mtime_ns
+    except OSError:
+        mt = 0
+    return (m.group(1) if m else "", m.group(2) or "000" if m else "000", mt, p.name)
+
+
 def now_iso():
     return dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
@@ -816,8 +835,9 @@ def save_local(key, stamp, files, keep):
     d.mkdir(parents=True, exist_ok=True)
     for name, data in files.items():
         (d / name).write_bytes(data)
-    # Stamps have one-second resolution, so sort the others and put this one last: it is always the newest.
-    snaps = sorted([p for p in base.iterdir() if p.is_dir() and p.name[:1].isdigit() and p != d]) + [d]
+    # Millisecond stamps give the order; the snapshot just written always counts as the newest.
+    snaps = sorted([p for p in base.iterdir() if p.is_dir() and p.name[:1].isdigit() and p != d],
+                   key=snap_order) + [d]
     # Transcripts only grow, so a newer snapshot of a session contains the older ones: 3 per session is plenty.
     by_session = {}
     for p in snaps:
@@ -847,7 +867,7 @@ def enforce_backup_cap(cfg, keep_dir=None):
             f.unlink()
     if not cap:
         return
-    snaps = sorted((p for p in root.glob("*/[0-9]*") if p.is_dir()), key=lambda p: p.stat().st_mtime)
+    snaps = sorted((p for p in root.glob("*/[0-9]*") if p.is_dir()), key=snap_order)
     sizes = {p: dir_size(p) for p in snaps}
     total = sum(sizes.values()) + sum(dir_size(r) for r in root.glob("*/replaced"))
     for p in snaps:
@@ -1123,7 +1143,7 @@ def cmd_push(args, push=True):
         raw, extras, redactions = bundle_session(transcript, cfg) if transcript else ("", {}, 0)
         nbytes = len(raw)
         files = local_files(raw, extras, brief)
-        stamp = "%s-%s-%s" % (now_stamp(), slug(reason), short(sid))
+        stamp = "%s-%s-%s" % (snap_stamp(), slug(reason), short(sid))
         local = save_local(project_key(root or cwd), stamp, files, cfg["keep_backups"])
         enforce_backup_cap(cfg, keep_dir=local)
 
