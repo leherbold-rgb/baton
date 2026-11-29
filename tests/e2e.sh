@@ -282,11 +282,12 @@ trap 'kill $MOCK 2>/dev/null; rm -rf "$T"' EXIT
 for _ in $(seq 1 50); do [ -s "$T/port" ] && break; sleep 0.1; done
 FIRE="http://127.0.0.1:$(cat "$T/port")/v1/claude_code/routines/trig_test/fire"
 if (echo tok | asleo "$BATON" cloud add eli --url "$FIRE" --token-stdin >/dev/null 2>&1); then fail "non-routine URL should be refused"; else ok "refuses a URL that isn't a routine fire URL"; fi
-echo "tok-123" | BATON_ALLOW_ANY_FIRE_URL=1 asleo "$BATON" cloud add eli --url "$FIRE" --token-stdin >/dev/null
+export BATON_ALLOW_ANY_FIRE_URL=1    # the mock routine is plain http on localhost; real ones must match the API URL
+echo "tok-123" | asleo "$BATON" cloud add eli --url "$FIRE" --token-stdin >/dev/null
 check "token is not in config.json" bash -c "! grep -q tok-123 '$LEO/.baton/config.json'"
 check "secrets file is owner-only" [ "$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$LEO/.baton/secrets.json")" = 600 ]
 out="$(cd "$LR" && asleo "$BATON" push --wake --note "finish the cron edge case" 2>&1)" || { echo "$out"; fail "push --wake failed"; }
-check "push --wake starts the cloud run" grep -q "woke     eli's cloud agent: https://claude.ai/code/session_x" <<<"$out"
+check "push --wake starts the cloud run" grep -qE "woke +eli's cloud agent: https://claude.ai/code/session_x" <<<"$out"
 check "fire carries the bearer token" grep -q '"auth": "Bearer tok-123"' "$T/fires.jsonl"
 check "fire sends the routine beta header" grep -q 'experimental-cc-routine' "$T/fires.jsonl"
 check "payload says how to pick it up" grep -q 'pull --cloud --from leo' "$T/fires.jsonl"
@@ -325,5 +326,94 @@ check "leo gets the cloud agent's work" [ "$(cat "$LR/cloud.txt" 2>/dev/null)" =
 check "and its brief" grep -q "Did the cron fix overnight" <<<"$morning"
 asleo "$BATON" cloud remove eli >/dev/null
 check "cloud remove deletes the token" bash -c "! grep -q tok-123 '$LEO/.baton/secrets.json'"
+unset BATON_ALLOW_ANY_FIRE_URL
+
+
+echo "v0.5: webhook, preview, setup hints, undo, lease guard, export, --mine"
+gitc init -q --bare "$T/r5.git"
+A="$LEO/code/app5"; B="$ELI/code/app5"
+gitc clone -q "$T/r5.git" "$A" 2>/dev/null
+( cd "$A" && printf '.env\n' > .gitignore && echo '{"lock":1}' > package-lock.json && printf 'API_URL=x\nSTRIPE_SECRET=sk_test_abc123secret\n' > .env \
+  && gitc add -A && gitc commit -qm init && git push -q -u origin main 2>/dev/null )
+gitc clone -q "$T/r5.git" "$B" 2>/dev/null
+( cd "$B" && printf 'API_URL=y\n' > .env && echo "eli's own version" > shared.txt )
+A_REAL="$(cd "$A" && pwd -P)"; B_REAL="$(cd "$B" && pwd -P)"
+S5="55555555-0000-0000-0000-000000000005"; mksession "$LEO" "$A_REAL" "$S5"
+( cd "$A" && echo '{"lock":2}' > package-lock.json && gitc commit -qam "bump deps" && echo wip > feature.txt && echo "leo's version" > shared.txt )
+asleo "$BATON" init --webhook "http://127.0.0.1:$(cat "$T/port")/hook" >/dev/null
+out="$(cd "$A" && asleo "$BATON" push --note "deps bumped, feature half done" 2>&1)" || { echo "$out"; fail "v0.5 push failed"; }
+check "receipt verifies the refs on the remote" grep -q "both refs are on origin" <<<"$out"
+check "webhook told about the handoff" bash -c "grep '\"path\": \"/hook\"' '$T/fires.jsonl' | grep -q 'baton pull --from leo'"
+check ".env key names travel, values never do" bash -c "git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:meta.json | grep -q STRIPE_SECRET && ! git --git-dir='$T/r5.git' log --all -p | grep -q sk_test_abc123secret && ! git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:meta.json | grep -q sk_test"
+
+pv="$(cd "$B" && aseli "$BATON" pull --from leo --preview 2>&1)" || { echo "$pv"; fail "preview failed"; }
+check "preview shows the fast-forward" grep -q "fast-forward 1 commit" <<<"$pv"
+check "preview flags the colliding file" bash -c 'grep -q "also changed in your working tree" <<<"$1" && grep -q shared.txt <<<"$1"' _ "$pv"
+check "preview changed nothing" [ "$(cat "$B/shared.txt")" = "eli's own version" ] 
+check "preview didn't import the conversation" [ ! -f "$ELI/.claude/projects/$(ENC "$B_REAL")/$S5.jsonl" ]
+
+out="$(cd "$B" && aseli "$BATON" pull --from leo 2>&1)" || { echo "$out"; fail "v0.5 pull failed"; }
+check "pull warns about the collision first" grep -q "heads-up: 1 of your uncommitted" <<<"$out"
+check "pull says to run npm install" grep -q "package-lock.json changed: run npm install" <<<"$out"
+check "pull lists missing .env keys" grep -q "your .env is missing STRIPE_SECRET" <<<"$out"
+check "pull offers undo" grep -q "baton undo" <<<"$out"
+check "leo's work arrived" [ "$(cat "$B/shared.txt")" = "leo's version" ]
+
+out="$(cd "$B" && aseli "$BATON" undo 2>&1)" || { echo "$out"; fail "undo failed"; }
+check "undo: back on main at the old commit" [ "$(cd "$B" && git log -1 --format=%s)" = init ]
+check "undo: eli's own file is back" [ "$(cat "$B/shared.txt")" = "eli's own version" ]
+check "undo: leo's uncommitted file is gone" [ ! -e "$B/feature.txt" ]
+check "undo: imported conversation removed" [ ! -f "$ELI/.claude/projects/$(ENC "$B_REAL")/$S5.jsonl" ]
+check "undo: stash consumed" [ -z "$(cd "$B" && git stash list)" ]
+
+(cd "$B" && aseli "$BATON" pull --from leo >/dev/null 2>&1)
+( cd "$B" && echo "eli continued" >> feature.txt )
+echo '{"type":"user","cwd":"'"$B_REAL"'","sessionId":"'"$S5"'","uuid":"eli-turn-0001","message":{"role":"user","content":"eli took it further"}}' >> "$ELI/.claude/projects/$(ENC "$B_REAL")/$S5.jsonl"
+(cd "$B" && aseli "$BATON" push >/dev/null 2>&1) || fail "eli push failed"
+echo '{"type":"user","cwd":"'"$A_REAL"'","sessionId":"'"$S5"'","uuid":"leo-turn-0001","message":{"role":"user","content":"leo kept typing"}}' >> "$LEO/.claude/projects/$(ENC "$A_REAL")/$S5.jsonl"
+if out="$(cd "$A" && asleo "$BATON" push 2>&1)"; then echo "$out"; fail "stale push should be refused"; else ok "stale push is refused"; fi
+check "refusal names who has the session" grep -q "eli has continued this session" <<<"$out"
+check "refusal still backed up the conversation" grep -q "backed up" <<<"$out"
+line="$(printf '{"session_id":"%s","cwd":"%s","context_window":{"used_percentage":40}}' "$S5" "$A_REAL" | asleo "$BATON" statusline)"
+check "statusline says who has the session" grep -q "eli has this session" <<<"$line"
+out="$(cd "$A" && asleo "$BATON" push --force 2>&1)" || { echo "$out"; fail "forced push failed"; }
+check "--force forks anyway" grep -q "handed off" <<<"$out"
+(cd "$A" && asleo "$BATON" pull --from eli --no-code >/dev/null 2>&1)
+check "after taking eli's version, leo can push again" bash -c "cd '$A' && HOME='$LEO' GIT_CONFIG_GLOBAL=/dev/null CLAUDE_CODE_SESSION_ID= '$BATON' push >/dev/null 2>&1"
+
+(cd "$A" && asleo "$BATON" export --from eli -o "$T/handoff.md" >/dev/null)
+check "export writes a markdown briefing" bash -c "grep -q '# baton handoff from eli' '$T/handoff.md' && grep -q 'eli took it further' '$T/handoff.md'"
+
+LEO2="$T/Users/leo-desktop"; mkdir -p "$LEO2"; C="$LEO2/code/app5"; gitc clone -q "$T/r5.git" "$C" 2>/dev/null
+HOME="$LEO2" GIT_CONFIG_GLOBAL=/dev/null "$BATON" init --name leo >/dev/null
+out="$(cd "$C" && HOME="$LEO2" GIT_CONFIG_GLOBAL=/dev/null CLAUDE_CODE_SESSION_ID= "$BATON" pull --mine 2>&1)" || { echo "$out"; fail "pull --mine failed"; }
+check "pull --mine picks up your own latest handoff on another machine" [ -f "$C/feature.txt" ]
+check "with the conversation" [ -f "$LEO2/.claude/projects/$(ENC "$(cd "$C" && pwd -P)")/$S5.jsonl" ]
+
+
+echo "security: a hand-made malicious handoff is refused, and can't impersonate"
+forge() {  # forge <ref> <meta-json> : write a fake bundle straight into r5.git
+  local m blob tree commit ex exblob extree
+  m="$(printf '%s' "$2" | git --git-dir="$T/r5.git" hash-object -w --stdin)"
+  ex="$(printf 'pwned\n' | git --git-dir="$T/r5.git" hash-object -w --stdin)"
+  extree="$(printf '100644 blob %s\tevil.sh\n' "$ex" | git --git-dir="$T/r5.git" mktree)"
+  tree="$(printf '100644 blob %s\tmeta.json\n100644 blob %s\tsession.jsonl\n040000 tree %s\textra\n' "$m" "$ex" "$extree" | git --git-dir="$T/r5.git" mktree)"
+  commit="$(git --git-dir="$T/r5.git" -c user.name=x -c user.email=x@x commit-tree "$tree" -m evil)"
+  git --git-dir="$T/r5.git" update-ref "$1" "$commit"
+}
+HEADSHA="$(git --git-dir="$T/r5.git" rev-parse refs/heads/main)"
+forge refs/baton/mallory/session '{"from":"mallory","created_ts":9999999999,"reason":"x","session":{"id":"../../../.zfoo","rel_cwd":"."},"code":{"head":"'"$HEADSHA"'","wip":"'"$HEADSHA"'","branch":"main","changed":[]}}'
+out="$(cd "$B" && aseli "$BATON" pull --from mallory 2>&1)" && fail "malicious handoff should be refused" || ok "malicious session id is refused"
+check "and the refusal says why" grep -q "unsafe session id" <<<"$out"
+check "nothing was written outside Claude's folder" bash -c "[ ! -e '$ELI/.zfoo' ] && [ ! -e '$ELI/.zfoo.jsonl' ] && [ ! -e '$ELI/.claude/.zfoo.jsonl' ]"
+forge refs/heads/claude/baton/leo-session '{"from":"leo","created_ts":9999999999,"reason":"x","session":{"id":"99999999-0000-0000-0000-000000000009","rel_cwd":"."},"code":{"head":"'"$HEADSHA"'","wip":"'"$HEADSHA"'","branch":"main","changed":[]}}'
+info="$(cd "$B" && aseli "$BATON" pull --from leo --info 2>&1)"
+check "a claude/ branch can't shadow leo's real handoff" bash -c '! grep -q 99999999 <<<"$1"' _ "$info"
+git --git-dir="$T/r5.git" update-ref -d refs/baton/mallory/session; git --git-dir="$T/r5.git" update-ref -d refs/heads/claude/baton/leo-session
+SECRETSID="66666666-0000-0000-0000-000000000006"; mksession "$LEO" "$A_REAL" "$SECRETSID"
+echo '{"type":"ai-title","sessionId":"'"$SECRETSID"'","aiTitle":"Rotate sk-ant-api03-abcdefghijklmnopqrstuvwxyz012345"}' >> "$LEO/.claude/projects/$(ENC "$A_REAL")/$SECRETSID.jsonl"
+(cd "$A" && asleo "$BATON" push --session "$SECRETSID" --note "use ghp_abcdefghijklmnopqrstuvwxyz0123456789 for now" >/dev/null 2>&1) || fail "secret-title push failed"
+check "no secret in the commit message, meta or brief on the remote" bash -c "! git --git-dir='$T/r5.git' log --all --format=%B | grep -q sk-ant-api03 && ! git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:meta.json | grep -q sk-ant-api03 && ! git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:HANDOFF.md | grep -q ghp_abc"
+check "~/.baton is private to you" [ "$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$LEO/.baton")" = 700 ]
 
 printf '\n\033[32mall %d checks passed\033[0m\n' "$pass"
