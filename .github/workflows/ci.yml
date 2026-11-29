@@ -15,7 +15,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: compile
-        run: python3 -m py_compile baton
+        run: python3 -m py_compile baton baton_cli.py
       - name: unit tests
         run: python3 tests/test_units.py
       - name: end-to-end (fake machines, fake cloud routine, fake Claude)

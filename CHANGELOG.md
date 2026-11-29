@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.6.0
+
+From the second audit's roadmap, plus a fourth independent review.
+
+- **Living brief (#1):** `baton brief` keeps a structured brief per session (objective, decisions
+  and why, unresolved, current state, next steps, how to verify). Every handoff carries it,
+  automatic ones included. A prompt hook asks Claude once to refresh it when context passes 75%.
+- **Continuation policy (#2):** `baton policy` sets continue / stop-and-report / never lists. They
+  go into the night-shift prompt and the cloud routine prompt.
+- **Watch and steer a teammate's Claude with no credits:** `baton follow <who>` shows the night
+  run live, and `baton chat <who>` lets you type messages to it as you go.
+- **Faster statusline:** about 43 ms instead of 82. The code is now an importable module
+  (`baton_cli.py`), so its bytecode is cached, and heavy imports load only when needed.
+- **Review fixes:**
+  - asks are routed and capped as their real sender;
+  - a handoff routed to the cloud runs locally if the cloud wake never happened;
+  - one watcher per machine, handoffs recorded before running, and no orphaned Claude if the
+    watcher dies;
+  - `repo create` never commits `.env`, keys, credentials or `node_modules`;
+  - a failed hand-back is retried as a fork and reported;
+  - usage-limit handoffs are never swallowed by the repeat guards;
+  - runs without usage readings are charged conservatively;
+  - refused runs wait instead of being dropped;
+  - `--dry-run` doesn't consume handoffs;
+  - a deleted worktree heals itself;
+  - `lend` changes are shared even when run outside the repo;
+  - `watch --install` only installs a service that can work;
+  - the beacon isn't spammed;
+  - night runs don't fire your own hooks;
+  - a ceiling of 0 means 0.
+- Beacons, policies and live views are only written to repos baton can confirm are private.
+- Tests: 228 end-to-end checks and 37 unit tests.
+
 ## 0.5.1
 
 - `baton guide` and `/baton:help`: a tour of every command with your names filled in. Setup ends

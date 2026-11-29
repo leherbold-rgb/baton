@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
-loader = importlib.machinery.SourceFileLoader("baton", str(HERE.parent / "baton"))
+loader = importlib.machinery.SourceFileLoader("baton", str(HERE.parent / "baton_cli.py"))
 spec = importlib.util.spec_from_loader("baton", loader)
 baton = importlib.util.module_from_spec(spec)
 loader.exec_module(baton)

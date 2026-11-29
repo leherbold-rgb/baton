@@ -94,6 +94,19 @@ past-conversations list. The resumed Claude is told it was handed over, by whom,
 
 **Handing back.** Same as handing off.
 
+## Living brief: every handoff carries the current state
+
+Each session has a short, structured brief: objective, decisions and why, unresolved, current state,
+next steps, and how to verify. It lives in `~/.baton/briefs/` and you can read it with `baton brief`.
+Once the conversation passes 75% of its context, Claude is asked once to refresh it, so automatic
+handoffs ship a current brief. Nobody has to read 500 messages to catch up. `/handoff` updates it
+too.
+
+```bash
+baton brief                 # this session's brief
+baton brief --set notes.md  # replace it (Claude does this itself; `baton brief --template` shows the headings)
+```
+
 ## When you're away: your teammate's agent keeps going (no credits on your side)
 
 When your 5-hour or weekly usage runs out, or you hand off with `--wake`, the handoff carries a
@@ -135,21 +148,33 @@ baton watch --install --from <your-name>     # on the teammate's machine; starts
   baton lend --pause             # no teammate runs at all (local or cloud) until --resume
   ```
 
+- **Policy.** What an unattended agent on their usage may do goes into both the night-shift prompt
+  and the cloud routine prompt. By default it may fix tests, lint, bugs and docs. It stops and
+  reports before dependencies, migrations, architecture changes or anything needing a secret. It
+  never pushes to shared branches, merges, deploys or deletes data. Change it with
+  `baton policy --add-stop "changing the public API"`.
+
   baton reads live usage from the run's own rate-limit events, stops the run the moment a cap is
   hit, and refuses new runs until the window resets.
 
 Context-full and pre-compaction handoffs never ask anyone to continue, because you carry on
 yourself after a compaction.
 
-**Talking to it while you're out of usage.** Everything here works from a plain terminal, so it
-costs you no Claude credits:
+**Watching and talking to it while you're out of usage.** Everything here works from a plain
+terminal (git only), so it costs you no Claude credits. Open it in a second window:
 
 ```bash
-baton ask <them> "also add tests for the parser"   # continues the night conversation with your message
-baton export --from <them>-night                     # read the reply: brief + end of the conversation
+baton follow <them>                                  # watch their Claude work, live: what it says, the tools it runs
+baton chat <them>                                    # the same, and type messages to it as you go
+baton ask <them> "also add tests for the parser"   # one message, without the live view
+baton export --from <them>-night                     # the full result: brief + end of the conversation
 baton team                                           # whose watcher is online, busy or idle, their usage
 baton pull --from <them>-night                       # take the work back when you're ready
 ```
+
+A message runs as the agent's next turn, after any turn in progress. The live view is for the
+watcher on their computer. A cloud agent runs in their own claude.ai account, so its result reaches
+you when it hands back.
 
 **Who takes it: machine or cloud.** The watcher publishes a small status beacon (no AI involved). A
 "please continue" handoff goes to the teammate's machine if it's online and idle. It goes to their
@@ -218,6 +243,9 @@ baton also publishes each handoff on a `baton/<you>-session` branch. Inside a cl
 | `baton lend [who] --weekly N --session N` | cap how much of your usage teammates' runs may use |
 | `baton ask <who> "..."` | send an instruction to a teammate's agent (no credits on your side) |
 | `baton team` | who's on this repo: watchers online, busy or idle, usage |
+| `baton follow <who>` / `baton chat <who>` | watch a teammate's night run live / and keep prompting it |
+| `baton brief [--set FILE]` | this session's living brief |
+| `baton policy [--add-stop TEXT ...]` | what an unattended agent on your usage may do |
 | `baton pull --preview` / `baton undo` | see exactly what a pull would change / put it all back |
 | `baton pull --mine` | your own latest handoff, from your other machine |
 | `baton export [--from X] [-o FILE]` | a handoff as Markdown for any tool (Cursor, Codex, a PR) |
@@ -338,7 +366,7 @@ changed files.
 
 ```bash
 python3 tests/test_units.py      # helpers: redaction, path rewriting, iCloud detection
-tests/e2e.sh                     # fake machines, a fake cloud routine, a fake Claude, bare remotes: 196 checks
+tests/e2e.sh                     # fake machines, a fake cloud routine, a fake Claude, bare remotes: 228 checks
 claude plugin validate --strict .   # plugin + marketplace manifests
 ```
 
