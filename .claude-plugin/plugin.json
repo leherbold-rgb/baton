@@ -1,7 +1,7 @@
 {
   "name": "baton",
   "description": "Hand a live Claude Code session (conversation + uncommitted code) to a teammate and back. Auto-handoff at 95% usage, iCloud-proof.",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "author": {
     "name": "Leo Herbold"
   },

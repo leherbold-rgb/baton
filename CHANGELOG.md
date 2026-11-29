@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.0
+
+Simpler: one command each.
+
+- `/baton:setup` (or `baton setup`) asks one question: when your teammate runs out of usage,
+  should your Claude keep their work going, on this computer, in the cloud, or not now? It then
+  sets that up with sensible limits: half the 5-hour window, a quarter of the week, 3 runs a day.
+  You can also pass `--continue local|cloud|off`.
+- `baton cloud connect` shares your cloud agent through the private repo, so your teammate needs
+  to do nothing. `baton cloud disconnect` removes it. The shared token is never saved in the
+  teammate's config.
+- `baton guide` shows the three things you'll actually use: `/handoff`, `/pickup` and
+  `baton chat`. `baton guide --all` lists everything.
+- Tests: 237 end-to-end checks.
+
 ## 0.6.0
 
 From the second audit's roadmap, plus a fourth independent review.

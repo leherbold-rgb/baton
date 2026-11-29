@@ -616,7 +616,7 @@ check "repo create makes a private GitHub repo and invites the teammate" bash -c
 
 
 echo "guide, and the teammate's published lend policy caps cloud wakes too"
-guide="$(asleo "$BATON" guide)"
+guide="$(asleo "$BATON" guide --all)"
 check "baton guide covers every area, with names filled in" bash -c 'grep -q "WHEN YOU.RE AWAY" <<<"$1" && grep -q "baton lend eli" <<<"$1" && grep -q "SAFETY NETS" <<<"$1"' _ "$guide"
 (cd "$B" && aseli "$BATON" lend leo --runs-per-day 1 >/dev/null)
 check "baton lend shares the policy on the repo" git --git-dir="$T/r5.git" show-ref --verify --quiet refs/baton/eli/policy
@@ -746,5 +746,29 @@ printf '#!/usr/bin/env bash\ncase "$1 $2" in "repo create") exit 0;; "api user")
 tree="$(cd "$T/newrepo" && git ls-tree -r --name-only HEAD)"
 check "repo create commits the code" grep -q "app.py" <<<"$tree"
 check "but never .env, keys, credentials or node_modules" bash -c '! grep -qE "^(\.env|server\.pem|credentials\.json|node_modules/)" <<<"$1"' _ "$tree"
+
+
+echo "one command per person: setup asks once, the cloud connection travels through the repo"
+short="$(asleo "$BATON" guide)"
+check "the default guide is three things" bash -c 'grep -q "/handoff" <<<"$1" && grep -q "/pickup" <<<"$1" && grep -q "baton chat eli" <<<"$1" && [ "$(wc -l <<<"$1")" -lt 12 ]' _ "$short"
+out="$(cd "$B" && BATON_DRY_SERVICE=1 aseli "$BATON" setup --partner leo --continue local 2>&1)" || { echo "$out"; fail "setup --continue local failed"; }
+check "setup --continue local installs the watcher for leo" bash -c "grep -q -- '--from' '$ELI/Library/LaunchAgents/dev.baton.watch.plist' 2>/dev/null || grep -q -- '--from leo' '$ELI/.config/systemd/user/baton-watch.service' 2>/dev/null"
+check "and remembers the repo" grep -q "app5" "$ELI/.baton/config.json"
+out="$(cd "$B" && aseli "$BATON" setup --partner leo 2>&1 </dev/null)"
+check "without a choice, setup says how to turn it on later" grep -q "baton setup --continue local|cloud" <<<"$out"
+export BATON_ALLOW_ANY_FIRE_URL=1
+out="$(cd "$B" && echo "tok-shared" | aseli "$BATON" cloud connect --url "$FIRE" --token-stdin 2>&1)" || { echo "$out"; fail "cloud connect failed"; }
+check "cloud connect shares the agent on the repo" git --git-dir="$T/r5.git" show-ref --verify --quiet refs/baton/eli/cloud
+check "leo has nothing registered locally" bash -c "! grep -q tok-shared '$LEO/.baton/secrets.json' 2>/dev/null && ! grep -q '\"wake\"' '$LEO/.baton/config.json'"
+BATON_NOT_BUSY= BATON_FAKE_BUSY="the CPU is busy" W >/dev/null
+rm -f "$LEO/.baton/state/cloud-wakes.json"; rm -f "$ELI/.baton/state/lend-ledger.json"
+f0="$(wc -l < "$T/fires.jsonl")"
+(cd "$A" && asleo "$BATON" pull --from eli-night --no-code --force >/dev/null 2>&1; true)
+out="$(cd "$A" && asleo "$BATON" push --session "$S8" --wake --force 2>&1)"
+check "leo's handoff wakes eli's cloud agent with zero setup" bash -c '[ "$(wc -l < "$2")" -gt "$3" ] && tail -1 "$2" | grep -q "Bearer tok-shared"' _ "$out" "$T/fires.jsonl" "$f0"
+check "and the shared token never lands in leo's config" bash -c "! grep -q tok-shared '$LEO/.baton/config.json' '$LEO/.baton/secrets.json' 2>/dev/null"
+(cd "$B" && aseli "$BATON" cloud disconnect >/dev/null 2>&1)
+check "cloud disconnect removes it" bash -c "! git --git-dir='$T/r5.git' show-ref --verify --quiet refs/baton/eli/cloud"
+unset BATON_ALLOW_ANY_FIRE_URL
 
 printf '\n\033[32mall %d checks passed\033[0m\n' "$pass"

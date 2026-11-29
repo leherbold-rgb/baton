@@ -1,29 +1,29 @@
 ---
-description: Install or update baton (hand this Claude Code session and its uncommitted work to a teammate), wire it into Claude Code, and check your repos for iCloud problems.
-argument-hint: "[--partner <their-name>]"
+description: Set up baton in one go - install it, hook it into Claude Code, and choose whether your teammate's work continues on your plan when they run out of usage.
+argument-hint: "--partner <their-name>"
 ---
 
 Set up baton for the user. Arguments from the user: $ARGUMENTS
 
-1. Run this one command (it installs baton to `~/.baton/app`, or updates it if it's already there):
+Keep this short and friendly. The user should only have to answer questions, not run commands.
 
-   ```bash
-   curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh | bash -s -- $ARGUMENTS
-   ```
-
-2. Summarise the output in a few lines: the name baton picked for them, and that the statusline, hooks,
-   `/handoff` and `/pickup` are installed.
-3. If the output lists repos that live in iCloud, each with a `fix:` command, explain in one line that git
-   times out in iCloud-offloaded folders. Ask which ones to move. Run `~/.baton/app/baton doctor --fix --path <repo>`
-   only for the repos they approve. It is non-destructive: the iCloud copy is left as it is.
-4. If the project has no git repo yet (or no GitHub remote), offer to make one: `~/.baton/app/baton repo create
-   --invite <teammate's GitHub username> --handoff` creates a private GitHub repo, pushes the folder and invites them.
-   Only run it if the user agrees.
-5. Mention continuation once. If their teammate's agent should keep working on their handoffs while they're away,
-   the recommended way is the teammate's **cloud agent** (`baton cloud prompt` on the teammate's side; their computer
-   can be off). The alternative is `baton watch --install --from <user's name>` on the teammate's computer, which has
-   to stay awake. Either way the teammate sets limits with `baton lend`.
-6. Give a short tour: run `baton guide` and walk the user through it in a few lines (handing off, picking up,
-   automatic handoffs, waking a teammate's agent, lending usage). Say that `/baton:help` shows it again any time.
-7. Finish with the invite line from the output, for their teammate to run, and tell them to restart Claude Code
-   (or reload the VS Code window) so the new hooks and statusline load.
+1. If there's no `--partner` in the arguments, ask for their teammate's name. Then install or update baton:
+   `curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh | BATON_NONINTERACTIVE=1 bash -s -- --partner <name> --no-fix`
+2. Ask one question, in these words: "When <partner> runs out of Claude usage, should your Claude keep their work going
+   on your plan? 1) on this computer (it has to be on)  2) in the cloud (your computer can be off)  3) not now."
+   Mention the default limits in one line: up to half of their 5-hour window, a quarter of their week, 3 runs a day,
+   all changeable later.
+3. Do what they chose, from inside the project folder they share with their teammate:
+   - 1: run `~/.baton/app/baton setup --continue local`.
+   - 2: run `~/.baton/app/baton cloud prompt` and walk them through the web steps it prints (claude.ai/code/routines,
+     paste the prompt, add an API trigger, generate a token). Then ask them to copy the token and type this themselves,
+     so the token never goes through this chat:
+     `! pbpaste | ~/.baton/app/baton cloud connect --url <the fire url> --token-stdin`
+   - 3: nothing.
+4. Only if it applies, and only if they agree:
+   - no git repo or GitHub remote yet: `~/.baton/app/baton repo create --invite <teammate's GitHub username> --handoff`
+   - the setup output lists repos stuck in iCloud: `~/.baton/app/baton doctor --fix --path <repo>`
+5. End with three short lines:
+   - day to day they only need `/handoff`, `/pickup` and `baton chat <partner>` (`baton guide` shows them);
+   - the one line to send their teammate (from the output);
+   - restart Claude Code, or reload the VS Code window, so the hooks load.

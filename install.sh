@@ -59,7 +59,9 @@ case ":$PATH:" in
 esac
 
 # Let setup ask questions even when this script arrives through a pipe.
-if [ -t 0 ]; then
+if [ -n "${BATON_NONINTERACTIVE:-}" ]; then
+  exec "$APP/baton" setup "$@" </dev/null      # e.g. run by Claude: it asks the questions in the chat instead
+elif [ -t 0 ]; then
   exec "$APP/baton" setup "$@"
 elif (exec </dev/tty) 2>/dev/null; then
   exec "$APP/baton" setup "$@" </dev/tty

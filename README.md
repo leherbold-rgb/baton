@@ -35,6 +35,27 @@ way. If they're asleep, baton can start *their Claude cloud agent* to keep going
   your machine. Untracked `.env`, `*.pem` and `*.key` files are never sent. baton refuses to push
   to a GitHub repo unless it can confirm the repo is private.
 
+## Quick start: one command each
+
+In Claude Code, each of you runs:
+
+```
+/plugin marketplace add leherbold-rgb/baton
+/plugin install baton@baton
+/baton:setup --partner <the other person>
+```
+
+Setup asks one question: when your teammate runs out of usage, should your Claude keep their work
+going (on this computer, in the cloud, or not now)? After that, you use three things:
+
+| | |
+|---|---|
+| `/handoff` | hand your work over. This also happens on its own when your usage runs out. |
+| `/pickup` | take over your teammate's latest handoff: same code, same conversation |
+| `baton chat <them>` | when you're out of credits, watch their Claude work on it and talk to it |
+
+Everything else is automatic. `baton guide --all` lists every command.
+
 ## Install
 
 **From inside Claude Code** (terminal or VS Code), as a plugin:
@@ -366,7 +387,7 @@ changed files.
 
 ```bash
 python3 tests/test_units.py      # helpers: redaction, path rewriting, iCloud detection
-tests/e2e.sh                     # fake machines, a fake cloud routine, a fake Claude, bare remotes: 228 checks
+tests/e2e.sh                     # fake machines, a fake cloud routine, a fake Claude, bare remotes: 237 checks
 claude plugin validate --strict .   # plugin + marketplace manifests
 ```
 

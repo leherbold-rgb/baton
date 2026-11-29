@@ -53,7 +53,7 @@ gzip, tarfile, tempfile = _Lazy("gzip"), _Lazy("tarfile"), _Lazy("tempfile")
 queue, threading = _Lazy("queue"), _Lazy("threading")
 urllib = _LazyPackage("urllib")
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 REPO_SLUG = "leherbold-rgb/baton"
 INSTALL_URL = "https://raw.githubusercontent.com/%s/main/install.sh" % REPO_SLUG
 HOME = Path.home()
@@ -425,6 +425,10 @@ def load_config():
 def save_config(cfg):
     BATON_HOME.mkdir(parents=True, exist_ok=True)
     out = {k: v for k, v in cfg.items() if k in DEFAULTS and (v != DEFAULTS[k] or k in ("name", "partner"))}
+    if isinstance(out.get("wake"), dict):       # connections shared through the repo are never saved locally
+        out["wake"] = {k: v for k, v in out["wake"].items() if not (isinstance(v, dict) and v.get("shared"))}
+        if not out["wake"]:
+            out.pop("wake")
     (BATON_HOME / "config.json").write_text(json.dumps(out, indent=2) + "\n")
 
 
@@ -1564,6 +1568,10 @@ def cmd_push(args, push=True):
                     return 0
                 die(msg)
         if push and root and CONTINUE_FLAG and to:
+            try:
+                cfg = with_shared_cloud(cfg, fetch_sessions(root, cfg)[0])
+            except BatonError:
+                pass
             eligible = [n for n in wake_targets(cfg, to, auto_only=args.auto and not getattr(args, "wake", False))]
             try:
                 rstore, _ = fetch_sessions(root, cfg)
@@ -2432,6 +2440,27 @@ def save_secrets(sec):
     os.chmod(str(f), 0o600)
 
 
+SHARED_TOKENS = {}      # cloud tokens teammates shared through the repo (baton cloud connect), this run only
+
+
+def with_shared_cloud(cfg, store):
+    """Add the cloud agents teammates connected through the repo, so the sender needs no setup at all."""
+    out = json.loads(json.dumps(cfg))
+    for ref in sgit(store, "for-each-ref", "--format=%(refname)", "refs/baton-remote/").splitlines():
+        m = re.match(r"refs/baton-remote/([^/]+)/cloud$", ref)
+        if not m or m.group(1) == cfg["name"] or m.group(1) in (cfg.get("wake") or {}):
+            continue
+        try:
+            c = json.loads(sgit(store, "cat-file", "blob", ref + ":cloud.json"))
+        except (BatonError, ValueError):
+            continue
+        if isinstance(c, dict) and isinstance(c.get("url"), str) and isinstance(c.get("token"), str) \
+                and (FIRE_URL_RX.match(c["url"]) or os.environ.get("BATON_ALLOW_ANY_FIRE_URL")):
+            out.setdefault("wake", {})[m.group(1)] = {"url": c["url"], "auto": bool(c.get("auto", True)), "shared": True}
+            SHARED_TOKENS[m.group(1)] = c["token"]
+    return out
+
+
 def wake_targets(cfg, to, auto_only=False):
     wake = cfg.get("wake") or {}
     names = [to] if to and to in wake else ([] if to else list(wake))
@@ -2459,7 +2488,7 @@ def wake_text(cfg, meta, brief, root, reason, note=None):
 
 def fire_routine(cfg, name, text):
     w = (cfg.get("wake") or {}).get(name)
-    token = load_secrets().get("wake:" + name)
+    token = load_secrets().get("wake:" + name) or SHARED_TOKENS.get(name)
     if not w or not token:
         die("no cloud agent registered for %s (baton cloud add %s --url <fire url> --token-stdin)" % (name, name))
     if not FIRE_URL_RX.match(w.get("url", "")) and not os.environ.get("BATON_ALLOW_ANY_FIRE_URL"):
@@ -2506,6 +2535,43 @@ __POLICY__
 """
 
 
+def connect_cloud(cfg, url, token, auto=True):
+    """Share your cloud agent with teammates through the private repo: they need to do nothing."""
+    if not FIRE_URL_RX.match(url or "") and not os.environ.get("BATON_ALLOW_ANY_FIRE_URL"):
+        die("that doesn't look like a routine fire URL (https://api.anthropic.com/v1/claude_code/routines/<id>/fire).")
+    if not token:
+        die("no token given.")
+    repos = policy_repos(cfg)
+    if not repos:
+        die("run this inside the repo you share with your teammate.")
+    body = json.dumps({"url": url, "token": token, "auto": auto, "name": cfg["name"], "ts": time.time()}).encode()
+    shared = []
+    for root in repos:
+        if not private_enough(root, cfg):
+            say("  · not shared on %s (baton only writes to repos it can confirm are private)" % root.name)
+            continue
+        store = store_for(root)
+        commit = write_bundle_commit(store, root, {"cloud.json": body}, "baton cloud connection")
+        sgit(store, "push", "-q", "--no-verify", store_remote(store, root, cfg),
+             "+%s:refs/baton/%s/cloud" % (commit, cfg["name"]), timeout=NET_TIMEOUT, env=net_env(root))
+        shared.append(root.name)
+    if shared:
+        say("baton ▸ your cloud agent is connected on %s. Teammates' handoffs can now wake it - they don't need to"
+            " set anything up." % ", ".join(shared))
+        say("  It runs on your usage, within your limits (baton lend). Anyone who can read the repo could start it;")
+        say("  to cut access, click Regenerate on the routine's token, or run `baton cloud disconnect`.")
+    return 0
+
+
+def disconnect_cloud(cfg):
+    for root in policy_repos(cfg):
+        store = store_for(root)
+        _run_git(["--git-dir=%s" % store, "push", "-q", store_remote(store, root, cfg),
+                  ":refs/baton/%s/cloud" % cfg["name"]], None, net_env(root), None, NET_TIMEOUT, True)
+    say("baton ▸ cloud agent disconnected. Also click Regenerate on the routine's token so the old one stops working.")
+    return 0
+
+
 def cmd_cloud(args):
     cfg = load_config()
     if args.action == "add":
@@ -2531,6 +2597,16 @@ def cmd_cloud(args):
         say("  auto:      %s" % ("also woken by your automatic 95%% handoffs" if not args.no_auto
                                   else "only when you ask (--no-auto)"))
         return 0
+    if args.action == "connect":
+        if args.token_stdin or not tty():
+            token = sys.stdin.read().strip()
+        else:
+            import getpass
+            token = getpass.getpass("routine token (input hidden): ").strip()
+        url = args.url or (input("Fire URL: ").strip() if tty() else None)
+        return connect_cloud(cfg, url, token, auto=not args.no_auto)
+    if args.action == "disconnect":
+        return disconnect_cloud(cfg)
     if args.action == "remove":
         cfg.get("wake", {}).pop(slug(args.name or ""), None)
         save_config(cfg)
@@ -2552,9 +2628,8 @@ def cmd_cloud(args):
         say("  1. Open https://claude.ai/code/routines and click New routine.")
         say("  2. Pick this project's repository, and paste the prompt below.")
         say("  3. Add a trigger: API. Copy the Fire URL, click Generate token, and copy the token.")
-        say("  4. Send both to your teammate. They run:")
-        say("       pbpaste | baton cloud add %s --url <fire url> --token-stdin" % cfg["name"])
-        say("     (the token only lets them start this routine; regenerate it any time to revoke)")
+        say("  4. Copy the token, then run here:  pbpaste | baton cloud connect --url <fire url> --token-stdin")
+        say("     That's it: your teammates' baton finds it through your private repo.")
         say("\n----- prompt -----\n")
         say(CLOUD_PROMPT.replace("__REPO__", REPO_SLUG).replace("__REF__", "v" + VERSION)
             .replace("__MINUTES__", str(min(int(cfg.get("watch_timeout_min") or 60), 60)))
@@ -2571,6 +2646,10 @@ def cmd_wake(args):
     if not root:
         die("run inside the project repo you handed off from.")
     meta = last_meta(root)
+    try:
+        cfg = with_shared_cloud(cfg, fetch_sessions(root, cfg)[0])
+    except BatonError:
+        pass
     brief = None
     try:
         brief = sgit(store_for(root), "cat-file", "blob", "refs/mine/session:HANDOFF.md")
@@ -4088,8 +4167,9 @@ def watch_service(cfg, args):
 <key>StandardOutPath</key><string>%s</string><key>StandardErrorPath</key><string>%s</string>
 </dict></plist>
 """ % (items, path_env, BATON_HOME / "watch.log", BATON_HOME / "watch.log"))
-        subprocess.run(["launchctl", "unload", str(plist)], capture_output=True)
-        subprocess.run(["launchctl", "load", str(plist)], capture_output=True)
+        if not os.environ.get("BATON_DRY_SERVICE"):
+            subprocess.run(["launchctl", "unload", str(plist)], capture_output=True)
+            subprocess.run(["launchctl", "load", str(plist)], capture_output=True)
         say("baton ▸ background watcher running (starts at login): %s" % plist)
     else:
         unit = HOME / ".config" / "systemd" / "user" / "baton-watch.service"
@@ -4103,7 +4183,8 @@ def watch_service(cfg, args):
         unit.write_text("[Unit]\nDescription=baton watch\n\n[Service]\nEnvironment=PATH=%s\nExecStart=%s\n"
                         "Restart=always\nRestartSec=30\n\n[Install]\nWantedBy=default.target\n"
                         % (watch_path_env(), " ".join(shlex.quote(a) for a in argv)))
-        subprocess.run(["systemctl", "--user", "enable", "--now", "baton-watch"], capture_output=True)
+        if not os.environ.get("BATON_DRY_SERVICE"):
+            subprocess.run(["systemctl", "--user", "enable", "--now", "baton-watch"], capture_output=True)
         say("baton ▸ background watcher installed: %s" % unit)
     say("  watching %s for 'please continue' handoffs from %s" % (", ".join(repos), ", ".join(names) or "?"))
     say("  It only checks the remote (git ls-remote, no AI credits) until one arrives; then your own Claude")
@@ -4250,13 +4331,52 @@ def cmd_setup(args):
                     fix_icloud(r, cfg)
                 except BatonError as e:
                     say("  couldn't fix %s: %s" % (r, e))
+    setup_continuation(cfg, args)
     say("")
-    say("  Send your partner this one line:")
+    say("  Your teammate runs this one line (in Claude Code, type ! first):")
     say("    curl -fsSL %s | bash -s -- --partner %s" % (INSTALL_URL, cfg["name"]))
-    say("  Restart Claude Code (or reload the VS Code window) to load the hooks.")
-    say("")
-    say("  New here? `baton guide` (or /baton:help in Claude Code) walks through every command.")
+    say("  Restart Claude Code (or reload the VS Code window) so the hooks load. `baton guide` shows what to use.")
     return 0
+
+
+def setup_continuation(cfg, args):
+    """The one question: when your teammate runs out of usage, should your Claude keep their work going?"""
+    choice = getattr(args, "continue_", None)
+    partner = cfg.get("partner")
+    if not partner:
+        return
+    root = find_git_root(Path(os.getcwd()))
+    if not choice and tty():
+        say("")
+        say("  When %s runs out of Claude usage, should your Claude keep their work going (on your plan, within" % partner)
+        say("  limits you can change: half your 5-hour window, a quarter of your week, 3 runs a day)?")
+        say("    1) yes, on this computer (it has to be on)    2) yes, in the cloud (computer can be off)    3) not now")
+        ans = input("  choose 1, 2 or 3 [3]: ").strip()
+        choice = {"1": "local", "2": "cloud"}.get(ans, "off")
+    if not choice or choice == "off":
+        if choice is None:
+            say("  · %s's work won't continue on your plan. Change your mind any time: baton setup --continue local|cloud"
+                % partner)
+        return
+    if not root:
+        say("  · run this inside the project you share with %s to turn that on: baton setup --continue %s"
+            % (partner, choice))
+        return
+    if choice == "local":
+        ns = argparse.Namespace(install=True, uninstall=False, repo=[str(root)], frm=[partner], interval=120)
+        try:
+            watch_service(cfg, ns)
+            publish_policy(root, cfg)
+        except BatonError as e:
+            say("  ! couldn't start the watcher: %s" % e)
+        return
+    say("")
+    say("  Cloud agent, about 2 minutes, once:")
+    say("    1. Open https://claude.ai/code/routines, click New routine, pick the %s repository." % root.name)
+    say("    2. Paste the prompt that `baton cloud prompt` prints.")
+    say("    3. Add trigger: API. Copy the Fire URL, click Generate token, and copy the token.")
+    say("    4. Run here:  pbpaste | baton cloud connect --url <fire url> --token-stdin")
+    publish_policy(root, cfg)
 
 
 GUIDE = """baton {version}: hand your Claude Code work to {partner} (or anyone), and get it back.
@@ -4273,11 +4393,8 @@ AUTOMATIC
   When your 5-hour or weekly usage runs out, the handoff also asks {partner}'s agent to keep going.
 
 WHEN YOU'RE AWAY: their agent continues your work
-  Cloud (recommended: their computer can be off)
-    they run:  baton cloud prompt        and follow the steps, then send you the fire URL and token
-    you run:   pbpaste | baton cloud add {partner} --url <fire url> --token-stdin
-  On their computer (has to be awake)
-    they run:  baton watch --install --from {name}
+  {partner} turns it on once in their own setup (baton setup --continue cloud|local); you do nothing.
+    cloud: their computer can be off.  local: runs on their computer, which has to be awake.
   Either way:  baton push --wake               hand off and wake their agent now
                baton ask {partner} "..."        send it more instructions (works when you're out of usage)
                baton follow {partner}           watch their Claude work, live, in a second terminal window
@@ -4341,8 +4458,22 @@ def cmd_policy(args):
     return 0
 
 
+SHORT_GUIDE = """baton: the three things you'll actually use
+
+  /handoff              hand this work to {partner}; Claude writes the brief
+                        (this also happens on its own when your usage runs out)
+  /pickup               take over {partner}'s latest handoff: same code, same conversation
+  baton chat {partner}       when you're out of credits: watch {partner}'s Claude work on it, and talk to it
+
+Everything else happens on its own. Every command:  baton guide --all
+"""
+
+
 def cmd_guide(args):
     cfg = load_config()
+    if not getattr(args, "all", False):
+        say(SHORT_GUIDE.format(partner=cfg.get("partner") or "your teammate").rstrip())
+        return 0
     say(GUIDE.format(version=VERSION, name=cfg["name"], partner=cfg.get("partner") or "your teammate",
                      threshold=cfg["threshold"], remind=cfg.get("brief_reminder_at") or 75).rstrip())
     return 0
@@ -4472,6 +4603,8 @@ def main(argv=None):
     p.add_argument("--yes", "-y", action="store_true", help="fix iCloud repos without asking")
     p.add_argument("--no-fix", action="store_true", help="only report iCloud repos")
     p.add_argument("--cloud", action="store_true", help="inside a Claude cloud session: no hooks, push to claude/ branches")
+    p.add_argument("--continue", dest="continue_", choices=["local", "cloud", "off"],
+                   help="when your partner runs out of usage, keep their work going on this computer / in the cloud")
     p.set_defaults(fn=cmd_setup)
 
     p = sub.add_parser("push", help="snapshot session + code and push them for your teammate")
@@ -4503,7 +4636,7 @@ def main(argv=None):
     p.set_defaults(fn=cmd_doctor)
 
     p = sub.add_parser("cloud", help="teammates' Claude cloud agents: add | remove | list | prompt")
-    p.add_argument("action", choices=["add", "remove", "list", "prompt"])
+    p.add_argument("action", choices=["connect", "disconnect", "prompt", "add", "remove", "list"])
     p.add_argument("name", nargs="?")
     p.add_argument("--url", help="the routine's Fire URL")
     p.add_argument("--token-stdin", action="store_true", help="read the token from stdin (e.g. pbpaste | ...)")
@@ -4572,7 +4705,9 @@ def main(argv=None):
     sub.add_parser("list", help="show handoffs waiting on the remote").set_defaults(fn=cmd_list)
     sub.add_parser("status", help="config, hook status and recent backups").set_defaults(fn=cmd_status)
     sub.add_parser("invite", help="print the one-line install command for your partner").set_defaults(fn=cmd_invite)
-    sub.add_parser("guide", help="a tour of every command, with your names filled in").set_defaults(fn=cmd_guide)
+    p = sub.add_parser("guide", help="the three things you'll use (--all: every command)")
+    p.add_argument("--all", action="store_true")
+    p.set_defaults(fn=cmd_guide)
     p = sub.add_parser("brief", help="show or update this session's living brief (carried by every handoff)")
     p.add_argument("--set", metavar="FILE", help="save FILE ('-' for stdin) as the brief")
     p.add_argument("--template", action="store_true", help="print the brief headings")
