@@ -280,6 +280,49 @@ class Security(unittest.TestCase):
         self.assertNotIn("u:p@", text)
 
 
+class DataSafety(unittest.TestCase):
+    def test_encode_project_long_paths_match_claude(self):
+        short = "/Users/sam/code/app"
+        self.assertEqual(baton.encode_project(short), "-Users-sam-code-app")
+        long = "/Users/sam/" + "x" * 230
+        enc = baton.encode_project(long)
+        self.assertEqual(len(enc.split("-")[-1]) > 0 and enc[:200], ("-Users-sam-" + "x" * 230)[:200])
+        self.assertRegex(enc, r"^.{200}-[0-9a-z]+$")
+        self.assertEqual(enc, baton.encode_project(long))                  # deterministic
+        self.assertEqual(baton.encode_project("/a\U0001F600b"), "-a--b")   # astral chars are two units in JS
+
+    def test_rewriter_is_single_pass_and_json_safe(self):
+        import json as j
+        rw = baton.path_rewriter([("/Users/leo/app", "/Users/leo/mirror/app"), ("/Users/leo", "/home/eli")])
+        self.assertEqual(rw("/Users/leo/app/x"), "/Users/leo/mirror/app/x")    # not rewritten twice
+        self.assertEqual(rw("/Users/leo/.zshrc"), "/home/eli/.zshrc")
+        rw2 = baton.path_rewriter([("/Users/leo/app", '/Users/eli/my"app \u00fc')])
+        row = j.dumps({"cwd": "/Users/leo/app", "t": "see /Users/leo/app/a.txt"})
+        out = j.loads(rw2(row))
+        self.assertEqual(out["cwd"], '/Users/eli/my"app \u00fc')
+        self.assertEqual(out["t"], 'see /Users/eli/my"app \u00fc/a.txt')
+
+    def test_half_written_line_dropped(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "s.jsonl"
+            f.write_text('{"a":1}\n{"b":"unfinish')
+            raw, _, _ = baton.bundle_session(f, dict(baton.DEFAULTS))
+            self.assertEqual(raw, '{"a":1}\n')
+
+    def test_lock_respects_live_owner_and_takes_dead_ones(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(baton, "BATON_HOME", Path(d)):
+            lk = Path(d) / "locks" / "x.lock"
+            lk.parent.mkdir(parents=True)
+            lk.write_text(str(os.getpid()))                  # alive: us
+            with self.assertRaises(baton.BatonError):
+                with baton.Lock("x"):
+                    pass
+            lk.write_text("999999")                          # a pid that doesn't exist
+            with baton.Lock("x"):
+                self.assertEqual(lk.read_text(), str(os.getpid()))
+            self.assertFalse(lk.exists())
+
+
 if __name__ == "__main__":
     sys.argv = [sys.argv[0], "-v"] + sys.argv[1:]
     unittest.main()

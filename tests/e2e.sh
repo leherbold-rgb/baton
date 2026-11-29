@@ -198,7 +198,9 @@ check "original session left in place" [ -f "$LEO/.claude/projects/$(ENC "$IC_RE
 
 echo "iCloud: --fix into a busy clone saves work on a rescue branch instead"
 ( cd "$IC" && echo more > more.txt )
+echo '{"type":"user","cwd":"'"$CLEAN_REAL"'","uuid":"continued-in-clean-1","message":{"role":"user","content":"kept going in the clean clone"}}' >> "$CPD/$ICSID.jsonl"
 out="$(icloud asleo "$BATON" doctor --fix --path "$IC" 2>&1)" || { echo "$out"; fail "busy --fix failed"; }
+check "re-running --fix keeps a conversation you continued in the new clone" grep -q "kept going in the clean clone" "$CPD/$ICSID.jsonl"
 check "busy clone gets a baton-rescue branch" grep -q "baton-rescue/" <<<"$out"
 check "re-running doesn't duplicate the stash" [ "$(cd "$CLEAN" && git stash list | grep -c 'old experiment')" = 1 ]
 check "rescue branch holds the work" bash -c "cd '$CLEAN' && git show \$(git branch --list 'baton-rescue/*' --format='%(refname:short)' | head -1):more.txt | grep -q more"
@@ -297,7 +299,11 @@ check "baton wake fires with a note" grep -q 'also add tests' "$T/fires.jsonl"
 rm -f "$LEO/.baton/state/$SID.json"
 echo '{"type":"user","cwd":"'"$LR_REAL"'","sessionId":"'"$SID"'","message":{"role":"user","content":"late night"}}' >> "$PD/$SID.jsonl"
 (cd "$LR" && asleo "$BATON" push --auto --reason context-96% >/dev/null 2>&1)
-check "automatic 95% handoffs wake it too" grep -q 'context-96' "$T/fires.jsonl"
+check "a context-full handoff does NOT wake it (you carry on after compaction)" bash -c "! grep -q 'context-96' '$T/fires.jsonl'"
+rm -f "$LEO/.baton/state/$SID.json"
+echo '{"type":"user","cwd":"'"$LR_REAL"'","sessionId":"'"$SID"'","message":{"role":"user","content":"later still"}}' >> "$PD/$SID.jsonl"
+(cd "$LR" && asleo "$BATON" push --auto --reason five-hour-96% >/dev/null 2>&1)
+check "running out of 5h usage wakes it" grep -q 'five-hour-96' "$T/fires.jsonl"
 prompt="$(aseli "$BATON" cloud prompt)"
 check "cloud prompt has install, pull and push steps" bash -c 'grep -q -- "--cloud --name eli-cloud" <<<"$1" && grep -q "pull --cloud" <<<"$1" && grep -q "push --brief" <<<"$1"' _ "$prompt"
 
@@ -415,5 +421,119 @@ echo '{"type":"ai-title","sessionId":"'"$SECRETSID"'","aiTitle":"Rotate sk-ant-a
 (cd "$A" && asleo "$BATON" push --session "$SECRETSID" --note "use ghp_abcdefghijklmnopqrstuvwxyz0123456789 for now" >/dev/null 2>&1) || fail "secret-title push failed"
 check "no secret in the commit message, meta or brief on the remote" bash -c "! git --git-dir='$T/r5.git' log --all --format=%B | grep -q sk-ant-api03 && ! git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:meta.json | grep -q sk-ant-api03 && ! git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:HANDOFF.md | grep -q ghp_abc"
 check "~/.baton is private to you" [ "$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$LEO/.baton")" = 700 ]
+
+
+echo "data safety: ignored files, detached work, glob names, unicode paths, continued copies, worktrees"
+gitc init -q --bare "$T/r7.git"
+A7="$LEO/code/app7"; B7="$ELI/code/app7 ünï"
+gitc clone -q "$T/r7.git" "$A7" 2>/dev/null
+( cd "$A7" && echo one > a.txt && echo tracked > a1.pem && gitc add -A && gitc commit -qm init && git push -q -u origin main 2>/dev/null )
+gitc clone -q "$T/r7.git" "$B7" 2>/dev/null
+A7_REAL="$(cd "$A7" && pwd -P)"; B7_REAL="$(cd "$B7" && pwd -P)"
+S7="77777777-0000-0000-0000-000000000007"; OUT7="$LEO/work-outside"; mkdir -p "$OUT7"
+mksession "$LEO" "$OUT7" "$S7"
+echo '{"type":"user","cwd":"'"$OUT7"'","uuid":"leo-row-0001","message":{"role":"user","content":"started outside the repo"}}' >> "$LEO/.claude/projects/$(ENC "$OUT7")/$S7.jsonl"
+printf '{"type":"assistant","cwd":"%s","uuid":"leo-row-0002","message":{"role":"assistant","content":"half-writ' "$OUT7" >> "$LEO/.claude/projects/$(ENC "$OUT7")/$S7.jsonl"
+( cd "$A7" && echo '{"leo":1}' > local.json && echo glob > 'a[1].pem' && echo two >> a.txt )
+out="$(cd "$A7" && asleo "$BATON" push --session "$S7" 2>&1)" || { echo "$out"; fail "push from outside-repo session failed"; }
+check "a half-written last line is not sent" bash -c "! git --git-dir='$T/r7.git' cat-file blob refs/baton/leo/session:session.jsonl | grep -q half-writ"
+( cd "$B7" && echo local.json >> .git/info/exclude && echo '{"eli-precious":1}' > local.json \
+  && git checkout -q --detach && gitc commit -q --allow-empty -m "eli detached work" )
+out="$(cd "$B7" && aseli "$BATON" pull --from leo 2>&1)" || { echo "$out"; fail "unicode-path pull failed"; }
+check "pull says it replaced a git-ignored file" grep -q "git-ignored file" <<<"$out"
+check "the receiver's ignored file is backed up" bash -c "grep -rq eli-precious '$ELI/.baton/backups/'*/ignored-files-*"
+check "detached commits are kept on a backup branch" bash -c "cd '$B7' && git log --format=%s \$(git branch --list 'baton-backup/detached-*' --format='%(refname:short)' | head -1) | grep -q 'eli detached work'"
+check "a tracked file isn't dropped by a glob-like secret name" bash -c "cd '$B7' && git ls-files --error-unmatch a1.pem >/dev/null && [ -f a1.pem ]"
+BPD="$ELI/.claude/projects/$(ENC "$B7_REAL")"
+check "transcript is valid JSON with a non-ASCII cwd" python3 -c '
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
+assert any(r.get("cwd") == sys.argv[2] for r in rows), [r.get("cwd") for r in rows]' "$BPD/$S7.jsonl" "$B7_REAL"
+
+echo '{"type":"user","cwd":"'"$B7_REAL"'","uuid":"eli-row-0001","message":{"role":"user","content":"eli continued"}}' >> "$BPD/$S7.jsonl"
+(cd "$B7" && aseli "$BATON" push >/dev/null 2>&1) || fail "eli push (r7) failed"
+echo '{"type":"user","cwd":"'"$OUT7"'","uuid":"leo-row-0003","message":{"role":"user","content":"leo kept going too"}}' >> "$LEO/.claude/projects/$(ENC "$OUT7")/$S7.jsonl"
+out="$(cd "$A7" && asleo "$BATON" pull --from eli 2>&1)" || { echo "$out"; fail "leo pull (r7) failed"; }
+APD="$LEO/.claude/projects/$(ENC "$A7_REAL")"
+echo '{"type":"user","cwd":"'"$B7_REAL"'","uuid":"eli-row-0002","message":{"role":"user","content":"eli again"}}' >> "$BPD/$S7.jsonl"
+(cd "$B7" && aseli "$BATON" push >/dev/null 2>&1) || fail "eli second push (r7) failed"
+echo '{"type":"user","cwd":"'"$A7_REAL"'","uuid":"leo-row-0004","message":{"role":"user","content":"leo typed after pulling"}}' >> "$APD/$S7.jsonl"
+out="$(cd "$A7" && asleo "$BATON" pull --from eli 2>&1)" || { echo "$out"; fail "leo second pull (r7) failed"; }
+check "pull says your own continued turns were saved" grep -q "turn(s) that aren't in theirs; it's saved at" <<<"$out"
+check "and the saved copy really has them" bash -c "grep -l 'leo typed after pulling' '$LEO/.baton/backups/'*/replaced/*-$S7.jsonl >/dev/null"
+
+( cd "$B7" && git checkout -q --detach && git worktree add -q "$ELI/code/wt-main" main 2>/dev/null && echo dirty > dirt.txt )
+if out="$(cd "$B7" && aseli "$BATON" pull --from leo --force 2>&1)"; then fail "pull into a branch checked out elsewhere should stop"; else ok "pull stops when the branch is checked out in another worktree"; fi
+check "and doesn't stash your work first" bash -c "[ -f '$B7/dirt.txt' ] && [ -z \"\$(cd '$B7' && git stash list | grep 'taking over')\" ] || [ -f '$B7/dirt.txt' ]"
+( cd "$B7" && git worktree remove --force "$ELI/code/wt-main" && rm -f dirt.txt )
+
+echo "data safety: the 'nothing changed' check notices a new commit with the same files"
+rm -f "$LEO/.baton/state/$S7.json"
+( cd "$A7" && git stash -u -q 2>/dev/null; true )
+(cd "$A7" && asleo "$BATON" push --auto --session "$S7" --reason t1 >/dev/null 2>&1)
+before="$(git --git-dir="$T/r7.git" rev-parse refs/heads/baton/leo)"
+python3 - "$LEO/.baton/state/$S7.json" <<'PY'
+import json, sys; f = sys.argv[1]; st = json.load(open(f)); st["last_auto"] = 0; json.dump(st, open(f, "w"))
+PY
+( cd "$A7" && gitc commit -q --allow-empty -m "same tree, new commit" )
+(cd "$A7" && asleo "$BATON" push --auto --session "$S7" --reason t2 >/dev/null 2>&1)
+check "a new commit with identical files is still handed off" [ "$(git --git-dir="$T/r7.git" rev-parse refs/heads/baton/leo)" != "$before" ]
+
+echo "data safety: the index-less (iCloud) snapshot keeps submodules as submodules"
+SUBSRC="$T/subsrc"; gitc init -q "$SUBSRC"; ( cd "$SUBSRC" && echo s > s.txt && gitc add -A && gitc commit -qm s )
+NS="$LEO/Documents/withsub"; gitc init -q "$NS"
+( cd "$NS" && gitc -c protocol.file.allow=always submodule -q add "$SUBSRC" lib/sub 2>/dev/null && echo top > top.txt && gitc add -A && gitc commit -qm top \
+  && git remote add origin "$T/r7.git" && echo changed >> top.txt )
+NS_REAL="$(cd "$NS" && pwd -P)"
+out="$(BATON_FAKE_DATALESS="$NS_REAL/.git/index" BATON_FAKE_ICLOUD="$NS_REAL" asleo "$BATON" doctor --fix --path "$NS" --to "$LEO/rescued/withsub" 2>&1)" || { echo "$out"; fail "submodule rescue failed"; }
+check "submodule stays a gitlink in the snapshot" bash -c "cd '$NS' && git ls-tree -r \$(git for-each-ref --format='%(objectname)' refs/heads | head -1) lib/sub | grep -q '^160000'"
+check "and its files aren't copied in as plain files" bash -c "! (cd '$LEO/rescued/withsub' && git diff --name-only HEAD 2>/dev/null; git status --porcelain) | grep -q 'lib/sub/s.txt'"
+
+
+echo "watch: zero-credit local wake - eli's own Claude continues leo's session while eli sleeps"
+mkdir -p "$T/fakeclaude"
+cat > "$T/fakeclaude/claude" <<'SH'
+#!/usr/bin/env bash
+# stands in for Claude Code: resume the session, do some work, write the brief it was asked for
+sid=""; prompt=""
+while [ $# -gt 0 ]; do case "$1" in --resume) sid="$2"; shift 2;; -p|--print) shift;; --permission-mode) shift 2;; *) prompt="$1"; shift;; esac; done
+enc="$(python3 -c 'import re,sys,os;print(re.sub(r"[^A-Za-z0-9]","-",os.getcwd()))')"
+f="$HOME/.claude/projects/$enc/$sid.jsonl"
+[ -f "$f" ] || { echo "fake claude: no session $f" >&2; exit 3; }
+printf '{"type":"assistant","cwd":"%s","uuid":"night-row-0001","message":{"role":"assistant","content":"night shift did the work"}}\n' "$(pwd -P)" >> "$f"
+echo "done overnight" > night.txt
+bf="$(printf '%s' "$prompt" | grep -o '/[^ ]*-brief\.md' | head -1)"
+printf 'Finished the parser overnight. Tests pass.\n' > "$bf"
+SH
+chmod +x "$T/fakeclaude/claude"
+S8="88888888-0000-0000-0000-000000000008"; mksession "$LEO" "$A_REAL" "$S8"
+echo '{"type":"user","cwd":"'"$A_REAL"'","uuid":"leo-s8-0001","message":{"role":"user","content":"build the parser"}}' >> "$LEO/.claude/projects/$(ENC "$A_REAL")/$S8.jsonl"
+asleo "$BATON" init --webhook off >/dev/null
+(cd "$A" && asleo "$BATON" push --session "$S8" --note "finish the parser, then run the tests" --wake >/dev/null 2>&1) || fail "push --wake (watch) failed"
+check "a --wake handoff asks to continue" bash -c "git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:meta.json | grep -q '\"continue\": true'"
+aseli "$BATON" init --partner leo >/dev/null
+before_b="$(cd "$B" && git status --porcelain; git rev-parse HEAD)"
+out="$(PATH="$T/fakeclaude:$PATH" aseli "$BATON" watch --once --repo "$B" 2>&1)" || { echo "$out"; fail "watch failed"; }
+check "watch starts eli's Claude on it" grep -q "asked to keep going: starting your Claude" <<<"$out"
+check "and hands the result back as eli-night" git --git-dir="$T/r5.git" show-ref --verify --quiet refs/baton/eli-night/session
+check "eli's own checkout is untouched" [ "$(cd "$B" && git status --porcelain; git rev-parse HEAD)" = "$before_b" ]
+check "the night run worked in a separate worktree" bash -c "ls -d '$ELI/.baton/worktrees/'*-leo >/dev/null"
+out="$(PATH="$T/fakeclaude:$PATH" aseli "$BATON" watch --once --repo "$B" 2>&1)"
+check "the same handoff isn't run twice" bash -c '! grep -q "starting your Claude" <<<"$1"' _ "$out"
+morning="$(cd "$A" && asleo "$BATON" pull --from eli-night --force 2>&1)" || { echo "$morning"; fail "morning pull (watch) failed"; }
+check "leo gets the night shift's code" [ "$(cat "$A/night.txt" 2>/dev/null)" = "done overnight" ]
+check "and its brief" grep -q "Finished the parser overnight" <<<"$morning"
+check "and the same conversation, continued" grep -q "night shift did the work" "$LEO/.claude/projects/$(ENC "$A_REAL")/$S8.jsonl"
+echo '{"type":"user","cwd":"'"$A_REAL"'","uuid":"leo-s8-0002","message":{"role":"user","content":"plain handoff"}}' >> "$LEO/.claude/projects/$(ENC "$A_REAL")/$S8.jsonl"
+(cd "$A" && asleo "$BATON" push --session "$S8" >/dev/null 2>&1) || fail "plain push (watch) failed"
+out="$(PATH="$T/fakeclaude:$PATH" aseli "$BATON" watch --once --repo "$B" 2>&1)"
+check "a normal handoff doesn't start anything" grep -q "not asking to continue" <<<"$out"
+
+echo "handoff_repo: a Claude session started outside any repo still reaches the partner"
+S9="99999999-1111-0000-0000-000000000009"; mksession "$LEO" "$LEO_REAL" "$S9"
+asleo "$BATON" init --repo "$A" >/dev/null
+out="$(cd "$LEO" && asleo "$BATON" push --session "$S9" --note "from my home folder" 2>&1)" || { echo "$out"; fail "handoff_repo push failed"; }
+check "pushed through the configured repo" bash -c "git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:meta.json | grep -q '$S9'"
+asleo "$BATON" init --repo off >/dev/null
 
 printf '\n\033[32mall %d checks passed\033[0m\n' "$pass"
