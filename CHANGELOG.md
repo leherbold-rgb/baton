@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.5.0
+
+Hardening after three independent review agents (data safety, security, UX), plus the night shift.
+
+- **Security.** Pulled handoffs are validated: unsafe session ids that could write files anywhere
+  are refused, and `rel_cwd`, SHAs and branch names are checked. A `claude/` branch can't shadow a
+  person's handoff. Titles, prompts, briefs, notes and wake payloads are redacted, with many more
+  secret shapes covered. Credential files (`.npmrc`, `id_ed25519`, `*.p8`, `service-account*.json`,
+  `*.tfstate` and more) are never sent. The privacy check covers SSH aliases and non-GitHub hosts.
+  Credentials never appear in argv or errors. Teammate text is stripped of terminal escapes.
+  `~/.baton` is 0700. The cloud prompt pins a release tag.
+- **Data safety.**
+  - Git-ignored files a pull would overwrite are backed up.
+  - Detached commits are kept, and a pull never strands a stash.
+  - A transcript with turns the incoming one lacks is backed up and reported.
+  - Path rewriting is JSON-escape aware.
+  - Long-path folder names match Claude Code's.
+  - Store writes are serialized and pushes are atomic.
+  - The half-written last line is never sent.
+  - Submodules survive the iCloud fallback.
+- **Night shift:** `baton watch [--install]` runs a teammate's "please continue" handoff with your
+  own Claude, in a separate worktree. It only polls with git, so it costs no credits until there's
+  work. It defers while you're busy or the machine is loaded.
+- **Usage caps:** `baton lend` lets the receiver cap a teammate's runs per 5-hour and weekly
+  window, plus a ceiling. Runs are metered live from rate-limit events and stopped at the cap.
+- **Zero-credit control:** `baton ask <who> "..."` continues the night conversation, `baton team`
+  shows watchers, and routing sends a handoff to an idle machine *or* the cloud agent, never both.
+- **Core handoff:**
+  - divergence guard (compares transcript row ids, no clocks)
+  - `pull --preview`, `baton undo`, `pull --mine`
+  - `baton export` (Markdown for any tool)
+  - setup hints (lockfiles, missing `.env` keys, names only)
+  - review list of files that can run code
+  - receipts that read the refs back from the remote
+  - webhooks for Slack, Discord or JSON
+- **Also:**
+  - `handoff_repo`, so sessions outside any repo still hand off
+  - `baton repo create`
+  - only usage-limit handoffs (or `--wake`) ask anyone to continue
+- **Fixes:**
+  - snapshot pruning on fast machines
+  - `/handoff` on Linux
+  - the statusline never prints a traceback
+  - clearer errors
+  - installer support for fish and macOS bash, pinned versions, and a Python version check
+- **Tests:** 190 end-to-end checks and 37 unit tests, on macOS and Linux, Python 3.8 and 3.12.
+
 ## 0.4.1
 
 - **Fails closed on privacy.** baton now refuses to push to a GitHub repo when it can't confirm

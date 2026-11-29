@@ -8,22 +8,30 @@
 set -euo pipefail
 
 REPO="${BATON_REPO:-https://github.com/leherbold-rgb/baton.git}"
+REF="${BATON_REF:-main}"   # a release tag (e.g. v0.5.0) pins the version; cloud routines use this
 APP="${BATON_APP:-$HOME/.baton/app}"
 BIN="${BATON_BIN_DIR:-$HOME/.local/bin}"
 
 need() { command -v "$1" >/dev/null 2>&1 || { echo "baton needs $1 - install it with: $2" >&2; exit 1; }; }
-need git "xcode-select --install"
-need python3 "xcode-select --install"
+if [ "$(uname)" = Darwin ]; then hint="xcode-select --install"; else hint="your package manager (apt install git python3)"; fi
+need git "$hint"
+need python3 "$hint"
+python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' || { echo "baton needs Python 3.8 or newer" >&2; exit 1; }
 
 # ./install.sh from a checkout uses that checkout; `curl | bash` clones into ~/.baton/app.
 src="${BASH_SOURCE[0]:-}"
 if [ -n "$src" ] && [ -f "$src" ] && [ -f "$(dirname "$src")/baton" ]; then
   APP="$(cd "$(dirname "$src")" && pwd)"
 elif [ -d "$APP/.git" ]; then
-  git -C "$APP" pull -q --ff-only
+  if [ "$REF" = main ]; then
+    git -C "$APP" checkout -q main 2>/dev/null || true
+    git -C "$APP" pull -q --ff-only
+  else
+    git -C "$APP" fetch -q --depth 1 origin "refs/tags/$REF:refs/tags/$REF" && git -C "$APP" checkout -q "$REF"
+  fi
 else
   mkdir -p "$(dirname "$APP")"
-  git clone -q --depth 1 "$REPO" "$APP"
+  git clone -q --depth 1 --branch "$REF" "$REPO" "$APP"
 fi
 chmod +x "$APP/baton"
 
@@ -32,10 +40,20 @@ ln -sf "$APP/baton" "$BIN/baton"
 case ":$PATH:" in
   *":$BIN:"*) ;;
   *)
-    rc="$HOME/.zshrc"; [ "${SHELL##*/}" = "bash" ] && rc="$HOME/.bashrc"
+    case "${SHELL##*/}" in
+      fish)
+        mkdir -p "$HOME/.config/fish"; rc="$HOME/.config/fish/config.fish"
+        line="fish_add_path $BIN  # baton: PATH" ;;
+      bash)
+        rc="$HOME/.bashrc"; [ "$(uname)" = Darwin ] && rc="$HOME/.bash_profile"
+        line="export PATH=\"$BIN:\$PATH\"  # baton: PATH" ;;
+      *)
+        rc="$HOME/.zshrc"
+        line="export PATH=\"$BIN:\$PATH\"  # baton: PATH" ;;
+    esac
     if ! grep -qs "# baton: PATH" "$rc"; then
-      printf '\nexport PATH="%s:$PATH"  # baton: PATH\n' "$BIN" >> "$rc"
-      echo "added $BIN to your PATH in $rc (takes effect in new terminals)"
+      printf '\n%s\n' "$line" >> "$rc"
+      echo "added $BIN to your PATH in $rc (open a new terminal, or run $BIN/baton directly)"
     fi
     ;;
 esac

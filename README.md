@@ -94,6 +94,54 @@ past-conversations list. The resumed Claude is told it was handed over, by whom,
 
 **Handing back.** Same as handing off.
 
+## Night shift: your teammate's own Claude keeps going (no credits on your side)
+
+When your 5-hour or weekly usage runs out, or you hand off with `--wake`, the handoff carries a
+"please continue" flag. A teammate who runs the watcher picks it up with **their** Claude, on their
+plan, while they're away:
+
+```bash
+baton watch --install --from <your-name>     # on the teammate's machine; starts at login
+```
+
+- **Zero credits until there's work.** It checks the remote every 2 minutes with `git ls-remote`.
+  No AI runs until a "please continue" handoff arrives.
+- **Their checkout is never touched.** The run happens in a separate worktree, on a
+  `baton/night-<you>-<time>` branch, resuming *your exact conversation* with
+  `claude -p --resume --permission-mode auto`.
+- **Safe by default.** The run never pushes to main, merges, deploys or touches data, and it
+  stops to ask instead of guessing. When it's done it hands back as `<them>-night`, with a brief.
+- **Doesn't fry the machine.** It waits while they're using Claude themselves, while the CPU is
+  busy, or while memory is low, then runs once it's free. Only one run happens at a time.
+- **Usage caps.** The teammate decides how much of their usage your runs may use:
+
+  ```bash
+  baton lend <you> --weekly 50 --session 50 --runs-per-day 3
+  baton lend --ceiling 85        # never run while their own usage is at 85% or more
+  baton lend                     # what each teammate has used in the current windows
+  ```
+
+  baton reads live usage from the run's own rate-limit events, stops the run the moment a cap is
+  hit, and refuses new runs until the window resets.
+
+Context-full and pre-compaction handoffs never ask anyone to continue, because you carry on
+yourself after a compaction.
+
+**Talking to it while you're out of usage.** Everything here works from a plain terminal, so it
+costs you no Claude credits:
+
+```bash
+baton ask <them> "also add tests for the parser"   # continues the night conversation with your message
+baton export --from <them>-night                     # read the reply: brief + end of the conversation
+baton team                                           # whose watcher is online, busy or idle, their usage
+baton pull --from <them>-night                       # take the work back when you're ready
+```
+
+**Who takes it: machine or cloud.** The watcher publishes a small status beacon (no AI involved). A
+"please continue" handoff goes to the teammate's machine if it's online and idle. It goes to their
+cloud agent if the machine is busy or offline and you've registered one (below). It goes nowhere if
+their usage is already near its limit. Never both at once.
+
 ## Cloud agents: keep going while your teammate sleeps
 
 A Claude cloud routine can be started over HTTP. If your teammate creates one and gives you its
@@ -152,6 +200,16 @@ baton also publishes each handoff on a `baton/<you>-session` branch. Inside a cl
 | `baton cloud add\|remove\|list\|prompt` | connect teammates' cloud agents |
 | `baton wake [name] [--note]` | start a teammate's cloud agent on your last handoff |
 | `baton push --wake` | hand off and start it in one go |
+| `baton watch [--install]` | run teammates' "please continue" handoffs with your own Claude |
+| `baton lend [who] --weekly N --session N` | cap how much of your usage teammates' runs may use |
+| `baton ask <who> "..."` | send an instruction to a teammate's agent (no credits on your side) |
+| `baton team` | who's on this repo: watchers online, busy or idle, usage |
+| `baton pull --preview` / `baton undo` | see exactly what a pull would change / put it all back |
+| `baton pull --mine` | your own latest handoff, from your other machine |
+| `baton export [--from X] [-o FILE]` | a handoff as Markdown for any tool (Cursor, Codex, a PR) |
+| `baton repo create [--invite USER] [--handoff]` | no repo for this project yet? make a private one |
+| `baton init --repo PATH` | hand off sessions that aren't inside a repo through this one |
+| `baton init --webhook URL` | tell Slack, Discord or any webhook about handoffs |
 | `baton update` | pull the latest baton |
 | `baton init --threshold 90 --watch context,five_hour --auto push\|snapshot\|off` | tune the auto-handoff |
 | `baton uninstall` | remove hooks, statusline and skills (config and backups stay) |
@@ -184,6 +242,36 @@ If iCloud won't return `.git/index` (it happens), baton rebuilds the snapshot wi
 compares the files on disk with the last commit, treats files that are still offloaded as
 unchanged, and tells you it did so. Nothing in the iCloud copy's files or branches is changed.
 It's safe to re-run, and you can delete the old folder when you're happy.
+
+## What happens when...
+
+| situation | what baton does |
+|---|---|
+| your teammate has uncommitted work when they pull | it's stashed (`git stash list`), and `--preview` shows collisions first |
+| a git-ignored file of theirs would be overwritten | it's backed up to `~/.baton/backups/.../ignored-files-*` first |
+| their branch has commits you don't have | pull stops; `--force` takes yours and keeps theirs on `baton-backup/*` |
+| you keep typing after handing off, then they hand back | your extra turns are backed up and reported; push refuses to clobber their newer copy (`--force` forks) |
+| two of your sessions auto-hand-off at once (shared 5h limit) | one writer per repo store at a time; pushes are atomic |
+| a cloud agent and a human both push | cloud runs use `claude/baton/*` refs, which can never shadow a person's handoff |
+| the remote refuses `refs/baton/*` | baton switches to `baton/<you>-session` branches and remembers it |
+| the repo is in iCloud and git is stuck | the conversation is still backed up locally; `baton doctor --fix` moves the work out |
+| a handoff's metadata has been tampered with | unsafe session ids, paths and SHAs are refused before anything is written |
+| you regret a pull | `baton undo` |
+
+## Threat model
+
+Anyone who can push to the shared repo can create handoffs, just as they can push code. baton
+treats every handoff as untrusted input:
+
+- metadata is validated before anything is written;
+- text from a teammate is stripped of terminal control characters, and framed as teammate text
+  when it's shown to Claude;
+- files that can run code (`.claude/`, `.github/`, `package.json`, hooks and so on) are listed on
+  every pull for you to review.
+
+Secrets are redacted before anything leaves your machine, and transcripts only go to repos baton
+can confirm are private. Redaction is pattern-based, so only use private repos with people you
+trust.
 
 ## What a handoff costs
 
@@ -235,7 +323,7 @@ changed files.
 
 ```bash
 python3 tests/test_units.py      # helpers: redaction, path rewriting, iCloud detection
-tests/e2e.sh                     # fake machines + a fake cloud routine + one bare remote, 112 checks
+tests/e2e.sh                     # fake machines, a fake cloud routine, a fake Claude, bare remotes: 190 checks
 claude plugin validate --strict .   # plugin + marketplace manifests
 ```
 

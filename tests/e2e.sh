@@ -4,6 +4,7 @@
 # statusline auto-trigger, the SessionStart hook, install/uninstall and redaction.
 set -euo pipefail
 unset CLAUDE_CODE_REMOTE   # running inside a Claude cloud session would switch baton to cloud mode
+export BATON_NOT_BUSY=1   # this machine may be running Claude right now; busy-guard has its own test
 
 BATON="$(cd "$(dirname "$0")/.." && pwd)/baton"
 T="$(mktemp -d "${TMPDIR:-/tmp}/baton-e2e.XXXXXX")"
@@ -280,7 +281,7 @@ s = http.server.HTTPServer(("127.0.0.1", 0), H)
 open(sys.argv[1], "w").write(str(s.server_address[1])); s.serve_forever()
 PY
 python3 "$T/mock.py" "$T/port" "$T/fires.jsonl" & MOCK=$!; disown $MOCK
-trap 'kill $MOCK 2>/dev/null; rm -rf "$T"' EXIT
+trap 'kill $MOCK 2>/dev/null; [ -n "${BATON_TEST_KEEP:-}" ] && cp -r "$ELI/.baton/runs" "$BATON_TEST_KEEP/" 2>/dev/null && cp "${FAKE_LOG:-/dev/null}" "$BATON_TEST_KEEP/" 2>/dev/null; rm -rf "$T"' EXIT
 for _ in $(seq 1 50); do [ -s "$T/port" ] && break; sleep 0.1; done
 FIRE="http://127.0.0.1:$(cat "$T/port")/v1/claude_code/routines/trig_test/fire"
 if (echo tok | asleo "$BATON" cloud add eli --url "$FIRE" --token-stdin >/dev/null 2>&1); then fail "non-routine URL should be refused"; else ok "refuses a URL that isn't a routine fire URL"; fi
@@ -535,5 +536,78 @@ asleo "$BATON" init --repo "$A" >/dev/null
 out="$(cd "$LEO" && asleo "$BATON" push --session "$S9" --note "from my home folder" 2>&1)" || { echo "$out"; fail "handoff_repo push failed"; }
 check "pushed through the configured repo" bash -c "git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:meta.json | grep -q '$S9'"
 asleo "$BATON" init --repo off >/dev/null
+
+
+echo "watch: defers on a busy machine, beacon + team, local-vs-cloud routing, ask, usage caps"
+cat > "$T/fakeclaude/claude" <<'SH'
+#!/usr/bin/env bash
+sid=""; prompt=""
+while [ $# -gt 0 ]; do case "$1" in --resume) sid="$2"; shift 2;; -p|--print|--verbose) shift;; --permission-mode|--output-format) shift 2;; *) prompt="$1"; shift;; esac; done
+printf 'resume=%s\n%s\n----\n' "$sid" "$prompt" >> "$FAKE_LOG"
+enc="$(python3 -c 'import re,sys,os;print(re.sub(r"[^A-Za-z0-9]","-",os.getcwd()))')"
+f="$HOME/.claude/projects/$enc/$sid.jsonl"
+[ -f "$f" ] || { echo "fake claude: no session $f" >&2; exit 3; }
+printf '{"type":"assistant","cwd":"%s","uuid":"night-row-%s","message":{"role":"assistant","content":"night shift did the work"}}\n' "$(pwd -P)" "$RANDOM$RANDOM" >> "$f"
+echo "done overnight" > night.txt
+bf="$(printf '%s' "$prompt" | grep -o '/[^ ]*-brief\.md' | head -1)"
+printf 'Finished the parser overnight. Tests pass.\n' > "$bf"
+for u in ${FAKE_EVENTS:-}; do printf '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"seven_day","utilization":%s,"resetsAt":%s}}\n' "$u" "$(( $(date +%s) + 86400 ))"; sleep 0.3; done
+[ -n "${FAKE_EVENTS:-}" ] && sleep 20
+exit 0
+SH
+chmod +x "$T/fakeclaude/claude"; export FAKE_LOG="$T/prompts.log"; : > "$FAKE_LOG"
+aseli "$BATON" lend leo --runs-per-day 50 >/dev/null     # the default is 3 runs a day; this section runs more
+W() { PATH="$T/fakeclaude:$PATH" aseli "$BATON" watch --once --repo "$B" "$@" 2>&1; }
+echo '{"type":"user","cwd":"'"$A_REAL"'","uuid":"leo-s8-0003","message":{"role":"user","content":"keep going please"}}' >> "$LEO/.claude/projects/$(ENC "$A_REAL")/$S8.jsonl"
+(cd "$A" && asleo "$BATON" pull --from eli-night --no-code --force >/dev/null 2>&1; true)
+(cd "$A" && asleo "$BATON" push --session "$S8" --wake --force >/dev/null 2>&1) || fail "push --wake (busy) failed"
+n_night="$(git --git-dir="$T/r5.git" rev-parse refs/baton/eli-night/session)"
+out="$(BATON_NOT_BUSY= BATON_FAKE_BUSY="you're using Claude right now" W)"
+check "a busy machine defers the run" grep -q "is waiting: you're using Claude right now" <<<"$out"
+check "and nothing ran" [ "$(git --git-dir="$T/r5.git" rev-parse refs/baton/eli-night/session)" = "$n_night" ]
+check "the beacon says it's busy" bash -c "git --git-dir='$T/r5.git' cat-file blob refs/baton/eli/status:status.json | grep -q 'using Claude'"
+out="$(W)"
+check "once free, the deferred handoff runs" grep -q "starting your Claude on it" <<<"$out"
+team="$(cd "$A" && asleo "$BATON" team 2>&1)"
+check "baton team shows eli's watcher online" grep -qE "eli +.*watcher online" <<<"$team"
+
+export BATON_ALLOW_ANY_FIRE_URL=1
+echo "tok-9" | asleo "$BATON" cloud add eli --url "$FIRE" --token-stdin >/dev/null
+fires_before="$(wc -l < "$T/fires.jsonl")"
+(cd "$A" && asleo "$BATON" pull --from eli-night --no-code --force >/dev/null 2>&1; true)
+out="$(cd "$A" && asleo "$BATON" push --session "$S8" --wake --force 2>&1)"
+check "with eli's machine idle, the cloud agent is not woken" [ "$(wc -l < "$T/fires.jsonl")" = "$fires_before" ]
+check "push says the watcher has it" grep -q "online and idle" <<<"$out"
+W >/dev/null
+BATON_NOT_BUSY= BATON_FAKE_BUSY="the CPU is busy" W >/dev/null
+(cd "$A" && asleo "$BATON" pull --from eli-night --no-code --force >/dev/null 2>&1; true)
+out="$(cd "$A" && asleo "$BATON" push --session "$S8" --wake --force 2>&1)"
+check "with eli's machine busy, the cloud agent is woken instead" [ "$(wc -l < "$T/fires.jsonl")" -gt "$fires_before" ]
+out="$(W)"
+check "and the watcher stands down for it" grep -q "went to your cloud agent" <<<"$out"
+asleo "$BATON" cloud remove eli >/dev/null; unset BATON_ALLOW_ANY_FIRE_URL
+
+out="$(cd "$A" && asleo "$BATON" ask eli "please add input validation" 2>&1)" || { echo "$out"; fail "ask failed"; }
+check "ask costs no session: it's a code + brief handoff" git --git-dir="$T/r5.git" show-ref --verify --quiet refs/baton/leo-ask/session
+: > "$FAKE_LOG"
+out="$(W)"
+check "the watcher runs eli's Claude on the message" grep -q "sent a message: starting your Claude" <<<"$out"
+check "it continues the previous night conversation" grep -q "resume=$S8" "$FAKE_LOG"
+check "with leo's message in the prompt" grep -q "please add input validation" "$FAKE_LOG"
+reply="$(cd "$A" && asleo "$BATON" export --from eli-night 2>&1)"
+check "leo reads the reply without Claude (baton export)" grep -q "Finished the parser overnight" <<<"$reply"
+
+aseli "$BATON" lend leo --weekly 20 >/dev/null
+(cd "$A" && asleo "$BATON" ask eli "one more thing" >/dev/null 2>&1)
+out="$(FAKE_EVENTS="0.30 0.55" W)"
+log="$(ls -t "$ELI/.baton/runs/"*.log | head -1)"
+check "the usage cap stops a run mid-way" grep -q "stopped: leo's share of your seven-day usage (20.0%) is used up" "$log"
+check "baton lend shows what was used" grep -qE "leo +5-hour .* weekly 25\.0/20\.0%" <<<"$(aseli "$BATON" lend)"
+(cd "$A" && asleo "$BATON" ask eli "and another" >/dev/null 2>&1)
+out="$(W)"
+check "the next run is refused until the week resets" grep -q "not running leo's handoff: leo already used their share of your seven-day usage" <<<"$out"
+
+out="$(cd "$T" && mkdir -p newproj && cd newproj && asleo "$BATON" repo create --dry-run --name newproj --invite elik 2>&1)"
+check "repo create makes a private GitHub repo and invites the teammate" bash -c 'grep -q "gh repo create newproj --private" <<<"$1" && grep -q "collaborators/elik" <<<"$1"' _ "$out"
 
 printf '\n\033[32mall %d checks passed\033[0m\n' "$pass"

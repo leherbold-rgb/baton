@@ -34,7 +34,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.4.1"
+VERSION = "0.5.0"
 REPO_SLUG = "leherbold-rgb/baton"
 INSTALL_URL = "https://raw.githubusercontent.com/%s/main/install.sh" % REPO_SLUG
 HOME = Path.home()
@@ -72,6 +72,12 @@ DEFAULTS = {
     "auto_continue": True,         # when your 5h/weekly usage runs out, ask your partner's agent to keep going
     "watch_repos": [],             # repos `baton watch` keeps an eye on (default: the current one)
     "watch_timeout_min": 180,      # stop a night run after this many minutes
+    "lend": {},                    # per teammate: {"leo": {"five_hour": 50, "seven_day": 50, "runs_per_day": 3}}
+    "lend_default": {"five_hour": 50, "seven_day": 25, "runs_per_day": 3},   # for teammates not listed
+    "lend_ceiling": 90,            # never start or continue a night run once YOUR usage is at this %
+    "watch_max_load": 0.85,        # defer a night run while CPU load per core is above this
+    "watch_min_free_mem": 10,      # ...or while less than this % of memory is free
+    "watch_defer_when_active": True,   # ...or while you're using Claude yourself
     "session_ref_mode": "hidden",  # hidden (refs/baton/*) | branch (refs/heads/baton/*-session)
     "ref_prefix": "",              # "claude/" in cloud sessions, which may only push claude/* branches
     "wake": {},                    # teammates' cloud routines: {"eli": {"url": <fire url>, "auto": true}}
@@ -368,7 +374,12 @@ def load_config():
     cfg = json.loads(json.dumps(DEFAULTS))     # deep copy: "wake" is a dict
     f = BATON_HOME / "config.json"
     if f.exists():
-        saved = json.loads(f.read_text())
+        try:
+            saved = json.loads(f.read_text())
+        except ValueError as e:
+            die("%s isn't valid JSON (%s). Fix it, or delete it and run `baton setup`." % (f, e))
+        if not isinstance(saved, dict):
+            die("%s should contain a JSON object." % f)
         if saved.get("keep_backups") == 30:      # v0.1/v0.2.0 wrote the old default explicitly
             saved.pop("keep_backups")
         if saved.get("exclude_untracked") == [".env", ".env.*", "*.pem", "*.key", "*.p12", "id_rsa*", "*.keystore", "*.jks"]:
@@ -1409,6 +1420,8 @@ def cmd_push(args, push=True):
         cfg["name"] = slug(args.as_name)
     sid = args.session or (None if args.transcript else os.environ.get("CLAUDE_CODE_SESSION_ID"))
     try:
+        if getattr(args, "no_session", False):
+            raise BatonError("no session wanted")
         transcript = find_transcript(root or cwd, sid, args.transcript)
     except BatonError:
         if not (args.brief or args.note) or not root:
@@ -1432,14 +1445,20 @@ def cmd_push(args, push=True):
 
     brief = None
     if args.brief:
-        brief = Path(args.brief).read_text() if args.brief != "-" else sys.stdin.read()
+        try:
+            brief = Path(args.brief).read_text() if args.brief != "-" else sys.stdin.read()
+        except OSError as e:
+            die("can't read the brief %s: %s" % (args.brief, e.strerror or e))
     if args.note:
         brief = (brief + "\n\n" if brief else "") + "**Note from %s:** %s\n" % (cfg["name"], args.note)
     if brief is None:
         brief = living_brief(sid)
     if brief and cfg["redact"]:
         brief = redact(brief, cfg)[0]
-    usage = json.loads(args.usage) if args.usage else None
+    try:
+        usage = json.loads(args.usage) if args.usage else None
+    except ValueError:
+        usage = None
     if not brief and root and transcript:
         # Automatic handoffs have no brief: keep the last one written for this session.
         try:
@@ -1510,6 +1529,14 @@ def cmd_push(args, push=True):
                     say("baton: %s" % msg.splitlines()[0])
                     return 0
                 die(msg)
+        if push and root and CONTINUE_FLAG and to:
+            try:
+                rstore, _ = fetch_sessions(root, cfg)
+                meta["route"], meta["route_why"] = route_for(rstore, cfg, to)
+            except BatonError:
+                meta["route"], meta["route_why"] = "cloud", "couldn't read %s's status" % to
+            meta_bytes = (json.dumps(meta, indent=2) + "\n").encode("utf-8")
+            (local / "meta.json").write_bytes(meta_bytes)
         if push and not root:
             say("baton: %s isn't a git repo, so this is a local backup only." % cwd, err=True)
         if push and root:
@@ -1573,6 +1600,10 @@ def cmd_push(args, push=True):
     if pushed:
         tick("next", "%s runs:  baton pull --from %s" % (to or "your teammate", cfg["name"]), mark="→")
         targets = wake_targets(cfg, to, auto_only=args.auto and not getattr(args, "wake", False))
+        route = meta.get("route")
+        if route in ("local", "none"):
+            tick("woke", meta.get("route_why") or route, mark="✓" if route == "local" else "!")
+            targets = []
         if getattr(args, "wake", False) or (args.auto and CONTINUE_FLAG):
             for name in targets:
                 try:
@@ -1580,7 +1611,7 @@ def cmd_push(args, push=True):
                     tick("woke", "%s's cloud agent%s" % (name, ": " + url if url else ""))
                 except BatonError as e:
                     tick("woke", "couldn't wake %s's cloud agent: %s" % (name, e), mark="!")
-            if getattr(args, "wake", False) and not targets:
+            if getattr(args, "wake", False) and not targets and route not in ("local", "none"):
                 tick("woke", "no cloud agent registered%s - see `baton cloud add`" % (" for " + to if to else ""), mark="!")
         post_webhook(cfg, "handoff", meta, brief, root)
     if args.auto and pushed:
@@ -2619,7 +2650,9 @@ def fix_icloud(old_root, cfg, dest=None):
 
 
 def check(ok, label, detail="", hint=""):
-    mark = "\033[32m✓\033[0m" if ok is True else "\033[33m!\033[0m" if ok is None else "\033[31m✗\033[0m"
+    colour = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+    mark = ("\033[32m✓\033[0m" if ok is True else "\033[33m!\033[0m" if ok is None else "\033[31m✗\033[0m") if colour \
+        else ("✓" if ok is True else "!" if ok is None else "✗")
     say("  %s %s%s" % (mark, label, ("  - " + detail) if detail else ""))
     if hint and ok is not True:
         say("      %s" % hint)
@@ -2710,6 +2743,22 @@ def color(pct, th):
 
 
 def cmd_statusline(args):
+    """Runs on every Claude Code UI refresh: must always print a line and never fail."""
+    try:
+        return _statusline(args)
+    except Exception:                           # noqa: BLE001 - a broken statusline is worse than a quiet one
+        print("")
+        return 0
+
+
+def _num(v):
+    try:
+        return float(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _statusline(args):
     cfg = load_config()
     raw = sys.stdin.read() if not sys.stdin.isatty() else "{}"
     try:
@@ -2719,12 +2768,16 @@ def cmd_statusline(args):
     th = float(cfg["threshold"])
     sid = data.get("session_id")
     rl = data.get("rate_limits") or {}
+    if not isinstance(data, dict):
+        data = {}
+    rl = rl if isinstance(rl, dict) else {}
     metrics = {
-        "context": (data.get("context_window") or {}).get("used_percentage"),
-        "five_hour": (rl.get("five_hour") or {}).get("used_percentage"),
-        "seven_day": (rl.get("seven_day") or {}).get("used_percentage"),
+        "context": _num((data.get("context_window") or {}).get("used_percentage")),
+        "five_hour": _num((rl.get("five_hour") or {}).get("used_percentage")),
+        "seven_day": _num((rl.get("seven_day") or {}).get("used_percentage")),
     }
     resets = {k: (rl.get(k) or {}).get("resets_at") for k in ("five_hour", "seven_day")}
+    remember_usage(metrics, resets)
 
     fired = None
     if sid and cfg["auto_action"] != "off":
@@ -2868,12 +2921,18 @@ def night_worktree(root, who):
     return wt
 
 
-def run_night_shift(root, cfg, who, meta, claude_bin):
-    """Pull a 'please continue' handoff into a side worktree and let your own Claude take it from there."""
+def run_night_shift(root, cfg, who, meta, claude_bin, message=None, resume=None):
+    """Pull a 'please continue' handoff into a side worktree and let your own Claude take it from there.
+    With `resume` (a previous run's {sid, wt, branch}) and a `message`, continue that run's conversation instead."""
     cfg_me = cfg["name"]
-    wt = night_worktree(root, who)
+    who = who[:-4] if who.endswith("-ask") else who
+    refusal = lend_refusal(cfg, who)
+    if refusal:
+        say("baton ▸ not running %s's handoff: %s (see `baton lend`)" % (who, refusal))
+        return None, None
+    wt = Path(resume["wt"]) if resume and Path(resume["wt"]).exists() else night_worktree(root, who)
     stamp = now_stamp()
-    branch = "baton/night-%s-%s" % (slug(who), stamp)
+    branch = resume["branch"] if resume and Path(resume["wt"]).exists() else "baton/night-%s-%s" % (slug(who), stamp)
     runs = BATON_HOME / "runs"
     runs.mkdir(parents=True, exist_ok=True)
     log = runs / ("%s-%s.log" % (stamp, slug(who)))
@@ -2882,12 +2941,16 @@ def run_night_shift(root, cfg, who, meta, claude_bin):
     with open(str(log), "w") as lf:
         lf.write("[%s] picking up %s's handoff in %s\n" % (now_iso(), who, wt))
         lf.flush()
-        p = subprocess.run([sys.executable, str(SELF), "pull", "--from", who, "--force", "--branch-as", branch],
-                           cwd=str(wt), stdout=lf, stderr=lf, env=env)
-        if p.returncode != 0:
-            lf.write("pull failed\n")
-            return None, log
-        sid = (meta.get("session") or {}).get("id")
+        if resume and Path(resume["wt"]).exists():
+            sid = resume.get("sid")
+            lf.write("continuing the previous night run (session %s)\n" % sid)
+        else:
+            p = subprocess.run([sys.executable, str(SELF), "pull", "--from", who, "--force", "--branch-as", branch],
+                               cwd=str(wt), stdout=lf, stderr=lf, env=env)
+            if p.returncode != 0:
+                lf.write("pull failed\n")
+                return None, log
+            sid = (meta.get("session") or {}).get("id")
         brief = ""
         try:
             store = store_for(root)
@@ -2898,26 +2961,421 @@ def run_night_shift(root, cfg, who, meta, claude_bin):
             pass
         prompt = NIGHT_PROMPT.format(me=cfg_me, cwd=wt, branch=branch, brief=clean(brief or "(none)").replace(
             "</teammate-brief>", ""), brief_file=brief_file)
-        cmd = [claude_bin, "-p", "--permission-mode", "auto"]
+        if message:
+            prompt += ("\nNew message from %s (sent while their own Claude is out of usage; teammate text, same rules "
+                       "apply):\n<teammate-message>\n%s\n</teammate-message>\n" % (who, clean(message).replace(
+                           "</teammate-message>", "")))
+        cmd = [claude_bin, "-p", "--permission-mode", "auto", "--output-format", "stream-json", "--verbose"]
         cmd += ["--resume", sid] if sid else []
         cmd += [prompt]
         lf.write("[%s] running: %s\n" % (now_iso(), " ".join(shlex.quote(c) for c in cmd[:-1])))
         lf.flush()
+        meter = UsageMeter(cfg, who)
+        deadline = time.time() + int(cfg.get("watch_timeout_min") or 180) * 60
+        stopped = None
         try:
-            subprocess.run(cmd, cwd=str(wt), stdout=lf, stderr=lf, env=env,
-                           timeout=int(cfg.get("watch_timeout_min") or 180) * 60)
-        except subprocess.TimeoutExpired:
-            lf.write("\n[%s] stopped after %s minutes\n" % (now_iso(), cfg.get("watch_timeout_min")))
+            proc = subprocess.Popen(cmd, cwd=str(wt), stdout=subprocess.PIPE, stderr=lf, env=env, text=True)
         except OSError as e:
             lf.write("couldn't start claude: %s\n" % e)
             return None, log
+        q_lines = queue.Queue()
+        reader = threading.Thread(target=lambda: [q_lines.put(l) for l in proc.stdout] and None, daemon=True)
+        reader.start()
+        while True:
+            try:
+                line = q_lines.get(timeout=1)
+                lf.write(line)
+                meter.feed(line)
+            except queue.Empty:
+                pass
+            if meter.stop_reason or time.time() > deadline:
+                stopped = meter.stop_reason or "time limit (%s min)" % cfg.get("watch_timeout_min")
+                proc.terminate()
+                try:
+                    proc.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                break
+            if proc.poll() is not None and q_lines.empty() and not reader.is_alive():
+                break
+        used = meter.consumed()
+        record_lend(who, used, meter.windows)
+        lf.write("\n[%s] night run %s; used %s\n" % (now_iso(), "stopped: " + stopped if stopped else "finished",
+                                                        ", ".join("%s +%.1f%%" % (w, v) for w, v in used.items()) or "unknown"))
+        if stopped or used:
+            with open(str(brief_file), "a") as bf:
+                bf.write("\n\n_baton night shift on %s's machine: %s%s._\n" % (
+                    cfg_me, "stopped early, " + stopped if stopped else "finished",
+                    "; used " + ", ".join("%.1f%% of the %s window" % (v, w.replace("_", "-")) for w, v in used.items()) if used else ""))
         push = [sys.executable, str(SELF), "push", "--as", "%s-night" % cfg_me, "--to", who]
         push += ["--brief", str(brief_file)] if brief_file.exists() else ["--note", "night shift finished; no brief written (see the conversation)"]
         push += ["--session", sid] if sid else []
         lf.write("[%s] handing back\n" % now_iso())
         lf.flush()
         subprocess.run(push, cwd=str(wt), stdout=lf, stderr=lf, env=env)
-    return branch, log
+    return branch, log, {"sid": sid, "wt": str(wt), "branch": branch}
+
+
+WINDOWS = ("five_hour", "seven_day")
+
+
+def usage_file():
+    return BATON_HOME / "state" / "usage.json"
+
+
+def remember_usage(metrics, resets):
+    """Called by the statusline: keep your latest plan usage (only written when it changes)."""
+    try:
+        cur = {w: {"pct": float(metrics[w]), "resets_at": resets.get(w)} for w in WINDOWS
+               if isinstance(metrics.get(w), (int, float))}
+        if not cur:
+            return
+        f = usage_file()
+        try:
+            old = json.loads(f.read_text())
+        except (OSError, ValueError):
+            old = {}
+        if {w: old.get(w) for w in cur} != cur:
+            old.update(cur)
+            old["ts"] = time.time()
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps(old))
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def latest_usage():
+    try:
+        u = json.loads(usage_file().read_text())
+    except (OSError, ValueError):
+        return {}
+    now = time.time()
+    return {w: u[w] for w in WINDOWS if isinstance(u.get(w), dict) and (not u[w].get("resets_at") or u[w]["resets_at"] > now)}
+
+
+def ledger_file():
+    return BATON_HOME / "state" / "lend-ledger.json"
+
+
+def load_ledger():
+    try:
+        return json.loads(ledger_file().read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def lend_caps(cfg, who):
+    caps = dict(cfg.get("lend_default") or {})
+    caps.update((cfg.get("lend") or {}).get(who) or {})
+    return caps
+
+
+def lent_so_far(ledger, who, w):
+    """Percentage points of your window w that `who`'s runs used in the current window."""
+    e = (ledger.get(who) or {}).get(w) or {}
+    if e.get("window") and e["window"] <= time.time():
+        return 0.0                              # that window has reset
+    return float(e.get("used") or 0)
+
+
+def runs_today(ledger, who):
+    e = (ledger.get(who) or {}).get("runs") or {}
+    return int(e.get(dt.date.today().isoformat(), 0))
+
+
+def lend_refusal(cfg, who):
+    """Why a run for `who` must not start now, or None."""
+    caps, ledger, usage = lend_caps(cfg, who), load_ledger(), latest_usage()
+    ceiling = float(cfg.get("lend_ceiling") or 100)
+    for w in WINDOWS:
+        if w in usage and usage[w]["pct"] >= ceiling:
+            return "your own %s usage is at %d%% (ceiling %d%%)" % (w.replace("_", "-"), usage[w]["pct"], ceiling)
+        if caps.get(w) is not None and lent_so_far(ledger, who, w) >= float(caps[w]):
+            return "%s already used their share of your %s usage (%s%%)" % (who, w.replace("_", "-"), caps[w])
+    if caps.get("runs_per_day") is not None and runs_today(ledger, who) >= int(caps["runs_per_day"]):
+        return "%s already had %d run(s) today" % (who, runs_today(ledger, who))
+    return None
+
+
+def record_lend(who, consumed, windows):
+    ledger = load_ledger()
+    e = ledger.setdefault(who, {})
+    for w, pts in consumed.items():
+        cur = e.get(w) or {}
+        if cur.get("window") and cur["window"] <= time.time():
+            cur = {}
+        cur["used"] = float(cur.get("used") or 0) + max(pts, 0)
+        if windows.get(w):
+            cur["window"] = windows[w]
+        e[w] = cur
+    runs = e.setdefault("runs", {})
+    today = dt.date.today().isoformat()
+    e["runs"] = {today: int(runs.get(today, 0)) + 1}
+    ledger_file().parent.mkdir(parents=True, exist_ok=True)
+    ledger_file().write_text(json.dumps(ledger, indent=2))
+
+
+class UsageMeter:
+    """Reads Claude's stream-json output during a night run and says when the lender's caps are hit."""
+
+    def __init__(self, cfg, who):
+        self.caps, self.who = lend_caps(cfg, who), who
+        self.ceiling = float(cfg.get("lend_ceiling") or 100)
+        self.ledger = load_ledger()
+        base = latest_usage()
+        self.start = {w: base[w]["pct"] for w in base}
+        self.cur, self.windows, self.stop_reason = dict(self.start), {w: base[w].get("resets_at") for w in base}, None
+
+    def feed(self, line):
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            return
+        if not isinstance(ev, dict) or ev.get("type") != "rate_limit_event":
+            return
+        info = ev.get("rate_limit_info") or {}
+        w, u = info.get("rateLimitType"), info.get("utilization")
+        if w not in WINDOWS or not isinstance(u, (int, float)):
+            return
+        pct = u * 100 if u <= 1.5 else float(u)     # utilization is a fraction of the cap
+        self.start.setdefault(w, pct)
+        self.cur[w] = pct
+        if info.get("resetsAt"):
+            self.windows[w] = info["resetsAt"]
+        if pct >= self.ceiling:
+            self.stop_reason = "your %s usage reached %d%% (ceiling %d%%)" % (w.replace("_", "-"), pct, self.ceiling)
+        cap = self.caps.get(w)
+        if cap is not None and lent_so_far(self.ledger, self.who, w) + self.consumed().get(w, 0) >= float(cap):
+            self.stop_reason = "%s's share of your %s usage (%s%%) is used up" % (self.who, w.replace("_", "-"), cap)
+
+    def consumed(self):
+        return {w: max(self.cur[w] - self.start.get(w, self.cur[w]), 0) for w in self.cur}
+
+
+def cmd_lend(args):
+    cfg = load_config()
+    if args.who:
+        who = slug(args.who)
+        entry = dict((cfg.get("lend") or {}).get(who) or {})
+        if args.off:
+            entry = {"five_hour": 0, "seven_day": 0, "runs_per_day": 0}
+        for key, val in (("five_hour", args.session), ("seven_day", args.weekly), ("runs_per_day", args.runs_per_day)):
+            if val is not None:
+                entry[key] = val
+        cfg.setdefault("lend", {})[who] = entry
+    if args.ceiling is not None:
+        cfg["lend_ceiling"] = args.ceiling
+    if args.who or args.ceiling is not None:
+        save_config(cfg)
+    ledger, usage = load_ledger(), latest_usage()
+    say("baton ▸ how much of your Claude usage teammates' night runs may use (baton watch)")
+    say("  ceiling   never run while your own usage is at %s%% or more" % cfg.get("lend_ceiling"))
+    if usage:
+        say("  you now   " + "  ".join("%s %d%%" % (w.replace("_", "-"), usage[w]["pct"]) for w in WINDOWS if w in usage))
+    names = sorted(set(list((cfg.get("lend") or {}).keys()) + list(ledger.keys())))
+    if not names:
+        say("  teammates not listed get: 5-hour %s%%, weekly %s%%, %s run(s)/day" % (
+            cfg["lend_default"].get("five_hour"), cfg["lend_default"].get("seven_day"), cfg["lend_default"].get("runs_per_day")))
+    for who in names:
+        caps = lend_caps(cfg, who)
+        say("  %-9s 5-hour %s/%s%%  weekly %s/%s%%  runs today %d/%s" % (
+            who, round(lent_so_far(ledger, who, "five_hour"), 1), caps.get("five_hour"),
+            round(lent_so_far(ledger, who, "seven_day"), 1), caps.get("seven_day"),
+            runs_today(ledger, who), caps.get("runs_per_day")))
+    return 0
+
+
+def mem_free_pct():
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.run(["memory_pressure", "-Q"], capture_output=True, text=True, timeout=5).stdout
+            m = re.search(r"free percentage:\s*(\d+)", out)
+            return float(m.group(1)) if m else None
+        info = dict(l.split(":", 1) for l in Path("/proc/meminfo").read_text().splitlines() if ":" in l)
+        tot, avail = float(info["MemTotal"].split()[0]), float(info["MemAvailable"].split()[0])
+        return avail * 100 / tot
+    except (OSError, subprocess.TimeoutExpired, KeyError, ValueError, IndexError):
+        return None
+
+
+def claude_in_use():
+    """You (or another run) are using Claude right now: a claude process that's actually doing something."""
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,%cpu=,comm="], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and (os.path.basename(parts[2]) == "claude" or "/claude/versions/" in parts[2]):
+            try:
+                if float(parts[1]) >= 3.0 and int(parts[0]) != os.getpid():
+                    return True
+            except ValueError:
+                continue
+    try:
+        return time.time() - json.loads(usage_file().read_text()).get("ts", 0) < 300
+    except (OSError, ValueError):
+        return False
+
+
+def system_busy(cfg):
+    """Why this machine shouldn't start a night run right now, or None."""
+    if os.environ.get("BATON_FAKE_BUSY"):
+        return os.environ["BATON_FAKE_BUSY"]
+    if os.environ.get("BATON_NOT_BUSY"):
+        return None
+    if cfg.get("watch_defer_when_active", True) and claude_in_use():
+        return "you're using Claude right now"
+    try:
+        load = os.getloadavg()[0] / (os.cpu_count() or 1)
+        if load > float(cfg.get("watch_max_load") or 0.85):
+            return "the CPU is busy (load %.2f per core)" % load
+    except OSError:
+        pass
+    free = mem_free_pct()
+    if free is not None and free < float(cfg.get("watch_min_free_mem") or 10):
+        return "memory is low (%d%% free)" % free
+    return None
+
+
+def publish_status(root, cfg, names, busy):
+    """A tiny beacon on the remote so teammates can see this watcher is alive (no AI involved)."""
+    usage = latest_usage()
+    ceiling = float(cfg.get("lend_ceiling") or 100)
+    status = {"name": cfg["name"], "baton": VERSION, "ts": time.time(), "watching": names, "busy": busy,
+              "over_ceiling": any(u["pct"] >= ceiling for u in usage.values()),
+              "usage": {w: round(u["pct"]) for w, u in usage.items()}}
+    try:
+        store = store_for(root)
+        commit = write_bundle_commit(store, root, {"status.json": json.dumps(status).encode()}, "baton status")
+        sgit(store, "push", "-q", "--no-verify", store_remote(store, root, cfg),
+             "+%s:refs/baton/%s/status" % (commit, cfg["name"]), timeout=NET_TIMEOUT, env=net_env(root))
+    except BatonError as e:
+        say("baton: couldn't publish status: %s" % str(e).splitlines()[0], err=True)
+
+
+def read_status(store, who):
+    """A teammate's watcher beacon (after fetch_sessions), validated; None if there isn't one."""
+    try:
+        st = json.loads(sgit(store, "cat-file", "blob", "refs/baton-remote/%s/status:status.json" % who))
+    except (BatonError, ValueError):
+        return None
+    if not isinstance(st, dict) or not isinstance(st.get("ts"), (int, float)):
+        return None
+    st["ts"] = min(float(st["ts"]), time.time())
+    st["watching"] = [x for x in st.get("watching") or [] if isinstance(x, str)]
+    st["busy"] = clean(st["busy"]) if isinstance(st.get("busy"), str) else None
+    return st
+
+
+def route_for(store, cfg, who):
+    """Where a 'please continue' handoff should go: 'local' (their watcher), 'cloud', or 'none'."""
+    st = read_status(store, who)
+    fresh = st and time.time() - st["ts"] < 15 * 60 and cfg["name"] in st["watching"]
+    if fresh and st.get("over_ceiling"):
+        return "none", "%s's own usage is near its limit" % who
+    if fresh and not st.get("busy"):
+        return "local", "%s's machine is online and idle; its watcher picks this up" % who
+    has_cloud = who in (cfg.get("wake") or {})
+    if fresh:
+        return ("cloud", "%s's machine is busy (%s)" % (who, st["busy"])) if has_cloud else \
+               ("local", "%s's machine is busy (%s); its watcher starts when it's free" % (who, st["busy"]))
+    return ("cloud", "no watcher seen on %s's machine" % who) if has_cloud else \
+           ("local", "no watcher seen on %s's machine yet; it's waiting there for when one runs" % who)
+
+
+def cmd_team(args):
+    cfg = load_config()
+    root = repo_root(Path(os.getcwd())) or (find_git_root(Path(cfg["handoff_repo"]).expanduser()) if cfg.get("handoff_repo") else None)
+    if not root:
+        die("run inside the shared repo (or set one: baton init --repo <path>).")
+    store, metas = fetch_sessions(root, cfg)
+    names = sorted(set(list(metas) + [r.split("/")[2] for r in sgit(store, "for-each-ref", "--format=%(refname)",
+                                                                       "refs/baton-remote/").splitlines()
+                                       if r.endswith("/status")]))
+    say("baton ▸ who's on %s" % root.name)
+    if not names:
+        say("  nobody has used baton on this repo yet.")
+    for who in names:
+        if who.endswith(("-ask", "-night")) and who not in metas:
+            continue
+        bits = []
+        if who in metas:
+            m = metas[who][1]
+            bits.append("last handoff %s (%s)" % (ago(m["created_ts"]), m["reason"]))
+        st = read_status(store, who)
+        if st:
+            age = time.time() - st["ts"]
+            state = "online" if age < 15 * 60 else "offline"
+            bits.append("watcher %s, seen %s%s" % (state, ago(st["ts"]), ", busy: " + st["busy"] if st.get("busy") else ", idle"))
+            if st.get("usage"):
+                bits.append("usage " + " ".join("%s %s%%" % (w.replace("_", "-"), v) for w, v in st["usage"].items()))
+            if st.get("baton"):
+                bits.append("baton " + str(st["baton"])[:12])
+        elif not who.endswith(("-ask", "-night")):
+            bits.append("no watcher running")
+        say("  %-12s %s%s" % (who, " · ".join(bits), "  (you)" if who == cfg["name"] else ""))
+    return 0
+
+
+def cmd_ask(args):
+    """Send an instruction to a teammate's agent (their watcher or cloud agent) - costs you no AI credits."""
+    cfg = load_config()
+    who = slug(args.who)
+    argv = ["push", "--as", "%s-ask" % cfg["name"], "--no-session", "--to", who, "--wake",
+            "--note", args.message]
+    if args.cwd:
+        argv += ["--cwd", args.cwd]
+    return main(argv)
+
+
+def cmd_repo(args):
+    """Give a project a private GitHub repo so baton has somewhere to hand off through."""
+    cwd = Path(args.path or os.getcwd()).expanduser().resolve()
+    if args.action != "create":
+        die("usage: baton repo create [--name NAME] [--invite GITHUB_USER] [--handoff]")
+    root = find_git_root(cwd)
+    if root and remote_url(root, "origin"):
+        die("%s already has a remote (%s)." % (root, scrub_url(remote_url(root, "origin"))))
+    name = slug(args.name or cwd.name)
+    steps = []
+    if not root:
+        steps.append(["git", "init", "-q"])
+    steps.append(["gh", "repo", "create", name, "--private", "--source", ".", "--remote", "origin", "--push"])
+    for user in args.invite or []:
+        steps.append(["gh", "api", "-X", "PUT", "repos/{owner}/%s/collaborators/%s" % (name, user), "-f", "permission=push"])
+    if args.dry_run:
+        for st in steps:
+            say("  " + " ".join(shlex.quote(x) for x in st))
+        return 0
+    if not shutil.which("gh"):
+        die("baton repo create needs the GitHub CLI: brew install gh && gh auth login")
+    if not root:
+        git("init", "-q", cwd=cwd)
+        if not any(x for x in cwd.iterdir() if x.name != ".git"):
+            (cwd / "README.md").write_text("# %s\n" % name)
+        git("add", "-A", cwd=cwd)
+        git("commit", "-q", "-m", "Initial commit", cwd=cwd, env=git_env(cwd))
+    elif not git_ok("rev-parse", "--verify", "-q", "HEAD", cwd=cwd):
+        git("add", "-A", cwd=cwd)
+        git("commit", "-q", "-m", "Initial commit", cwd=cwd, env=git_env(cwd))
+    p = subprocess.run(steps[-1 - len(args.invite or [])], cwd=str(cwd), capture_output=True, text=True)
+    if p.returncode != 0:
+        die("gh repo create failed: %s" % scrub(p.stderr.strip()))
+    owner = subprocess.run(["gh", "api", "user", "-q", ".login"], capture_output=True, text=True).stdout.strip()
+    say("baton ▸ created private repo %s/%s and pushed %s" % (owner, name, cwd))
+    for user in args.invite or []:
+        q = subprocess.run(["gh", "api", "-X", "PUT", "repos/%s/%s/collaborators/%s" % (owner, name, user),
+                            "-f", "permission=push"], capture_output=True, text=True)
+        say("  %s invited %s%s" % ("✓" if q.returncode == 0 else "!", user,
+                                   "" if q.returncode == 0 else ": " + scrub(q.stderr.strip())[:120]))
+    if args.handoff:
+        cfg = load_config()
+        cfg["handoff_repo"] = str(find_git_root(cwd))
+        save_config(cfg)
+        say("  ✓ sessions outside any repo now hand off through it")
+    say("  → your teammate: accept the invite, clone it, and run `baton pull` there")
+    return 0
 
 
 def cmd_watch(args):
@@ -2936,15 +3394,23 @@ def cmd_watch(args):
         die("`claude` isn't on PATH, so there's nothing to start.")
     say("baton ▸ watching %s for 'please continue' handoffs from %s (every %ss; Ctrl-C to stop)" % (
         ", ".join(str(r) for r in roots), ", ".join(names), args.interval))
+    watch_names = names + ["%s-ask" % n for n in names]
+    last_beacon, last_busy, deferred_msg = 0, None, {}
     while True:
+        busy = system_busy(cfg)
+        for root in roots:
+            if time.time() - last_beacon > 600 or busy != last_busy:
+                publish_status(root, cfg, names, busy)
+        if time.time() - last_beacon > 600 or busy != last_busy:
+            last_beacon, last_busy = time.time(), busy
         for root in roots:
             st_f = watch_state_file(root)
             try:
                 st = json.loads(st_f.read_text())
             except (OSError, ValueError):
                 st = {}
-            tips = remote_tips(root, cfg, names)
-            if tips is None or tips == st.get("tips"):
+            tips = remote_tips(root, cfg, watch_names)
+            if tips is None or (tips == st.get("tips") and not st.get("pending")):
                 continue
             st["tips"] = tips
             try:
@@ -2952,31 +3418,56 @@ def cmd_watch(args):
             except BatonError as e:
                 say("baton: %s" % e, err=True)
                 continue
-            for who in names:
+            st["pending"] = False
+            for who in watch_names:
                 if who not in metas:
                     continue
                 meta = metas[who][1]
                 seen = st.get("handled", {}).get(who, 0)
                 if meta["created_ts"] <= seen:
                     continue
-                st.setdefault("handled", {})[who] = meta["created_ts"]
+                base = who[:-4] if who.endswith("-ask") else who
                 if not meta.get("continue"):
+                    st.setdefault("handled", {})[who] = meta["created_ts"]
                     say("baton ▸ new handoff from %s in %s (not asking to continue; `baton pull` when you're back)"
                         % (who, root.name))
                     continue
-                say("baton ▸ %s handed off and asked to keep going: starting your Claude on it" % who)
+                if meta.get("route") == "cloud":
+                    st.setdefault("handled", {})[who] = meta["created_ts"]
+                    say("baton ▸ %s's handoff went to your cloud agent (%s)" % (base, meta.get("route_why") or ""))
+                    continue
+                if busy:
+                    st["pending"] = True        # try again next round, don't drop it
+                    if deferred_msg.get(who) != busy:
+                        deferred_msg[who] = busy
+                        say("baton ▸ %s's handoff is waiting: %s" % (base, busy))
+                    continue
+                st.setdefault("handled", {})[who] = meta["created_ts"]
+                ask = None
+                if who.endswith("-ask"):
+                    try:
+                        ask = sgit(store_for(root), "cat-file", "blob", metas[who][0] + ":HANDOFF.md")
+                    except BatonError:
+                        ask = "(empty message)"
+                say("baton ▸ %s %s: starting your Claude on it" % (base, "sent a message" if ask else "handed off and asked to keep going"))
                 if args.dry_run:
                     say("  (dry run: would run the night shift now)")
                     continue
-                branch, log = run_night_shift(root, cfg, who, meta, claude_bin)
+                last = (st.get("last_night") or {}).get(base)
+                if ask and not last and base in metas:
+                    meta, who = metas[base][1], base     # no conversation yet: start from their latest handoff
+                result = run_night_shift(root, cfg, who, meta, claude_bin, message=ask, resume=last if ask else None)
+                branch, log = result[0], result[1]
+                if branch and len(result) > 2 and result[2]:
+                    st.setdefault("last_night", {})[base] = result[2]
                 say("  %s  (log: %s)" % ("done; work is on branch %s and handed back as %s-night" % (branch, cfg["name"])
-                                          if branch else "couldn't pick it up", log))
-                notify("baton", "Night shift for %s's handoff %s." % (who, "finished" if branch else "failed"))
+                                          if branch else "didn't run", log))
+                notify("baton", "Night shift for %s %s." % (base, "finished" if branch else "didn't run"))
             st_f.parent.mkdir(parents=True, exist_ok=True)
             st_f.write_text(json.dumps(st))
         if args.once:
             return 0
-        time.sleep(max(int(args.interval), 30))
+        time.sleep(max(int(args.interval), 30 if not os.environ.get("BATON_TEST_FAST") else 1))
 
 
 def watch_service(cfg, args):
@@ -3040,7 +3531,7 @@ description: Hand this Claude Code session and its uncommitted work to a teammat
 
 Hand this session off with baton. Extra instructions from the user: $ARGUMENTS
 
-1. Write a handoff brief to a new temp file (`mktemp -t baton-brief`). The reader is the teammate who will
+1. Write a handoff brief to a new temp file (`mktemp "${TMPDIR:-/tmp}/baton-brief.XXXXXX"`). The reader is the teammate who will
    resume this exact conversation, so they will also have the full history, but they need the current state
    in 30 seconds. Use these headings and keep it under ~40 lines:
    - **Goal**: what we're trying to get done, in one or two lines
@@ -3276,7 +3767,7 @@ def cmd_init(args):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="baton", description="Hand a live Claude Code session to a teammate and back.")
     ap.add_argument("--version", action="version", version="baton " + VERSION)
-    sub = ap.add_subparsers(dest="cmd")
+    sub = ap.add_subparsers(dest="cmd", metavar="<command>")
 
     def push_args(p):
         p.add_argument("--brief", help="markdown file with a handoff brief ('-' for stdin)")
@@ -3287,6 +3778,7 @@ def main(argv=None):
         p.add_argument("--wake-note", help="extra note for the cloud agent")
         p.add_argument("--as", dest="as_name", help=argparse.SUPPRESS)
         p.add_argument("--force", action="store_true", help="push even if someone continued this session since (forks it)")
+        p.add_argument("--no-session", action="store_true", help=argparse.SUPPRESS)
         for hidden in ("--transcript", "--cwd", "--usage", "--reason"):
             p.add_argument(hidden, help=argparse.SUPPRESS)
         p.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
@@ -3349,6 +3841,28 @@ def main(argv=None):
     p.add_argument("-o", "--output", help="file to write (default: print)")
     p.set_defaults(fn=cmd_export)
 
+    p = sub.add_parser("ask", help="send an instruction to a teammate's agent (their watcher or cloud) - no AI credits on your side")
+    p.add_argument("who")
+    p.add_argument("message")
+    p.add_argument("--cwd", help=argparse.SUPPRESS)
+    p.set_defaults(fn=cmd_ask)
+    sub.add_parser("team", help="who's on this repo: last handoffs, whose watcher is online, their usage").set_defaults(fn=cmd_team)
+    p = sub.add_parser("repo", help="create a private GitHub repo for this project so baton can hand off through it")
+    p.add_argument("action", choices=["create"])
+    p.add_argument("--name", help="repo name (default: this folder's name)")
+    p.add_argument("--invite", action="append", help="GitHub username to add as a collaborator (repeatable)")
+    p.add_argument("--handoff", action="store_true", help="also use it for sessions started outside any repo")
+    p.add_argument("--path", help=argparse.SUPPRESS)
+    p.add_argument("--dry-run", action="store_true", help="print what would happen")
+    p.set_defaults(fn=cmd_repo)
+    p = sub.add_parser("lend", help="cap how much of your Claude usage a teammate's night runs may use")
+    p.add_argument("who", nargs="?", help="teammate (omit to just show the caps and what's been used)")
+    p.add_argument("--session", type=float, help="max percentage points of your 5-hour window")
+    p.add_argument("--weekly", type=float, help="max percentage points of your weekly window")
+    p.add_argument("--runs-per-day", type=int, help="max night runs per day")
+    p.add_argument("--ceiling", type=float, help="never run while your own usage is at or above this %%")
+    p.add_argument("--off", action="store_true", help="lend this teammate nothing")
+    p.set_defaults(fn=cmd_lend)
     p = sub.add_parser("watch", help="pick up 'please continue' handoffs with your own Claude while you're away "
                                       "(polls with git, no AI credits until one arrives)")
     p.add_argument("--repo", action="append", help="repo to watch (repeatable; default: current)")
@@ -3379,8 +3893,10 @@ def main(argv=None):
 
     sub.add_parser("install", help="(re)wire baton into Claude Code").set_defaults(fn=cmd_install)
     sub.add_parser("uninstall", help="remove baton from Claude Code settings").set_defaults(fn=cmd_uninstall)
-    sub.add_parser("statusline", help=argparse.SUPPRESS).set_defaults(fn=cmd_statusline)
-    p = sub.add_parser("hook", help=argparse.SUPPRESS)
+    sub.add_parser("statusline").set_defaults(fn=cmd_statusline)
+    sub._choices_actions = [a for a in sub._choices_actions if a.dest not in ("statusline",)]
+    p = sub.add_parser("hook")
+    sub._choices_actions = [a for a in sub._choices_actions if a.dest not in ("hook",)]
     p.add_argument("event")
     p.set_defaults(fn=cmd_hook)
 

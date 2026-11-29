@@ -1,0 +1,26 @@
+# Contributing
+
+baton is one stdlib-only Python file (`baton`, Python 3.8+), an installer (`install.sh`), and the
+Claude Code plugin (`.claude-plugin/`, `commands/`).
+
+```bash
+python3 tests/test_units.py                    # helpers: redaction, validation, path rewriting, ...
+BATON_NO_NOTIFY=1 bash tests/e2e.sh            # fake machines, fake cloud routine, fake Claude: ~3 min
+claude plugin validate --strict .              # plugin + marketplace manifests
+```
+
+The end-to-end suite never touches your real `~/.claude`, `~/.baton` or any remote: every machine
+is a temp HOME, and every remote is a local bare repo. Linux and Python 3.8:
+
+```bash
+docker run --rm -v "$PWD:/src:ro" python:3.8-slim bash -c \
+  "apt-get -qq update && apt-get -qq install -y git >/dev/null && cp -r /src /b && cd /b && bash tests/e2e.sh"
+```
+
+Ground rules:
+
+- **Never lose someone's work.** Anything baton replaces is backed up first and reported.
+- **Treat every handoff as untrusted input.** Validate it, strip control characters, and frame
+  teammate text as text.
+- **Nothing leaves the machine unredacted, and only goes to repos baton can confirm are private.**
+- **Add a regression test with every fix.** CI runs on macOS and Linux, Python 3.8 and 3.12.
