@@ -751,7 +751,7 @@ check "but never .env, keys, credentials or node_modules" bash -c '! grep -qE "^
 echo "one command per person: setup asks once, the cloud connection travels through the repo"
 short="$(asleo "$BATON" guide)"
 check "the default guide is three things" bash -c 'grep -q "/handoff" <<<"$1" && grep -q "/pickup" <<<"$1" && grep -q "baton chat eli" <<<"$1" && [ "$(wc -l <<<"$1")" -lt 12 ]' _ "$short"
-out="$(cd "$B" && BATON_DRY_SERVICE=1 aseli "$BATON" setup --partner leo --continue local 2>&1)" || { echo "$out"; fail "setup --continue local failed"; }
+out="$(cd "$B" && PATH="$T/fakeclaude:$PATH" BATON_DRY_SERVICE=1 aseli "$BATON" setup --partner leo --continue local 2>&1)" || { echo "$out"; fail "setup --continue local failed"; }
 check "setup --continue local installs the watcher for leo" bash -c "grep -q -- '--from' '$ELI/Library/LaunchAgents/dev.baton.watch.plist' 2>/dev/null || grep -q -- '--from leo' '$ELI/.config/systemd/user/baton-watch.service' 2>/dev/null"
 check "and remembers the repo" grep -q "app5" "$ELI/.baton/config.json"
 out="$(cd "$B" && aseli "$BATON" setup --partner leo 2>&1 </dev/null)"
