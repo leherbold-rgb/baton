@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.5.0
+
+- **`baton watch [--install]`.** On the receiver's machine, polls the remote with
+  `git ls-remote` (no AI usage). When a teammate's plan usage runs out, or they hand off with
+  `--wake`, it resumes their session with your own Claude, headless, in a separate worktree,
+  then hands the work back as `<you>-night`. `--install` keeps it running (launchd/systemd).
+- Only usage-limit handoffs (5-hour or weekly) and `--wake` ask a teammate's agent to continue.
+  Context-full and pre-compact handoffs never wake anyone.
+- **Safer pulls:** `pull --preview`, `baton undo`, `pull --mine`, a collision heads-up, setup
+  hints (lockfiles, missing `.env` keys, names only), and a review list of risky paths. Pull backs
+  up git-ignored files it would overwrite, keeps detached-HEAD commits on a backup branch, and
+  refuses before stashing when the branch is checked out in another worktree.
+- Refuses to push a session someone else took further (`--force` forks it).
+- `baton export` writes a handoff as Markdown for any tool. `baton init --webhook` posts
+  handoffs to Slack, Discord or any JSON webhook. `baton init --repo` lets sessions started
+  outside a repo hand off through a default one.
+- **Security:** every field of a pulled handoff is validated (no path traversal through session
+  ids or `rel_cwd`); a `claude/` branch can't pose as a real handoff; titles, prompts, briefs,
+  notes, commit messages and wake payloads are redacted, with many more secret shapes; common
+  credential files are never sent; the privacy check covers every host; no credentials in argv
+  or error messages; a teammate's text is stripped of terminal control characters and framed as
+  untrusted when given to Claude; `~/.baton` is private to you.
+- Snapshots use millisecond stamps. CI runs on Python 3.8 and 3.12.
+
 ## 0.4.1
 
 - **Fails closed on privacy.** baton now refuses to push to a GitHub repo when it can't confirm

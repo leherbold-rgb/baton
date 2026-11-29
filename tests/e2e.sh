@@ -277,11 +277,16 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)
     def log_message(self, *a): pass
 s = http.server.HTTPServer(("127.0.0.1", 0), H)
-open(sys.argv[1], "w").write(str(s.server_address[1])); s.serve_forever()
+with open(sys.argv[1] + ".tmp", "w") as f:
+    f.write(str(s.server_address[1]))
+import os; os.replace(sys.argv[1] + ".tmp", sys.argv[1])
+s.serve_forever()
 PY
 python3 "$T/mock.py" "$T/port" "$T/fires.jsonl" & MOCK=$!; disown $MOCK
 trap 'kill $MOCK 2>/dev/null; rm -rf "$T"' EXIT
-for _ in $(seq 1 50); do [ -s "$T/port" ] && break; sleep 0.1; done
+# A fresh setup-python interpreter on a macOS runner can take several seconds to start.
+for _ in $(seq 1 300); do [ -s "$T/port" ] && break; sleep 0.1; done
+[ -s "$T/port" ] || fail "mock routine server didn't start"
 FIRE="http://127.0.0.1:$(cat "$T/port")/v1/claude_code/routines/trig_test/fire"
 if (echo tok | asleo "$BATON" cloud add eli --url "$FIRE" --token-stdin >/dev/null 2>&1); then fail "non-routine URL should be refused"; else ok "refuses a URL that isn't a routine fire URL"; fi
 export BATON_ALLOW_ANY_FIRE_URL=1    # the mock routine is plain http on localhost; real ones must match the API URL

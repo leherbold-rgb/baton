@@ -151,6 +151,10 @@ baton also publishes each handoff on a `baton/<you>-session` branch. Inside a cl
 | `baton invite` | the install line for your teammate |
 | `baton cloud add\|remove\|list\|prompt` | connect teammates' cloud agents |
 | `baton wake [name] [--note]` | start a teammate's cloud agent on your last handoff |
+| `baton watch [--install]` | continue teammates' usage-limit handoffs with your own Claude while you're away |
+| `baton pull --preview` | show exactly what a pull would change, without changing anything |
+| `baton undo` | put things back the way they were before your last `baton pull` |
+| `baton export [--from name]` | write a handoff as Markdown for any tool |
 | `baton push --wake` | hand off and start it in one go |
 | `baton update` | pull the latest baton |
 | `baton init --threshold 90 --watch context,five_hour --auto push\|snapshot\|off` | tune the auto-handoff |

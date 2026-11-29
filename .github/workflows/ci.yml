@@ -9,6 +9,12 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         python: ["3.8", "3.12"]
+        exclude:
+          - os: ubuntu-latest      # setup-python has no 3.8 build for the newest Ubuntu
+            python: "3.8"
+        include:
+          - os: ubuntu-22.04
+            python: "3.8"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
