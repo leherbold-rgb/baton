@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.9.0
+
+Trust: you can see what leaves your machine, and only the recipient can read your conversation.
+
+- **Per-recipient encryption.** The conversation (and extra files) are encrypted with
+  [age](https://age-encryption.org) to the sender and the people it's handed to, so repo access
+  alone can't read them. baton makes a key for each person and publishes the public half with their
+  policy. A teammate's key is pinned the first time it's seen, and a changed key blocks the push
+  until you confirm it with `baton keys trust <name>`. `baton keys` shows yours. Configure with
+  `baton init --encrypt auto|required|off`. The code and the short brief are not encrypted, and cloud
+  agents (which can't hold a key) get the code and brief only.
+- **Preflight on every push.** baton lists exactly what's about to leave: files, files kept here,
+  the conversation and whether it's encrypted, what was redacted by kind, and the size.
+  `baton push --preview` shows it without sending; interactive pushes ask first (`--yes` skips).
+  `/handoff` now previews and asks before sending. The receipt says "encrypted" and what was
+  redacted.
+- **Redaction overhaul.** Many more key formats (SendGrid, Hugging Face, Replicate, DigitalOcean,
+  Shopify, Telegram, Discord, Twilio, Docker, Azure storage, passwords on command lines and in URLs)
+  plus a detector for random-looking strings. Checked against an adversarial corpus of 38 secret
+  kinds and a set of ordinary text that must survive (`tests/test_redaction.py`).
+- **Crash-tested.** The e2e suite kills baton at every step of a push and a pull. The next push
+  always works, and `baton undo` always restores your branch and your own uncommitted changes.
+- **Setup shows your rules.** When you choose to let your teammate's work continue on your plan,
+  setup shows the usage limits, what's safe / stop-and-ask / never, and the off switch.
+- The README is restructured around send / receive / keep moving / your rules; the full reference
+  moved to [docs/REFERENCE.md](docs/REFERENCE.md). New: [docs/DEMO.md](docs/DEMO.md) and
+  [docs/TESTING-WITH-A-TEAMMATE.md](docs/TESTING-WITH-A-TEAMMATE.md).
+- The installer installs age with Homebrew when it's missing; CI installs it everywhere.
+
 ## 0.8.0
 
 No more shared tokens, and the rest of the roadmap.

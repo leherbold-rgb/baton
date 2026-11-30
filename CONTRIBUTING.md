@@ -5,7 +5,8 @@ Claude Code plugin (`.claude-plugin/`, `commands/`).
 
 ```bash
 python3 tests/test_units.py                    # helpers: redaction, validation, path rewriting, ...
-BATON_NO_NOTIFY=1 bash tests/e2e.sh            # fake machines, fake cloud routine, fake Claude: ~3 min
+python3 tests/test_redaction.py                # adversarial corpus: 38 secret kinds that must go, text that must stay
+BATON_NO_NOTIFY=1 bash tests/e2e.sh            # fake machines, fake cloud routine, fake Claude, crash tests: ~13 min
 claude plugin validate --strict .              # plugin + marketplace manifests
 ```
 

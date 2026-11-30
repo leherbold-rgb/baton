@@ -35,6 +35,16 @@ else
 fi
 chmod +x "$APP/baton"
 
+# age encrypts each handoff's conversation so only its recipient can read it.
+if ! command -v age >/dev/null 2>&1; then
+  if command -v brew >/dev/null 2>&1; then
+    echo "installing age (encrypts handoff conversations for their recipient)..."
+    brew install age >/dev/null 2>&1 || echo "  couldn't install age; run: brew install age"
+  else
+    echo "tip: install age so handoff conversations are encrypted for their recipient (e.g. apt install age)"
+  fi
+fi
+
 mkdir -p "$BIN"
 ln -sf "$APP/baton" "$BIN/baton"
 case ":$PATH:" in

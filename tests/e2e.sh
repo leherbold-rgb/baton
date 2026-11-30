@@ -4,7 +4,8 @@
 # statusline auto-trigger, the SessionStart hook, install/uninstall and redaction.
 set -euo pipefail
 unset CLAUDE_CODE_REMOTE   # running inside a Claude cloud session would switch baton to cloud mode
-export BATON_NOT_BUSY=1   # this machine may be running Claude right now; busy-guard has its own test
+export BATON_NOT_BUSY=1
+export BATON_ENCRYPT=off   # most checks read handoffs in plaintext; the encryption section turns it on   # this machine may be running Claude right now; busy-guard has its own test
 
 BATON="$(cd "$(dirname "$0")/.." && pwd)/baton"
 T="$(mktemp -d "${TMPDIR:-/tmp}/baton-e2e.XXXXXX")"
@@ -865,5 +866,59 @@ check "brief --edit saves what you wrote" grep -q "edited-brief" <<<"$(cd "$A" &
 out="$(cd "$A" && G asleo "$BATON" invite --github new-teammate 2>&1)" || { echo "$out"; fail "invite failed"; }
 check "invite --github adds them to the repo" grep -q "PUT repos/team/app5/collaborators/new-teammate -f permission=push" "$GH_LOG"
 check "and tells them where to accept and what to run" bash -c 'grep -q "github.com/team/app5/invitations" <<<"$1" && grep -q "install.sh | bash" <<<"$1" && grep -q "pull/7" <<<"$1"' _ "$out"
+
+
+echo "encryption: only the person you hand off to can read the conversation"
+command -v age >/dev/null || fail "these tests need age (brew install age / apt install age)"
+export BATON_ENCRYPT=auto
+(cd "$B" && aseli "$BATON" lend leo --runs-per-day 50 >/dev/null 2>&1)          # eli publishes his key with his policy
+S13="13131313-0000-0000-0000-000000000013"; mksession "$LEO" "$A_REAL" "$S13"
+echo '{"type":"user","cwd":"'"$A_REAL"'","uuid":"leo-s13-1","message":{"role":"user","content":"the launch codes are purple-otter-42"}}' >> "$LEO/.claude/projects/$(ENC "$A_REAL")/$S13.jsonl"
+out="$(cd "$A" && asleo "$BATON" push --session "$S13" --to eli --note "encrypted one" --force 2>&1)" || { echo "$out"; fail "encrypted push failed"; }
+check "the receipt says only leo and eli can read it" grep -q "only leo and eli can read the conversation" <<<"$out"
+check "the remote holds only ciphertext" bash -c "git --git-dir='$T/r5.git' cat-file -e refs/baton/leo/session:session.jsonl.age && ! git --git-dir='$T/r5.git' cat-file -e refs/baton/leo/session:session.jsonl 2>/dev/null"
+check "the conversation's words are nowhere in the repo" bash -c "! git --git-dir='$T/r5.git' log --all -p 2>/dev/null | grep -q purple-otter-42 && ! git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:session.jsonl.age | grep -q purple-otter"
+(cd "$B" && aseli "$BATON" pull --from leo --force >/dev/null 2>&1) || fail "eli pull (encrypted) failed"
+check "eli can read it" grep -q "purple-otter-42" "$ELI/.claude/projects/$(ENC "$B_REAL")/$S13.jsonl"
+MAL="$T/Users/mallory"; mkdir -p "$MAL"; gitc clone -q "$T/r5.git" "$MAL/app5" 2>/dev/null
+HOME="$MAL" GIT_CONFIG_GLOBAL=/dev/null "$BATON" init --name mallory >/dev/null
+out="$(cd "$MAL/app5" && HOME="$MAL" GIT_CONFIG_GLOBAL=/dev/null CLAUDE_CODE_SESSION_ID= "$BATON" pull --from leo --force 2>&1)" || true
+check "someone else with repo access gets the code but not the conversation" bash -c 'grep -q "encrypted for leo and eli, not you" <<<"$1" && ! grep -rq purple-otter "$2/.claude" 2>/dev/null' _ "$out" "$MAL"
+mv "$ELI/.baton/age-key.txt" "$ELI/.baton/age-key.old"; (cd "$B" && aseli "$BATON" lend leo --runs-per-day 50 >/dev/null 2>&1)   # eli's key changes
+out="$(cd "$A" && asleo "$BATON" push --session "$S13" --to eli --force 2>&1)" && fail "a changed key should block sending" || ok "a changed teammate key blocks sending"
+check "and says what to do" grep -q "CHANGED.*baton keys trust eli" <<<"$out"
+(cd "$A" && asleo "$BATON" keys trust eli >/dev/null 2>&1)
+out="$(cd "$A" && asleo "$BATON" push --session "$S13" --to eli --force 2>&1)" || { echo "$out"; fail "push after trust failed"; }
+check "after trusting the new key, it's encrypted to it" grep -q "only leo and eli can read" <<<"$out"
+
+echo "preflight: see exactly what would leave the machine"
+before_ref="$(git --git-dir="$T/r5.git" rev-parse refs/baton/leo/session)"
+echo 'STRIPE_KEY=sk_''live_51HqLyjWDarjtT1zdp7dcXz9ab in the logs' > "$T/secretline.txt"
+echo '{"type":"user","cwd":"'"$A_REAL"'","uuid":"leo-s13-2","message":{"role":"user","content":"STRIPE_KEY=sk_''live_51HqLyjWDarjtT1zdp7dcXz9ab"}}' >> "$LEO/.claude/projects/$(ENC "$A_REAL")/$S13.jsonl"
+pv="$(cd "$A" && asleo "$BATON" push --session "$S13" --to eli --preview --force 2>&1)"
+check "preview lists files, conversation, redactions and brief" bash -c 'grep -q "files " <<<"$1" && grep -q "conversation " <<<"$1" && grep -q "redacted .*stripe key" <<<"$1" && grep -q "nothing sent" <<<"$1"' _ "$pv"
+check "and sends nothing" [ "$(git --git-dir="$T/r5.git" rev-parse refs/baton/leo/session)" = "$before_ref" ]
+export BATON_ENCRYPT=off
+
+echo "crash recovery: baton killed at every step of a push and a pull"
+for pt in push:after-backup push:after-snapshot push:after-bundle push:after-push; do
+  echo '{"type":"user","cwd":"'"$A_REAL"'","uuid":"crash-'"$pt"'","message":{"role":"user","content":"before crash"}}' >> "$LEO/.claude/projects/$(ENC "$A_REAL")/$S13.jsonl"
+  st_before="$(cd "$A" && git status --porcelain)"
+  rc=0; (cd "$A" && BATON_CRASH_AT="$pt" asleo "$BATON" push --session "$S13" --to eli --force >/dev/null 2>&1) || rc=$?
+  [ "$rc" = 99 ] || fail "crash hook didn't fire at $pt (rc=$rc)"
+  check "killed at $pt: leo's working tree is untouched" [ "$(cd "$A" && git status --porcelain)" = "$st_before" ]
+  out="$(cd "$A" && asleo "$BATON" push --session "$S13" --to eli --force 2>&1)" || { echo "$out"; fail "push after crash at $pt failed"; }
+  check "and the next push goes through and is verified" grep -q "both refs are on origin" <<<"$out"
+done
+for pt in pull:after-stash pull:after-checkout pull:after-import; do
+  ( cd "$B" && git stash -u -q 2>/dev/null; true )
+  ( cd "$B" && echo "eli's own work $pt" > mine.txt )
+  head_before="$(cd "$B" && git rev-parse HEAD)"; branch_before="$(cd "$B" && git symbolic-ref --short -q HEAD || echo detached)"
+  rc=0; (cd "$B" && BATON_CRASH_AT="$pt" aseli "$BATON" pull --from leo --force >/dev/null 2>&1) || rc=$?
+  [ "$rc" = 99 ] || fail "crash hook didn't fire at $pt (rc=$rc)"
+  out="$(cd "$B" && aseli "$BATON" undo --force 2>&1)" || { echo "$out"; fail "undo after crash at $pt failed"; }
+  check "killed at $pt: undo puts eli's branch back" [ "$(cd "$B" && git rev-parse HEAD)" = "$head_before" ]
+  check "and eli's uncommitted work" [ "$(cat "$B/mine.txt" 2>/dev/null)" = "eli's own work $pt" ]
+done
 
 printf '\n\033[32mall %d checks passed\033[0m\n' "$pass"

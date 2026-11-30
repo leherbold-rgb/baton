@@ -14,10 +14,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: install age (encryption)
+        run: if [ "$RUNNER_OS" = "macOS" ]; then brew install age; else sudo apt-get update -qq && sudo apt-get install -y -qq age; fi
       - name: compile
         run: python3 -m py_compile baton baton_cli.py
       - name: unit tests
-        run: python3 tests/test_units.py
+        run: python3 tests/test_units.py && python3 tests/test_redaction.py
       - name: end-to-end (fake machines, fake cloud routine, fake Claude)
         run: BATON_NO_NOTIFY=1 bash tests/e2e.sh
   python38:
@@ -25,9 +27,9 @@ jobs:
     runs-on: ubuntu-latest
     container: python:3.8-slim
     steps:
-      - run: apt-get update -qq && apt-get install -y -qq git >/dev/null
+      - run: apt-get update -qq && apt-get install -y -qq git age >/dev/null
       - uses: actions/checkout@v4
       - name: unit tests
-        run: python3 tests/test_units.py
+        run: python3 tests/test_units.py && python3 tests/test_redaction.py
       - name: end-to-end
         run: BATON_NO_NOTIFY=1 bash tests/e2e.sh
