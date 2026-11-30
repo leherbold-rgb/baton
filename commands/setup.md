@@ -13,19 +13,13 @@ their conversation and uncommitted code, so baton refuses public repos and any h
 1. If there's no `--partner` in the arguments, ask for their teammate's name. Then install or update baton:
    `curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh | BATON_NONINTERACTIVE=1 bash -s -- --partner <name> --no-fix`
 2. Ask one question, in these words: "When <partner> runs out of Claude usage, should your Claude keep their work going
-   on your plan? 1) on this computer (it has to be on)  2) in the cloud (your computer can be off)  3) not now."
+   on your plan? 1) on this computer (it has to be on)  2) in the cloud (your computer can be off; nothing secret is shared)  3) not now."
    Mention the default limits in one line: up to half of their 5-hour window, a quarter of their week, 3 runs a day,
    all changeable later.
 3. Do what they chose, from inside the project folder they share with their teammate:
    - 1: run `~/.baton/app/baton setup --continue local`.
-   - 2: first explain the trade-off plainly. The routine's token is shared through the private repo, so anyone who can
-     read that repo can start their cloud agent, and every run uses their Claude usage. Their limits apply to baton, but
-     someone with the token could ignore them. To revoke, regenerate the token (or `baton cloud disconnect`). If they'd
-     rather not share it, they can give the token privately to one teammate (`baton cloud add`). Only continue if they
-     say yes. Then run `~/.baton/app/baton cloud prompt` and walk them through the web steps it prints
-     (claude.ai/code/routines, paste the prompt, add an API trigger, generate a token). Then ask them to copy the token
-     and type this themselves, so the token never goes through this chat:
-     `! pbpaste | ~/.baton/app/baton cloud connect --url <the fire url> --token-stdin --yes`
+   - 2: follow `/baton:cloud` (it creates their cloud routine with `/schedule`, triggered by the teammate's handoff PR
+     label, so no token is ever shared).
    - 3: nothing.
 4. Only if it applies, and only if they agree:
    - no git repo or GitHub remote yet: `~/.baton/app/baton repo create --invite <teammate's GitHub username> --handoff`

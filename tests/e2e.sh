@@ -750,29 +750,120 @@ check "but never .env, keys, credentials or node_modules" bash -c '! grep -qE "^
 
 echo "one command per person: setup asks once, the cloud connection travels through the repo"
 short="$(asleo "$BATON" guide)"
-check "the default guide is three things" bash -c 'grep -q "/handoff" <<<"$1" && grep -q "/pickup" <<<"$1" && grep -q "baton chat eli" <<<"$1" && [ "$(wc -l <<<"$1")" -lt 13 ]' _ "$short"
+check "the default guide is three things" bash -c 'grep -q "/handoff" <<<"$1" && grep -q "/pickup" <<<"$1" && grep -q "baton chat eli" <<<"$1" && [ "$(wc -l <<<"$1")" -lt 15 ]' _ "$short"
 check "and says the repo must be private" grep -q "PRIVATE repo" <<<"$short"
 out="$(cd "$B" && PATH="$T/fakeclaude:$PATH" BATON_DRY_SERVICE=1 aseli "$BATON" setup --partner leo --continue local 2>&1)" || { echo "$out"; fail "setup --continue local failed"; }
 check "setup --continue local installs the watcher for leo" bash -c "grep -q -- '--from' '$ELI/Library/LaunchAgents/dev.baton.watch.plist' 2>/dev/null || grep -q -- '--from leo' '$ELI/.config/systemd/user/baton-watch.service' 2>/dev/null"
 check "and remembers the repo" grep -q "app5" "$ELI/.baton/config.json"
 out="$(cd "$B" && aseli "$BATON" setup --partner leo 2>&1 </dev/null)"
 check "without a choice, setup says how to turn it on later" grep -q "baton setup --continue local|cloud" <<<"$out"
-export BATON_ALLOW_ANY_FIRE_URL=1
-out="$(cd "$B" && echo "tok-shared" | aseli "$BATON" cloud connect --url "$FIRE" --token-stdin 2>&1)" && fail "connect without --yes should refuse" || ok "cloud connect won't share without an explicit yes"
-check "and it spells out the trade-off" bash -c 'grep -q "Anyone who can READ this" <<<"$1" && grep -q "PRIVATE repo" <<<"$1" && grep -q "Regenerate" <<<"$1"' _ "$out"
-check "nothing was shared" bash -c "! git --git-dir='$T/r5.git' show-ref --verify --quiet refs/baton/eli/cloud"
-out="$(cd "$B" && echo "tok-shared" | aseli "$BATON" cloud connect --url "$FIRE" --token-stdin --yes 2>&1)" || { echo "$out"; fail "cloud connect failed"; }
-check "cloud connect shares the agent on the repo" git --git-dir="$T/r5.git" show-ref --verify --quiet refs/baton/eli/cloud
-check "leo has nothing registered locally" bash -c "! grep -q tok-shared '$LEO/.baton/secrets.json' 2>/dev/null && ! grep -q '\"wake\"' '$LEO/.baton/config.json'"
+echo "tokenless cloud wake: a labeled handoff PR, gated by the owner's rules"
+mkdir -p "$T/fakegh"; export GH_LOG="$T/gh.log"; : > "$GH_LOG"
+cat > "$T/fakegh/gh" <<'SH'
+#!/usr/bin/env bash
+echo "$*" >> "$GH_LOG"
+case "$*" in
+  *"-X POST repos/team/app5/pulls "*) echo '{"number":7,"state":"open","html_url":"https://github.com/team/app5/pull/7"}';;
+  "api repos/team/app5/pulls/7") echo '{"number":7,"state":"open","html_url":"https://github.com/team/app5/pull/7"}';;
+  "api repos/team/app5") echo '{"default_branch":"main","private":true}';;
+  *) echo '{}';;
+esac
+SH
+chmod +x "$T/fakegh/gh"
+G() { PATH="$T/fakegh:$PATH" BATON_GH_SLUG=team/app5 BATON_GH_LOGIN=leo-gh "$@"; }
+git --git-dir="$T/r5.git" update-ref refs/baton/eli/cloud "$(git --git-dir="$T/r5.git" rev-parse refs/baton/eli/policy)"   # a 0.7 token ref
+out="$(cd "$B" && G aseli "$BATON" cloud announce --for leo 2>&1)" || { echo "$out"; fail "announce failed"; }
+check "announce removes a 0.7 shared token and says to regenerate it" bash -c 'grep -q "Regenerate" <<<"$1" && ! git --git-dir="$2" show-ref --verify --quiet refs/baton/eli/cloud' _ "$out" "$T/r5.git"
+check "the announcement is public policy, with no secrets" bash -c "git --git-dir='$T/r5.git' cat-file blob refs/baton/eli/policy:policy.json | grep -q '\"cloud_pr\": true' && ! git --git-dir='$T/r5.git' cat-file blob refs/baton/eli/policy:policy.json | grep -qi token"
+prompt="$(cd "$B" && G aseli "$BATON" cloud prompt --for leo 2>&1)"
+check "cloud prompt: label trigger, author filter, gate first" bash -c 'grep -q "labels contain .baton-continue." <<<"$1" && grep -q "baton gate --owner eli" <<<"$1" && grep -q "github.com/apps/claude" <<<"$1"' _ "$prompt"
+rm -f "$ELI/.baton/state/lend-ledger.json"; (cd "$B" && aseli "$BATON" lend leo --runs-per-day 50 >/dev/null 2>&1)
 BATON_NOT_BUSY= BATON_FAKE_BUSY="the CPU is busy" W >/dev/null
-rm -f "$LEO/.baton/state/cloud-wakes.json"; rm -f "$ELI/.baton/state/lend-ledger.json"
-f0="$(wc -l < "$T/fires.jsonl")"
+rm -f "$LEO/.baton/state/cloud-wakes.json"; f0="$(wc -l < "$T/fires.jsonl")"
 (cd "$A" && asleo "$BATON" pull --from eli-night --no-code --force >/dev/null 2>&1; true)
-out="$(cd "$A" && asleo "$BATON" push --session "$S8" --wake --force 2>&1)"
-check "leo's handoff wakes eli's cloud agent with zero setup" bash -c '[ "$(wc -l < "$2")" -gt "$3" ] && tail -1 "$2" | grep -q "Bearer tok-shared"' _ "$out" "$T/fires.jsonl" "$f0"
-check "and the shared token never lands in leo's config" bash -c "! grep -q tok-shared '$LEO/.baton/config.json' '$LEO/.baton/secrets.json' 2>/dev/null"
-(cd "$B" && aseli "$BATON" cloud disconnect >/dev/null 2>&1)
-check "cloud disconnect removes it" bash -c "! git --git-dir='$T/r5.git' show-ref --verify --quiet refs/baton/eli/cloud"
-unset BATON_ALLOW_ANY_FIRE_URL
+out="$(cd "$A" && G asleo "$BATON" push --session "$S8" --wake --force 2>&1)"
+check "leo's handoff wakes eli's cloud agent through the handoff PR" grep -q "through your handoff PR (no token involved): https://github.com/team/app5/pull/7" <<<"$out"
+check "it opened one draft PR from baton/leo" bash -c '[ "$(grep -c "POST repos/team/app5/pulls " "$1")" = 1 ] && grep -q "head=baton/leo -f base=main" "$1" && grep -q -- "-F draft=true" "$1"' _ "$GH_LOG"
+check "and labeled it baton-continue" grep -q "POST repos/team/app5/issues/7/labels -f labels\[\]=baton-continue" "$GH_LOG"
+check "no API token was used" [ "$(wc -l < "$T/fires.jsonl")" = "$f0" ]
+check "the handoff carries leo's GitHub login for the trigger filter" bash -c "git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:meta.json | grep -q '\"github\": \"leo-gh\"'"
+check "eli's watcher stands down for it" grep -q "went to your cloud agent" <<<"$(W)"
+BATON_NOT_BUSY= BATON_FAKE_BUSY="the CPU is busy" W >/dev/null
+: > "$GH_LOG"
+(cd "$A" && asleo "$BATON" pull --from eli-night --no-code --force >/dev/null 2>&1; true)
+(cd "$A" && G asleo "$BATON" push --session "$S8" --wake --force >/dev/null 2>&1)
+check "the next wake reuses the PR and re-applies the label" bash -c '! grep -q "POST repos/team/app5/pulls " "$1" && grep -q "PATCH repos/team/app5/pulls/7" "$1" && grep -q "labels\[\]=baton-continue" "$1"' _ "$GH_LOG"
+: > "$GH_LOG"
+out="$(cd "$A" && G asleo "$BATON" push --session "$S8" --share --force 2>&1)"
+check "push --share prints the pickup link" grep -q "share .*https://github.com/team/app5/pull/7" <<<"$out"
+check "and a plain share never labels (wakes) anything" bash -c '! grep -q "labels" "$1"' _ "$GH_LOG"
+CG="$T/Users/cloudrun"; mkdir -p "$CG"; gitc clone -q "$T/r5.git" "$CG/work" 2>/dev/null
+cgate() { (cd "$CG/work" && HOME="$CG" GIT_CONFIG_GLOBAL=/dev/null CLAUDE_CODE_SESSION_ID= CLAUDE_CODE_REMOTE=true "$BATON" gate --owner eli 2>&1); }
+HOME="$CG" GIT_CONFIG_GLOBAL=/dev/null CLAUDE_CODE_REMOTE=true "$BATON" setup --name eli-cloud >/dev/null
+(cd "$B" && aseli "$BATON" lend leo --runs-per-day 1 >/dev/null 2>&1)
+g1="$(cgate)"; echo "$g1" | sed 's/^/    gate: /'
+check "in the cloud run, the gate says go for leo" grep -q "^go leo$" <<<"$g1"
+check "the second run that day is stopped by eli's limit" grep -q "^stop: leo's 1 cloud run(s) for today are used" <<<"$(cgate)"
+(cd "$B" && aseli "$BATON" lend --pause >/dev/null 2>&1)
+check "and a pause stops it" grep -q "^stop: eli has paused" <<<"$(cgate)"
+(cd "$B" && aseli "$BATON" lend --resume >/dev/null 2>&1; aseli "$BATON" lend leo --runs-per-day 50 >/dev/null 2>&1; aseli "$BATON" cloud unannounce >/dev/null 2>&1)
+check "unannounce takes eli's agent off the table" bash -c "git --git-dir='$T/r5.git' cat-file blob refs/baton/eli/policy:policy.json | grep -q '\"cloud_pr\": false'"
+
+
+echo "inbox, cross-agent package and --into, relay, brief --edit, enforced 'never'"
+rm -f "$ELI/.baton/state/lend-ledger.json"; (cd "$B" && aseli "$BATON" lend leo --runs-per-day 50 --weekly 100 --session 100 >/dev/null 2>&1)
+S11="11111111-0000-0000-0000-000000000011"; mksession "$ELI" "$B_REAL" "$S11"
+( cd "$B" && git stash -u -q 2>/dev/null; echo "docs draft" > docs.txt )
+(cd "$B" && aseli "$BATON" push --session "$S11" --to leo --note "check that the docs build" --force >/dev/null 2>&1) || fail "eli push (inbox) failed"
+ib="$(cd "$A" && asleo "$BATON" inbox 2>&1)"; echo "$ib" | sed 's/^/    /'
+check "the inbox shows eli's handoff waiting for leo" grep -qE "app5 +eli +waiting for you" <<<"$ib"
+n="$(grep -E "app5 +eli +waiting for you" <<<"$ib" | awk '{print $1}' | head -1)"
+(cd "$A" && asleo "$BATON" inbox pick "$n" --force >/dev/null 2>&1) || fail "inbox pick failed"
+check "picking it pulls it in" [ -f "$A/docs.txt" ]
+check "and then it's no longer waiting" bash -c '! grep -qE "app5 +eli +waiting for you" <<<"$1"' _ "$(cd "$A" && asleo "$BATON" inbox 2>&1)"
+
+(cd "$A" && asleo "$BATON" export --from eli --package "$T/pkg" >/dev/null 2>&1) || fail "export --package failed"
+check "the package declares its format" grep -q '"format": "baton.handoff/v1"' "$T/pkg/handoff.json"
+check "and splits the brief into task fields or keeps it whole" bash -c "[ -s '$T/pkg/brief.md' ] && [ -s '$T/pkg/conversation.md' ]"
+gitc clone -q "$T/r5.git" "$T/applyhere" 2>/dev/null
+base="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["code"]["base"])' "$T/pkg/handoff.json")"
+check "changes.patch applies cleanly on the base commit in a fresh clone" bash -c "cd '$T/applyhere' && git checkout -q '$base' && git apply --binary '$T/pkg/changes.patch' && grep -q 'docs draft' docs.txt"
+
+mkdir -p "$T/fakecodex"; printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > "%s/codex.args"\n' "$T" > "$T/fakecodex/codex"; chmod +x "$T/fakecodex/codex"
+(cd "$A" && PATH="$T/fakecodex:$PATH" asleo "$BATON" pull --from eli --into codex --force >/dev/null 2>&1) || true
+check "pull --into codex starts codex with the briefing" grep -q "BATON_HANDOFF.md" "$T/codex.args"
+check "the briefing lives in .git/info, not the working tree" bash -c "[ -f '$A/.git/info/BATON_HANDOFF.md' ] && ! (cd '$A' && git status --porcelain | grep -q BATON_HANDOFF)"
+
+S12="12121212-0000-0000-0000-000000000012"; mksession "$LEO" "$A_REAL" "$S12"
+echo '{"type":"user","cwd":"'"$A_REAL"'","uuid":"leo-s12-1","message":{"role":"user","content":"parser done, needs tests"}}' >> "$LEO/.claude/projects/$(ENC "$A_REAL")/$S12.jsonl"
+(cd "$A" && asleo "$BATON" push --session "$S12" --relay "agent:eli:write the tests" --relay "human:eli:review the tests" --force >/dev/null 2>&1) || fail "relay push failed"
+M() { git --git-dir="$T/r5.git" cat-file blob "refs/baton/$1/session:meta.json"; }
+check "a relay starts with eli's agent, asking to continue" bash -c 'M="$1"; grep -q "\"continue\": true" <<<"$M" && python3 -c "import json,sys; r=json.load(sys.stdin)[\"relay\"]; assert r[0][\"status\"]==\"active\" and r[0][\"kind\"]==\"agent\"" <<<"$M"' _ "$(M leo)"
+: > "$FAKE_LOG"
+out="$(W)"
+check "eli's watcher runs the agent step" grep -q "starting your Claude" <<<"$out"
+check "its prompt carries the step's task" grep -q "write the tests" "$FAKE_LOG"
+RUNLOG="$(ls -t "$ELI/.baton/runs/"*.log | head -1)"
+check "the night run can't push, merge or deploy (enforced, not just asked)" bash -c 'grep -qF -- "--disallowedTools" "$1" && grep -qF "Bash(git push:*)" "$1" && grep -qF "Bash(gh pr merge:*)" "$1"' _ "$RUNLOG"
+check "after the agent step, the relay moves to eli's human review" python3 -c '
+import json,sys; m=json.loads(sys.argv[1]); r=m["relay"]
+assert [x["status"] for x in r]==["done","active"], r; assert m["to"]=="eli", m["to"]' "$(M eli-night)"
+check "eli's inbox says it's his step" grep -qE "your step +.*review the tests" <<<"$(cd "$B" && aseli "$BATON" inbox 2>&1)"
+(cd "$B" && aseli "$BATON" pull --from eli-night --force >/dev/null 2>&1) || fail "eli pull (relay) failed"
+(cd "$B" && aseli "$BATON" push --session "$S12" --note "reviewed, looks good" --force >/dev/null 2>&1) || fail "eli push (relay) failed"
+check "the finished relay goes back to leo" python3 -c '
+import json,sys; m=json.loads(sys.argv[1]); r=m["relay"]
+assert all(x["status"]=="done" for x in r), r; assert m["to"]=="leo", m["to"]' "$(M eli)"
+rel="$(cd "$A" && asleo "$BATON" relay 2>&1)"; echo "$rel" | sed 's/^/    relay: /'
+check "baton relay shows every step done" bash -c '[ "$(grep -c "✓" <<<"$1")" -ge 2 ]' _ "$rel"
+
+(cd "$A" && EDITOR="sh -c 'echo edited-brief > \"\$1\"' sh" CLAUDE_CODE_SESSION_ID="$S12" asleo "$BATON" brief --edit >/dev/null 2>&1)
+check "brief --edit saves what you wrote" grep -q "edited-brief" <<<"$(cd "$A" && CLAUDE_CODE_SESSION_ID="$S12" asleo "$BATON" brief 2>&1)"
+
+
+: > "$GH_LOG"
+out="$(cd "$A" && G asleo "$BATON" invite --github new-teammate 2>&1)" || { echo "$out"; fail "invite failed"; }
+check "invite --github adds them to the repo" grep -q "PUT repos/team/app5/collaborators/new-teammate -f permission=push" "$GH_LOG"
+check "and tells them where to accept and what to run" bash -c 'grep -q "github.com/team/app5/invitations" <<<"$1" && grep -q "install.sh | bash" <<<"$1" && grep -q "pull/7" <<<"$1"' _ "$out"
 
 printf '\n\033[32mall %d checks passed\033[0m\n' "$pass"

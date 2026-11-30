@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.8.0
+
+No more shared tokens, and the rest of the roadmap.
+
+- **A cloud wake with no token anywhere.** A teammate's cloud routine is triggered by a GitHub label
+  on your draft handoff PR, filtered to PRs authored by you. `baton cloud announce` (or
+  `/baton:cloud`) sets it up, and the routine's first step, `baton gate`, enforces the owner's pause
+  and runs-per-day limits. Token sharing through the repo (0.7's `cloud connect`) is removed, and
+  any 0.7 token ref is deleted with a reminder to regenerate the token.
+- **Inbox (#3):** `baton inbox` lists everything waiting for you, running, done, needing you or sent,
+  across all your repos. `baton inbox pick N` acts on a row.
+- **Cross-agent format (#4):** [FORMAT.md](FORMAT.md) defines handoff package v1.
+  `baton export --package DIR` writes one. `baton pull --into codex|cursor|any` continues in another
+  agent, and `baton push --agent <tool>` hands work back from it.
+- **Pickup links (#5):** `baton push --share` prints your draft handoff PR, a private pickup page that
+  closing the PR revokes. `baton invite --github <user>` brings someone in.
+- **Relay v1 (#6):** `baton push --relay "agent:eli:write the tests" --relay "human:eli:review"`.
+  Each step forwards automatically to the next, human steps show in the inbox, and `baton relay`
+  shows progress.
+- **#1:** `baton brief --edit`.
+- **#2:** night runs *enforce* the "never" list through Claude's `--disallowedTools`, not just the
+  prompt.
+
 ## 0.7.0
 
 Simpler: one command each.

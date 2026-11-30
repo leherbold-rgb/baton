@@ -1,37 +1,28 @@
 ---
-description: Connect Claude cloud agents to baton, so a teammate's handoff can start your cloud agent while you're away (or yours can start theirs).
-argument-hint: "[receive | send <teammate>]"
+description: Let your Claude cloud agent pick up a teammate's "please continue" handoffs, triggered by their handoff PR (no token anywhere). Your computer can be off.
+argument-hint: "[teammate's baton name]"
 ---
 
-Help the user connect baton to Claude cloud agents (cloud routines). Arguments from the user: $ARGUMENTS
+Set up the user's cloud agent so a teammate's "please continue" handoffs start it. Teammate, if given: $ARGUMENTS
 
-baton must already be installed. If `~/.baton/app/baton` and `baton` are both missing, run `/baton:setup` first.
-Below, `baton` means `baton` if it's on PATH, otherwise `~/.baton/app/baton`.
+Explain in one or two lines first. The agent runs in the user's own claude.ai account, on their usage, within their
+`baton lend` limits. It's started by a GitHub label on the teammate's handoff PR, filtered to that teammate's own PRs,
+so no token is created or shared. Their computer can be off. Below, `baton` means `baton` if it's on PATH, otherwise
+`~/.baton/app/baton`.
 
-Work out which side the user is on. Ask if it isn't clear from the arguments:
+1. Run `baton cloud prompt --for <teammate>` from inside the shared repo and read its output. It names the repository
+   (owner/repo), the teammate's GitHub login and the routine prompt.
+2. If the Claude GitHub App isn't installed on that repository, give them the link from the output
+   (https://github.com/apps/claude) and wait until they say it's done. Installing needs the repo owner or an admin.
+3. Create the routine yourself with the `/schedule` skill (or the RemoteTrigger tool, if available):
+   - repository: the shared repo;
+   - prompt: exactly the prompt from step 1;
+   - a GitHub trigger on pull requests with the **labeled** action, with filters: labels contain `baton-continue`, and
+     author is one of <teammate's GitHub login>.
 
-**receive** - the user wants *their own* cloud agent to pick up handoffs from a teammate:
-
-0. First say the trade-off plainly, and continue only if they agree. Connecting through the repo (`baton cloud connect`)
-   shares the routine's token in the **private** repo, so anyone who can read that repo can start their agent, on
-   their usage. The private alternative: give the token to one teammate (`baton cloud add` on the teammate's side).
-1. Run `baton cloud prompt` and show its output. It has the setup steps and the prompt to paste into the routine.
-2. Walk them through it: open https://claude.ai/code/routines, create a routine on the shared repository, paste the
-   prompt, add an **API** trigger, copy the **Fire URL**, and **Generate token**.
-3. Let them choose how to share it, using the trade-off from step 0:
-   - **Through the private repo** (teammates need no setup): they copy the token and type this themselves, so it never
-     goes through this chat: `! pbpaste | baton cloud connect --url <fire url> --token-stdin --yes`
-   - **Privately with one teammate**: they send the Fire URL and token in a direct message (never commit them), and the
-     teammate runs `baton cloud add` (see **send** below).
-   Either way, they can revoke access any time by regenerating the token.
-4. Mention that runs use *their* Claude plan usage, and that the agent pushes only to `claude/baton/...` branches.
-
-**send** - a teammate gave the user a Fire URL and token, and the user wants their handoffs to wake that agent:
-1. Ask for the teammate's name and the Fire URL. The URL isn't secret, so it's fine to paste it in the chat.
-2. Don't ask for the token in the chat. Tell them to copy the token to the clipboard, then type this themselves (the
-   leading `!` runs it as a shell command):
-   `! pbpaste | baton cloud add <name> --url <fire url> --token-stdin`
-3. Then run `baton cloud list` to confirm it's registered, and explain the options:
-   - `baton push --wake` hands off and wakes the agent.
-   - `baton wake <name> --note "..."` wakes it for the last handoff, with extra instructions.
-   - Automatic 95% handoffs wake it too, unless it was added with `--no-auto`.
+   If attaching the trigger from the CLI isn't possible, walk them through adding it at
+   https://claude.ai/code/routines.
+4. Run `baton cloud announce --for <teammate>`. If the output says it removed a token shared by baton 0.7, tell
+   them clearly to click **Regenerate** on that routine's token at claude.ai/code/routines.
+5. Confirm in two lines: what will start the agent, and how to stop it (`baton lend --pause`, `baton cloud unannounce`,
+   or deleting the trigger).

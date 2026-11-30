@@ -3,8 +3,8 @@
 **Git moves code. baton moves the work behind the code:** the conversation, the decisions, what's
 unfinished, and who (or which agent) carries it next.
 
-What's shipped is in [CHANGELOG.md](CHANGELOG.md). Next, roughly in this order. Each item has a
-GitHub issue to discuss or claim.
+What's shipped is in [CHANGELOG.md](CHANGELOG.md). Every item below has a first version as of 0.8. Each has a
+GitHub issue for what comes next.
 
 1. **Living task memory** ([#1](https://github.com/leherbold-rgb/baton/issues/1)). A structured brief (objective, decisions, unresolved, current state, next
    step) that Claude refreshes on its own as context fills up. Then every handoff, including
@@ -25,3 +25,14 @@ GitHub issue to discuss or claim.
    → a person reviews. It uses the accounts, usage and machines people already have.
 
 Ideas and pushback are welcome in the issues.
+
+## Next
+
+- **Inbox:** a small web view, and notifications that link straight to `baton inbox pick`.
+- **Format:** an import side (`baton push --from-package`) so other tools can hand work *to* baton
+  without the CLI.
+- **Relay:** conditions ("if the tests fail, back to leo"), parallel steps, and relays defined once
+  per repo.
+- **Policy:** per-teammate policies, and the "never" list enforced in cloud runs through branch
+  protection.
+
