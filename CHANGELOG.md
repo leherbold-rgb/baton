@@ -13,7 +13,12 @@ Simpler: one command each.
   teammate's config.
 - `baton guide` shows the three things you'll actually use: `/handoff`, `/pickup` and
   `baton chat`. `baton guide --all` lists everything.
-- Tests: 237 end-to-end checks.
+- **Private repos only, said up front:** the README quick start, setup, `baton guide` and
+  `/baton:setup` all state it, and setup warns right away when the repo isn't confirmed private.
+- **The cloud trade-off is explicit:** `baton cloud connect` explains that anyone who can read the
+  private repo could start your cloud agent on your usage, how to revoke it, and the private
+  alternative. It shares nothing without `--yes` or a confirmation.
+- Tests: 241 end-to-end checks.
 
 ## 0.6.0
 

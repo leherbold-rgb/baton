@@ -2535,8 +2535,30 @@ __POLICY__
 """
 
 
-def connect_cloud(cfg, url, token, auto=True):
+CLOUD_TRADEOFF = """Before you connect: what sharing your cloud agent through the repo means
+
+  - The routine's token is stored in the repo (as a hidden baton ref). Anyone who can READ this
+    repo can start your cloud agent, and every run uses YOUR Claude plan's usage.
+  - Your limits still apply to well-behaved baton clients (baton lend: runs per day, pause), but
+    someone determined could call the routine directly with the token.
+  - So only do this on a PRIVATE repo that you share with people you trust. baton refuses
+    public repos and any host it can't confirm is private.
+  - To cut access at any time: click Regenerate on the routine's token at claude.ai/code/routines
+    (the old token stops working), or run `baton cloud disconnect`.
+  - Prefer not to share the token at all? Give it privately to one teammate instead; they run
+    `baton cloud add <your-name> --url <fire url> --token-stdin`, and it stays on their machine.
+"""
+
+
+def connect_cloud(cfg, url, token, auto=True, yes=False):
     """Share your cloud agent with teammates through the private repo: they need to do nothing."""
+    say(CLOUD_TRADEOFF.rstrip())
+    say("")
+    if not yes:
+        if not tty():
+            die("not connected. Re-run with --yes once you've read the above and agree.")
+        if not confirm("  Share your cloud agent on this private repo?", default=False):
+            die("not connected.")
     if not FIRE_URL_RX.match(url or "") and not os.environ.get("BATON_ALLOW_ANY_FIRE_URL"):
         die("that doesn't look like a routine fire URL (https://api.anthropic.com/v1/claude_code/routines/<id>/fire).")
     if not token:
@@ -2604,7 +2626,7 @@ def cmd_cloud(args):
             import getpass
             token = getpass.getpass("routine token (input hidden): ").strip()
         url = args.url or (input("Fire URL: ").strip() if tty() else None)
-        return connect_cloud(cfg, url, token, auto=not args.no_auto)
+        return connect_cloud(cfg, url, token, auto=not args.no_auto, yes=args.yes)
     if args.action == "disconnect":
         return disconnect_cloud(cfg)
     if args.action == "remove":
@@ -4301,10 +4323,15 @@ def cmd_setup(args):
         return 0
     save_config(cfg)
     install_claude(cfg)
+    here = find_git_root(Path(os.getcwd()))
+    if here and remote_url(here, cfg["remote"]) and not private_enough(here, cfg):
+        say("baton ▸ ! %s isn't confirmed private, so baton won't hand off through it. Handoffs carry your"
+            " conversation and code, so baton only uses PRIVATE repos." % here.name)
     say("baton %s ▸ set up as '%s'%s" % (VERSION, cfg["name"],
                                        ", partner '%s'" % cfg["partner"] if cfg.get("partner") else ""))
     say("  ✓ Claude Code statusline, PreCompact + SessionStart hooks, /handoff and /pickup")
     say("  ✓ auto handoff at %s%% of %s" % (cfg["threshold"], ", ".join(cfg["watch"])))
+    say("  · works through a PRIVATE git repo you and your teammate share (baton refuses public ones)")
     if not shutil.which("gh"):
         say("  ! GitHub CLI not found - baton needs it to confirm GitHub repos are private before pushing (brew install gh, then gh auth login)")
 
@@ -4350,7 +4377,9 @@ def setup_continuation(cfg, args):
         say("")
         say("  When %s runs out of Claude usage, should your Claude keep their work going (on your plan, within" % partner)
         say("  limits you can change: half your 5-hour window, a quarter of your week, 3 runs a day)?")
-        say("    1) yes, on this computer (it has to be on)    2) yes, in the cloud (computer can be off)    3) not now")
+        say("    1) yes, on this computer (it has to be on)")
+        say("    2) yes, in the cloud (computer can be off; anyone who can read the private repo could start it)")
+        say("    3) not now")
         ans = input("  choose 1, 2 or 3 [3]: ").strip()
         choice = {"1": "local", "2": "cloud"}.get(ans, "off")
     if not choice or choice == "off":
@@ -4371,7 +4400,10 @@ def setup_continuation(cfg, args):
             say("  ! couldn't start the watcher: %s" % e)
         return
     say("")
-    say("  Cloud agent, about 2 minutes, once:")
+    say("  Cloud agent, about 2 minutes, once. Trade-off: the routine's token is shared through this PRIVATE repo,")
+    say("  so anyone who can read the repo can start it, on your usage. `baton cloud connect` explains before sharing.")
+    say("")
+    say("  Cloud agent setup:")
     say("    1. Open https://claude.ai/code/routines, click New routine, pick the %s repository." % root.name)
     say("    2. Paste the prompt that `baton cloud prompt` prints.")
     say("    3. Add trigger: API. Copy the Fire URL, click Generate token, and copy the token.")
@@ -4465,6 +4497,7 @@ SHORT_GUIDE = """baton: the three things you'll actually use
   /pickup               take over {partner}'s latest handoff: same code, same conversation
   baton chat {partner}       when you're out of credits: watch {partner}'s Claude work on it, and talk to it
 
+Needs: a PRIVATE repo you both can push to (handoffs carry your conversation and code).
 Everything else happens on its own. Every command:  baton guide --all
 """
 
@@ -4641,6 +4674,7 @@ def main(argv=None):
     p.add_argument("--url", help="the routine's Fire URL")
     p.add_argument("--token-stdin", action="store_true", help="read the token from stdin (e.g. pbpaste | ...)")
     p.add_argument("--no-auto", action="store_true", help="don't wake it on automatic 95%% handoffs")
+    p.add_argument("--yes", action="store_true", help="connect: you've read the trade-off and agree")
     p.set_defaults(fn=cmd_cloud)
     p = sub.add_parser("wake", help="wake a teammate's cloud agent to continue your last handoff")
     p.add_argument("name", nargs="?")

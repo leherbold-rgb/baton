@@ -37,6 +37,9 @@ way. If they're asleep, baton can start *their Claude cloud agent* to keep going
 
 ## Quick start: one command each
 
+> **Your shared repo must be private.** A handoff carries your conversation and your uncommitted
+> code. baton refuses to push to a public repo, or to any host it can't confirm is private.
+
 In Claude Code, each of you runs:
 
 ```
@@ -46,7 +49,8 @@ In Claude Code, each of you runs:
 ```
 
 Setup asks one question: when your teammate runs out of usage, should your Claude keep their work
-going (on this computer, in the cloud, or not now)? After that, you use three things:
+going (on this computer, in the cloud, or not now)? If you pick the cloud, read
+[the trade-off](#the-cloud-trade-off) first. After that, you use three things:
 
 | | |
 |---|---|
@@ -201,6 +205,25 @@ you when it hands back.
 "please continue" handoff goes to the teammate's machine if it's online and idle. It goes to their
 cloud agent if the machine is busy or offline and you've registered one (below). It goes nowhere if
 their usage is already near its limit. Never both at once.
+
+## The cloud trade-off
+
+Connecting your cloud agent with `baton cloud connect` (or option 2 in setup) stores the routine's
+token in the shared repo, as a hidden baton ref. In return, your teammate needs zero setup. In
+exchange:
+
+- **Anyone who can read the repo can start your cloud agent, and every run uses your Claude
+  usage.**
+- Your limits (`baton lend`: runs per day, pause) are enforced by baton itself. Someone with the
+  token who calls the routine directly could ignore them.
+- So only connect on a **private** repo shared with people you trust. baton won't share it on a
+  public repo, or on a host it can't confirm is private.
+- To revoke: click **Regenerate** on the routine's token at claude.ai/code/routines (the old one
+  stops working), or run `baton cloud disconnect`.
+- **Don't want the token in the repo?** Give it privately to one teammate instead. They run
+  `baton cloud add <you> --url <fire url> --token-stdin`, and it stays on their machine only.
+
+The watcher on your own computer (option 1) shares no token at all.
 
 ## Cloud agents: keep going while your teammate sleeps
 
@@ -387,7 +410,7 @@ changed files.
 
 ```bash
 python3 tests/test_units.py      # helpers: redaction, path rewriting, iCloud detection
-tests/e2e.sh                     # fake machines, a fake cloud routine, a fake Claude, bare remotes: 237 checks
+tests/e2e.sh                     # fake machines, a fake cloud routine, a fake Claude, bare remotes: 241 checks
 claude plugin validate --strict .   # plugin + marketplace manifests
 ```
 

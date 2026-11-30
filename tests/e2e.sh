@@ -750,14 +750,18 @@ check "but never .env, keys, credentials or node_modules" bash -c '! grep -qE "^
 
 echo "one command per person: setup asks once, the cloud connection travels through the repo"
 short="$(asleo "$BATON" guide)"
-check "the default guide is three things" bash -c 'grep -q "/handoff" <<<"$1" && grep -q "/pickup" <<<"$1" && grep -q "baton chat eli" <<<"$1" && [ "$(wc -l <<<"$1")" -lt 12 ]' _ "$short"
+check "the default guide is three things" bash -c 'grep -q "/handoff" <<<"$1" && grep -q "/pickup" <<<"$1" && grep -q "baton chat eli" <<<"$1" && [ "$(wc -l <<<"$1")" -lt 13 ]' _ "$short"
+check "and says the repo must be private" grep -q "PRIVATE repo" <<<"$short"
 out="$(cd "$B" && PATH="$T/fakeclaude:$PATH" BATON_DRY_SERVICE=1 aseli "$BATON" setup --partner leo --continue local 2>&1)" || { echo "$out"; fail "setup --continue local failed"; }
 check "setup --continue local installs the watcher for leo" bash -c "grep -q -- '--from' '$ELI/Library/LaunchAgents/dev.baton.watch.plist' 2>/dev/null || grep -q -- '--from leo' '$ELI/.config/systemd/user/baton-watch.service' 2>/dev/null"
 check "and remembers the repo" grep -q "app5" "$ELI/.baton/config.json"
 out="$(cd "$B" && aseli "$BATON" setup --partner leo 2>&1 </dev/null)"
 check "without a choice, setup says how to turn it on later" grep -q "baton setup --continue local|cloud" <<<"$out"
 export BATON_ALLOW_ANY_FIRE_URL=1
-out="$(cd "$B" && echo "tok-shared" | aseli "$BATON" cloud connect --url "$FIRE" --token-stdin 2>&1)" || { echo "$out"; fail "cloud connect failed"; }
+out="$(cd "$B" && echo "tok-shared" | aseli "$BATON" cloud connect --url "$FIRE" --token-stdin 2>&1)" && fail "connect without --yes should refuse" || ok "cloud connect won't share without an explicit yes"
+check "and it spells out the trade-off" bash -c 'grep -q "Anyone who can READ this" <<<"$1" && grep -q "PRIVATE repo" <<<"$1" && grep -q "Regenerate" <<<"$1"' _ "$out"
+check "nothing was shared" bash -c "! git --git-dir='$T/r5.git' show-ref --verify --quiet refs/baton/eli/cloud"
+out="$(cd "$B" && echo "tok-shared" | aseli "$BATON" cloud connect --url "$FIRE" --token-stdin --yes 2>&1)" || { echo "$out"; fail "cloud connect failed"; }
 check "cloud connect shares the agent on the repo" git --git-dir="$T/r5.git" show-ref --verify --quiet refs/baton/eli/cloud
 check "leo has nothing registered locally" bash -c "! grep -q tok-shared '$LEO/.baton/secrets.json' 2>/dev/null && ! grep -q '\"wake\"' '$LEO/.baton/config.json'"
 BATON_NOT_BUSY= BATON_FAKE_BUSY="the CPU is busy" W >/dev/null
