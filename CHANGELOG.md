@@ -21,6 +21,9 @@ Any AI, Claude optional: work moves between people and between tools.
   `baton view` opens any handoff as one readable page: brief, diff and conversation.
 - **Format drift is watched.** CI installs the newest Gemini CLI and Codex every Monday and checks
   that they open the sessions baton writes (`tests/compat.sh`).
+- **age 1.4 keys work.** age 1.4 makes post-quantum keys (`age1pq1…`) by default; baton didn't
+  recognise them and quietly left the conversation unencrypted. They're accepted now, and a team
+  mixing new and old keys gets one encrypted copy per key type, since age can't mix them in one file.
 - Handoffs now record their conversation's format. Update both machines: 0.9 can't read a Codex or
   Gemini conversation.
 
