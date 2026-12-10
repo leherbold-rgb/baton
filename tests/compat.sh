@@ -35,7 +35,7 @@ fi
 echo "$v"
 # No offline way to list Codex sessions, so this only reports: a resume that gets as far as the model (and fails on the
 # fake key) loaded the file; "no session"/"not found" means the format moved.
-out="$(cd "$T/proj" && HOME="$T/home" OPENAI_API_KEY=not-a-real-key perl -e 'alarm 120; exec @ARGV' codex exec --skip-git-repo-check resume "$SID" "reply OK" 2>&1)"
+out="$(cd "$T/proj" && HOME="$T/home" CODEX_API_KEY=not-a-real-key OPENAI_API_KEY=not-a-real-key perl -e 'alarm 120; exec @ARGV' codex exec --skip-git-repo-check resume "$SID" "reply OK" 2>&1)"
 echo "$out" | grep -v '^\s*at ' | head -12
 if grep -qiE "no (saved )?session|not found|failed to (load|parse|read)" <<<"$out"; then echo "WARN: codex may not have loaded the session"; fi
 exit $rc
