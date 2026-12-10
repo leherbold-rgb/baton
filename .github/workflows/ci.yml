@@ -44,6 +44,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: npm install -g --no-audit --no-fund @google/gemini-cli @openai/codex
+      - run: npm install -g --no-audit --no-fund --include=optional @google/gemini-cli @openai/codex
+      - run: gemini --version && codex --version
+        continue-on-error: true
       - name: newest Gemini CLI and Codex accept baton's sessions
         run: bash tests/compat.sh
