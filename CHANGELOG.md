@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.10.0
+
+Any AI, Claude optional: work moves between people and between tools.
+
+- **Codex and Gemini CLI conversations travel too.** `baton push --agent codex|gemini` hands off that
+  tool's session (newest for the repo, or `--session <id>`), redacted and encrypted like Claude's.
+- **Conversations are converted for the receiver's tool.** Pick up into Claude Code, Codex or Gemini
+  CLI (`baton pull --into ...`, or set once with `baton connect`): a Codex session resumes as a Claude
+  conversation, a Gemini session comes back to Claude, a Claude session opens in `codex resume` or
+  `gemini --resume`. Same-tool handoffs keep the native file, tool calls included; across tools, tool
+  calls and results come across as text with a note saying where the conversation came from.
+- **`baton connect` and `baton mcp`.** One command wires baton into Codex, Gemini CLI, Cursor,
+  Copilot and Windsurf: an MCP server with `baton_handoff`, `baton_pickup`, `baton_inbox` and
+  `baton_view`, plus a baton skill. Existing settings are kept and backed up; `--remove` undoes it.
+- **Claude Code is optional.** On a computer with only other AI tools, `baton setup` connects them
+  instead of installing Claude hooks, and pickups open in that tool.
+- **No AI needed.** Handoffs from tools that can't write a brief get an automatic one, written from
+  the conversation and labelled as such (`--auto-brief` for Claude when you're out of usage).
+  `baton view` opens any handoff as one readable page: brief, diff and conversation.
+- **Format drift is watched.** CI installs the newest Gemini CLI and Codex every Monday and checks
+  that they open the sessions baton writes (`tests/compat.sh`).
+- Handoffs now record their conversation's format. Update both machines: 0.9 can't read a Codex or
+  Gemini conversation.
+
 ## 0.9.0
 
 Trust: you can see what leaves your machine, and only the recipient can read your conversation.

@@ -24,10 +24,18 @@ GitHub issue for what comes next.
 6. **Relay** ([#6](https://github.com/leherbold-rgb/baton/issues/6)). Route work between people and agents by stage: build → an agent writes and runs tests
    → a person reviews. It uses the accounts, usage and machines people already have.
 
+7. **Any AI, Claude optional** (0.10). Hand off from and pick up into Claude Code, Codex and Gemini
+   CLI with the conversation converted between them; Cursor, Copilot, Windsurf and any MCP client
+   get code and briefs through `baton mcp`. Where this goes next, and why it matters for the
+   business, is in [docs/IDEAS.md](docs/IDEAS.md).
+
 Ideas and pushback are welcome in the issues.
 
 ## Next
 
+- **Any AI:** read Cursor's and Copilot's conversations (they're in local databases, not files),
+  keep tool calls as real tool calls when converting, and a test on a real Codex install for the
+  Codex writer (covered today by format tests and the weekly CI check).
 - **Inbox:** a small web view, and notifications that link straight to `baton inbox pick`.
 - **Format:** an import side (`baton push --from-package`) so other tools can hand work *to* baton
   without the CLI.

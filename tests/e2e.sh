@@ -831,8 +831,9 @@ base="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["code"][
 check "changes.patch applies cleanly on the base commit in a fresh clone" bash -c "cd '$T/applyhere' && git checkout -q '$base' && git apply --binary '$T/pkg/changes.patch' && grep -q 'docs draft' docs.txt"
 
 mkdir -p "$T/fakecodex"; printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > "%s/codex.args"\n' "$T" > "$T/fakecodex/codex"; chmod +x "$T/fakecodex/codex"
-(cd "$A" && PATH="$T/fakecodex:$PATH" asleo "$BATON" pull --from eli --into codex --force >/dev/null 2>&1) || true
-check "pull --into codex starts codex with the briefing" grep -q "BATON_HANDOFF.md" "$T/codex.args"
+out="$(cd "$A" && PATH="$T/fakecodex:$PATH" asleo "$BATON" pull --from eli --into codex --force 2>&1)" || { echo "$out"; fail "pull --into codex failed"; }
+check "pull --into codex resumes the conversation in codex" bash -c "head -1 '$T/codex.args' | grep -qx resume && sed -n 2p '$T/codex.args' | grep -q '$S11'"
+check "as a codex session file, converted from claude code" bash -c "ls '$LEO'/.codex/sessions/*/*/*/rollout-*-'$S11'.jsonl >/dev/null && grep -q 'converted from Claude Code' <<<\"\$1\"" _ "$out"
 check "the briefing lives in .git/info, not the working tree" bash -c "[ -f '$A/.git/info/BATON_HANDOFF.md' ] && ! (cd '$A' && git status --porcelain | grep -q BATON_HANDOFF)"
 
 S12="12121212-0000-0000-0000-000000000012"; mksession "$LEO" "$A_REAL" "$S12"
@@ -920,5 +921,153 @@ for pt in pull:after-stash pull:after-checkout pull:after-import; do
   check "killed at $pt: undo puts eli's branch back" [ "$(cd "$B" && git rev-parse HEAD)" = "$head_before" ]
   check "and eli's uncommitted work" [ "$(cat "$B/mine.txt" 2>/dev/null)" = "eli's own work $pt" ]
 done
+
+echo "any AI: Codex and Gemini conversations, Cursor, the viewer, MCP, connect, setup without Claude"
+gitc init -q --bare "$T/r9.git"
+gitc clone -q "$T/r9.git" "$LEO/work/multi" 2>/dev/null; M="$LEO/work/multi"
+( cd "$M" && echo base > app.py && gitc add -A && gitc commit -qm init && gitc push -q -u origin main 2>/dev/null )
+gitc clone -q "$T/r9.git" "$ELI/code/multi" 2>/dev/null; N="$ELI/code/multi"
+M_REAL="$(cd "$M" && pwd -P)"; N_REAL="$(cd "$N" && pwd -P)"
+( cd "$M" && echo "def upload(): retry()" >> app.py )
+CX="11111111-aaaa-4bbb-8ccc-000000000001"
+FAKE="sk_""live_51HqLyjWDarjtT1zdp7dcXz9ab"
+mkdir -p "$LEO/.codex/sessions/2026/12/10"
+RO="$LEO/.codex/sessions/2026/12/10/rollout-2026-12-10T10-00-00-$CX.jsonl"
+cat > "$RO" <<EOF
+{"timestamp":"2026-12-10T10:00:00.000Z","type":"session_meta","payload":{"id":"$CX","timestamp":"2026-12-10T10:00:00.000Z","cwd":"$M_REAL","originator":"codex_cli_rs","cli_version":"0.99.0","source":"cli","model_provider":"openai"}}
+{"timestamp":"2026-12-10T10:00:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>sandbox</environment_context>"}]}}
+{"timestamp":"2026-12-10T10:00:02.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"add a retry to the uploader in $M_REAL/app.py"}]}}
+{"timestamp":"2026-12-10T10:00:03.000Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{\"command\":[\"pytest\",\"-q\"]}","call_id":"c1"}}
+{"timestamp":"2026-12-10T10:00:04.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"2 passed"}}
+{"timestamp":"2026-12-10T10:00:05.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Added the retry. The config had STRIPE_KEY=$FAKE in it."}]}}
+EOF
+(cd "$M" && asleo "$BATON" init --name leo --partner eli >/dev/null)
+out="$(cd "$M" && asleo "$BATON" push --agent codex --to eli 2>&1)" || { echo "$out"; fail "push --agent codex failed"; }
+echo "$out" | sed 's/^/    /'
+check "a codex conversation is handed off" grep -q "handed off to eli" <<<"$out"
+check "with its secret redacted" bash -c "grep -q '1 secret' <<<\"\$1\" && ! git --git-dir='$T/r9.git' log --all -p | grep -q 51HqLyjWDarjtT1zdp7dcXz9ab" _ "$out"
+meta9() { git --git-dir="$T/r9.git" cat-file blob "refs/baton/$1/session:meta.json"; }
+check "the handoff records codex's format" bash -c "meta9() { git --git-dir='$T/r9.git' cat-file blob refs/baton/leo/session:meta.json; }; meta9 | grep -q '\"format\": \"codex-rollout-jsonl\"'"
+check "and baton wrote a brief without any AI" bash -c "git --git-dir='$T/r9.git' cat-file blob refs/baton/leo/session:HANDOFF.md | grep -q 'Automatic brief' && git --git-dir='$T/r9.git' cat-file blob refs/baton/leo/session:HANDOFF.md | grep -q 'add a retry'"
+
+(cd "$N" && aseli "$BATON" init --name eli --partner leo >/dev/null)
+out="$(cd "$N" && aseli "$BATON" pull --from leo 2>&1)" || { echo "$out"; fail "eli pull of a codex handoff failed"; }
+CT="$ELI/.claude/projects/$(ENC "$N_REAL")/$CX.jsonl"
+check "codex -> claude: eli gets a claude transcript" [ -f "$CT" ]
+check "with the conversation, paths rewritten for eli" grep -q "add a retry to the uploader in $N_REAL/app.py" "$CT"
+check "tool calls and results as text" bash -c "grep -q 'shell: pytest -q' '$CT' && grep -q '2 passed' '$CT'"
+check "and a note saying where it came from" bash -c "grep -q 'handed this conversation over from Codex' '$CT' && grep -q 'converted from Codex' <<<\"\$1\"" _ "$out"
+check "the messages form one chain claude can resume" python3 - "$CT" <<'PY'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+msgs = [r for r in rows if r.get("type") in ("user", "assistant")]
+ok = msgs and msgs[0]["parentUuid"] is None and all(b["parentUuid"] == a["uuid"] for a, b in zip(msgs, msgs[1:]))
+ok = ok and msgs[0]["type"] == "user" and all(a["type"] != b["type"] for a, b in zip(msgs, msgs[1:]))
+sys.exit(0 if ok else 1)
+PY
+check "and the code came with it" grep -q "retry()" "$N/app.py"
+
+out="$(cd "$N" && aseli "$BATON" pull --from leo --into gemini --no-launch --force 2>&1)" || { echo "$out"; fail "pull --into gemini failed"; }
+GH="$(python3 -c 'import hashlib,sys;print(hashlib.sha256(sys.argv[1].encode()).hexdigest())' "$N_REAL")"
+GS="$(ls "$ELI/.gemini/tmp/$GH/chats/"session-*-11111111.jsonl 2>/dev/null | head -1)"
+check "codex -> gemini: a gemini session where gemini looks for this project" [ -n "$GS" ]
+check "that gemini can resume: its id and project, turns starting with the user and alternating" python3 - "$GS" "$CX" "$GH" <<'PY'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+head, msgs = rows[0], rows[1:]
+ok = head["sessionId"] == sys.argv[2] and head["projectHash"] == sys.argv[3]
+ok = ok and msgs[0]["type"] == "user" and all(a["type"] != b["type"] for a, b in zip(msgs, msgs[1:]))
+ok = ok and any("add a retry" in m["content"] for m in msgs)
+sys.exit(0 if ok else 1)
+PY
+check "and says how to resume it" grep -q "gemini --resume $CX" <<<"$out"
+
+out="$(cd "$N" && aseli "$BATON" pull --from leo --into codex --no-launch --force 2>&1)" || { echo "$out"; fail "pull --into codex (native) failed"; }
+EC="$(ls "$ELI"/.codex/sessions/*/*/*/rollout-*-"$CX".jsonl 2>/dev/null | head -1)"
+check "codex -> codex: the rollout itself, tool calls intact, cwd moved to eli's clone" bash -c "[ -n '$EC' ] && grep -q '\"function_call\"' '$EC' && head -1 '$EC' | grep -q '\"cwd\": \"$N_REAL\"\\|\"cwd\":\"$N_REAL\"'"
+check "and how to resume it" grep -q "codex resume $CX" <<<"$out"
+
+# Eli continues in Gemini CLI and hands back
+GX="22222222-bbbb-4ccc-8ddd-000000000002"
+mkdir -p "$ELI/.gemini/tmp/multi/chats"
+printf '%s' "$N_REAL" > "$ELI/.gemini/tmp/multi/.project_root"
+python3 -c 'import json,sys;json.dump({"projects":{sys.argv[1]:"multi"}},open(sys.argv[2],"w"))' "$N_REAL" "$ELI/.gemini/projects.json"
+cat > "$ELI/.gemini/tmp/multi/chats/session-2026-12-10T11-00-22222222.jsonl" <<EOF
+{"sessionId":"$GX","projectHash":"$GH","startTime":"2026-12-10T11:00:00.000Z","lastUpdated":"2026-12-10T11:00:00.000Z"}
+{"id":"g1","timestamp":"2026-12-10T11:00:01.000Z","type":"user","content":[{"text":"now add a test for the retry"}]}
+{"id":"g2","timestamp":"2026-12-10T11:00:02.000Z","type":"gemini","content":"Writing a test.","toolCalls":[{"id":"t1","name":"write_file","args":{"file_path":"$N_REAL/test_app.py"},"status":"success","resultDisplay":"wrote test_app.py"}]}
+{"id":"g3","timestamp":"2026-12-10T11:00:03.000Z","type":"user","content":"actually use a mock clock"}
+{"\$rewindTo":"g3"}
+{"id":"g4","timestamp":"2026-12-10T11:00:04.000Z","type":"user","content":"make it use a fake clock"}
+{"id":"g5","timestamp":"2026-12-10T11:00:05.000Z","type":"gemini","content":"Done: the test uses a fake clock."}
+{"\$set":{"summary":"Retry test","lastUpdated":"2026-12-10T11:00:05.000Z"}}
+EOF
+( cd "$N" && echo "def test_retry(): pass" > test_app.py )
+out="$(cd "$N" && aseli "$BATON" push --agent gemini --to leo --force 2>&1)" || { echo "$out"; fail "push --agent gemini failed"; }
+check "a gemini conversation is handed back" bash -c "grep -q 'handed off to leo' <<<\"\$1\" && grep -q 'Retry test' <<<\"\$1\"" _ "$out"
+out="$(cd "$M" && asleo "$BATON" pull --from eli --force 2>&1)" || { echo "$out"; fail "leo pull of a gemini handoff failed"; }
+LT="$(ls "$LEO/.claude/projects/$(ENC "$M_REAL")/$GX.jsonl" 2>/dev/null)"
+check "gemini -> claude: leo resumes it in claude" bash -c "[ -n '$LT' ] && grep -q 'fake clock' '$LT' && grep -q 'write_file' '$LT'"
+check "without the message eli rewound" bash -c "! grep -q 'mock clock' '$LT'"
+check "and eli's new file came back" [ -f "$M/test_app.py" ]
+
+out="$(cd "$M" && asleo "$BATON" push --agent cursor --to eli 2>&1)" && fail "a cursor handoff without a brief should stop" || true
+check "cursor: baton can't read its conversations, so it asks for a brief" grep -q "needs a brief" <<<"$out"
+out="$(cd "$M" && asleo "$BATON" push --agent cursor --to eli --note "polish the error copy" --force 2>&1)" || { echo "$out"; fail "cursor push with a note failed"; }
+check "and with one, it hands off the code and brief" bash -c "grep -q 'handed off to eli' <<<\"\$1\" && git --git-dir='$T/r9.git' cat-file blob refs/baton/leo/session:meta.json | grep -q '\"agent\": \"cursor\"'" _ "$out"
+
+out="$(cd "$N" && aseli "$BATON" view --from eli --mine --no-open -o "$T/view.html" 2>&1)" || { echo "$out"; fail "view failed"; }
+check "view: one page with the brief, the diff and the conversation, no AI needed" bash -c "grep -q 'fake clock' '$T/view.html' && grep -q \"class='add'\" '$T/view.html' && grep -q 'Automatic brief' '$T/view.html'"
+
+before9="$(git --git-dir="$T/r9.git" rev-parse refs/baton/leo/session)"
+mcp_out="$( (cd "$M" && printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"codex-mcp-client","version":"1"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"baton_handoff\",\"arguments\":{\"cwd\":\"$M_REAL\",\"to\":\"eli\",\"goal\":\"ship the retry\",\"next_steps\":\"1. run the tests\",\"preview\":true}}}" \
+  "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"baton_inbox\",\"arguments\":{\"cwd\":\"$M_REAL\"}}}" \
+  '{"jsonrpc":"2.0","id":5,"method":"no/such/method"}' | asleo "$BATON" mcp) 2>&1)"
+check "mcp: a well-formed server any tool can use" python3 - "$mcp_out" <<'PY'
+import json, sys
+r = {m["id"]: m for m in map(json.loads, sys.argv[1].strip().splitlines())}
+ok = r[1]["result"]["serverInfo"]["name"] == "baton" and r[1]["result"]["protocolVersion"] == "2025-06-18"
+ok = ok and sorted(t["name"] for t in r[2]["result"]["tools"]) == ["baton_handoff", "baton_inbox", "baton_pickup", "baton_view"]
+ok = ok and not r[3]["result"]["isError"] and "Nothing was sent" in r[3]["result"]["content"][0]["text"]
+ok = ok and "codex" in r[3]["result"]["content"][0]["text"].lower() or ok and "conversation" in r[3]["result"]["content"][0]["text"]
+ok = ok and not r[4]["result"]["isError"] and r[5]["error"]["code"] == -32601
+sys.exit(0 if ok else 1)
+PY
+check "and its preview sent nothing" [ "$(git --git-dir="$T/r9.git" rev-parse refs/baton/leo/session)" = "$before9" ]
+mcp_out="$( (cd "$M" && printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"codex-mcp-client","version":"1"}}}' \
+  "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"baton_handoff\",\"arguments\":{\"cwd\":\"$M_REAL\",\"to\":\"eli\",\"goal\":\"ship the retry\",\"next_steps\":\"1. run the tests\",\"preview\":false}}}" | asleo "$BATON" mcp) 2>&1)"
+check "mcp: and sending it hands off, with the brief the agent wrote" bash -c "grep -q 'handed off to eli' <<<\"\$1\" && git --git-dir='$T/r9.git' cat-file blob refs/baton/leo/session:HANDOFF.md | grep -q 'ship the retry'" _ "$mcp_out"
+( cd "$N" && git stash -u -q 2>/dev/null; true )
+mcp_out="$( (cd "$N" && printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"gemini-cli-mcp-client","version":"1"}}}' \
+  "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"baton_pickup\",\"arguments\":{\"cwd\":\"$N_REAL\",\"from\":\"leo\"}}}" | aseli "$BATON" mcp) 2>&1)"
+check "mcp: pickup from gemini restores the work and returns the briefing" python3 - "$mcp_out" <<'PY'
+import json, sys
+r = json.loads(sys.argv[1].strip().splitlines()[-1])["result"]
+t = r["content"][0]["text"]
+sys.exit(0 if not r["isError"] and "ship the retry" in t and "baton handoff from leo" in t and "Gemini CLI" in t else 1)
+PY
+
+SAM="$T/Users/sam"; mkdir -p "$SAM/.codex" "$SAM/.gemini" "$SAM/.cursor"
+printf 'model = "gpt-5"\n\n[mcp_servers.other]\ncommand = "x"\n' > "$SAM/.codex/config.toml"
+echo '{"theme": "dark"}' > "$SAM/.gemini/settings.json"
+assam() { HOME="$SAM" GIT_CONFIG_GLOBAL=/dev/null CLAUDE_CODE_SESSION_ID= PATH="/usr/bin:/bin:$(dirname "$(command -v python3)"):$(dirname "$(command -v git)")" "$@"; }
+out="$(assam "$BATON" connect 2>&1)" || { echo "$out"; fail "connect failed"; }
+check "connect: finds codex, gemini and cursor" bash -c "grep -q 'connected to Codex, Gemini CLI, Cursor' <<<\"\$1\"" _ "$out"
+check "codex gets an MCP server and keeps its own settings" bash -c "grep -q '^\[mcp_servers.baton\]' '$SAM/.codex/config.toml' && grep -q 'model = \"gpt-5\"' '$SAM/.codex/config.toml' && grep -q 'mcp_servers.other' '$SAM/.codex/config.toml'"
+check "gemini too, with its theme left alone" python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));sys.exit(0 if d["theme"]=="dark" and d["mcpServers"]["baton"]["args"]==["mcp"] else 1)' "$SAM/.gemini/settings.json"
+check "and a baton skill in the shared and gemini/cursor skill folders" bash -c "grep -q -- '--agent codex' '$SAM/.agents/skills/baton/SKILL.md' && [ -f '$SAM/.gemini/skills/baton/SKILL.md' ] && [ -f '$SAM/.cursor/skills/baton/SKILL.md' ]"
+check "running it again changes nothing" bash -c "grep -q 'already set' <<<\"\$(HOME='$SAM' '$BATON' connect 2>&1)\" && [ \$(grep -c 'mcp_servers.baton' '$SAM/.codex/config.toml') = 1 ]"
+check "pickups open in codex by default when there's no claude here" bash -c "grep -q '\"agent\": \"codex\"' '$SAM/.baton/config.json'"
+assam "$BATON" connect --remove >/dev/null 2>&1
+check "connect --remove undoes it and keeps everything else" bash -c "! grep -q 'mcp_servers.baton' '$SAM/.codex/config.toml' && grep -q 'mcp_servers.other' '$SAM/.codex/config.toml' && grep -q dark '$SAM/.gemini/settings.json' && ! grep -q baton '$SAM/.gemini/settings.json' && [ ! -e '$SAM/.agents/skills/baton' ]"
+rm -rf "$SAM/.baton"
+out="$(assam "$BATON" setup --name sam --partner leo 2>&1)" || { echo "$out"; fail "setup without claude failed"; }
+check "setup without Claude Code connects the tools you have instead" bash -c "grep -q 'connected Codex, Gemini CLI, Cursor' <<<\"\$1\" && [ ! -e '$SAM/.claude/settings.json' ] && ! grep -q 'Claude Code statusline' <<<\"\$1\"" _ "$out"
 
 printf '\n\033[32mall %d checks passed\033[0m\n' "$pass"

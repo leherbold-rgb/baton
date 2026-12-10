@@ -2,6 +2,8 @@ name: ci
 on:
   push:
   pull_request:
+  schedule:
+    - cron: "17 9 * * 1"   # Mondays: re-check the session formats against the newest Gemini CLI and Codex
 jobs:
   test:
     strategy:
@@ -33,3 +35,15 @@ jobs:
         run: python3 tests/test_units.py && python3 tests/test_redaction.py
       - name: end-to-end
         run: BATON_NO_NOTIFY=1 bash tests/e2e.sh
+  compat:
+    # Gemini CLI and Codex change their session formats without notice; install the newest of each and check that
+    # they still open what baton writes for them.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install -g --no-audit --no-fund @google/gemini-cli @openai/codex
+      - name: newest Gemini CLI and Codex accept baton's sessions
+        run: bash tests/compat.sh

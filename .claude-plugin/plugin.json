@@ -1,7 +1,7 @@
 {
   "name": "baton",
-  "description": "Hand a live Claude Code session (conversation + uncommitted code) to a teammate and back. Auto-handoff at 95% usage, iCloud-proof.",
-  "version": "0.9.0",
+  "description": "Hand AI coding work (the conversation and uncommitted code) to a teammate or their AI, and back. Claude Code, Codex, Gemini CLI, Cursor and any MCP tool.",
+  "version": "0.10.0",
   "author": {
     "name": "Leo Herbold"
   },

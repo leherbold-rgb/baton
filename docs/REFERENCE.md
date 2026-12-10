@@ -204,16 +204,46 @@ with the step's task in their prompt. When a step hands back, baton forwards it 
 and human steps show up in that person's inbox as "your step". When the last step is done, it comes
 back to you.
 
-## Other agents (Codex, Cursor, anything)
+## Any AI tool (Claude Code optional)
 
-baton's handoff package is a documented, provider-neutral format ([FORMAT.md](../FORMAT.md)):
+baton isn't tied to Claude. Work moves between people *and* between tools:
+
+| tool | hand off from it | pick up into it |
+|---|---|---|
+| Claude Code | the conversation, code, brief | the conversation (`claude --resume`) |
+| Codex | the conversation, code, brief | the conversation (`codex resume`) |
+| Gemini CLI | the conversation, code, brief | the conversation (`gemini --resume`) |
+| Cursor, Copilot, Windsurf, OpenCode, Cline, anything with MCP | code and brief | code and a briefing |
+
+A conversation from one tool is converted for the other: Leo's Codex session resumes as a Claude
+Code conversation on Eli's machine, and Eli's Gemini session comes back to Leo the same way. Tool
+calls and their results come across as text, with a note at the top saying where it came from.
 
 ```bash
-baton export --from eli --package ./handoff      # handoff.json + brief + conversation + changes.patch
-baton pull --from eli --into codex               # restore the code and start Codex with the briefing
-baton pull --from eli --into cursor              # ... or cursor-agent; `--into any` prints what to paste
-baton push --agent codex --brief notes.md        # hand back work you did in another tool
+baton connect                                    # wire baton into every AI tool on this computer
+baton push --agent codex                         # hand off your Codex session (newest for this repo)
+baton push --agent cursor --note "..."           # tools baton can't read: code + brief
+baton pull --into gemini                         # continue in Gemini CLI, conversation included
+baton view                                       # read a handoff in the browser, no AI needed
+baton export --from eli --package ./handoff      # the neutral package (FORMAT.md)
 ```
+
+**`baton connect`** finds Codex, Gemini CLI, Cursor, Copilot and Windsurf and gives each one two
+things: baton's **MCP server** (`baton mcp`), with the tools `baton_handoff`, `baton_pickup`,
+`baton_inbox` and `baton_view`, and a **baton skill** with the same steps for tools that read skills
+(`~/.agents/skills`, Gemini's and Cursor's skill folders). Then you ask the tool in plain words: "hand
+this off to Eli", "pick up Leo's work". Existing settings are kept, a backup is written first, and
+`baton connect --remove` takes it all out. On a computer with no Claude Code, `baton setup` does this
+instead of installing Claude hooks, and pickups open in your tool by default.
+
+**No AI needed.** A handoff from a tool that can't write a brief gets an **automatic brief** written
+from the conversation itself (labelled as such); `baton push --auto-brief` does the same for Claude
+when you're out of usage. **`baton view`** turns any handoff into one readable page (the brief, the
+diff and the whole conversation) for a reviewer, a manager or a cofounder who doesn't use an AI.
+
+**Formats change.** Codex and Gemini CLI store sessions in internal formats that change without
+notice, so CI installs the newest of each every week and checks that they still open what baton writes
+(`tests/compat.sh`). If one ever fails, pickups fall back to the briefing, which works in any tool.
 
 ## Share a pickup link
 
@@ -235,7 +265,12 @@ in: `baton invite --github <their-username>`.
 | `baton cloud prompt\|announce\|unannounce` | your cloud agent for teammates' handoffs (no token) |
 | `baton inbox [pick N]` | everything waiting for you, running, done or sent |
 | `baton relay` / `push --relay` | hand work through people and agents in stages |
-| `baton export --package` / `pull --into codex` | hand work to and from other agents |
+| `baton connect [tool ...] [--remove]` | wire baton into Codex, Gemini CLI, Cursor, Copilot, Windsurf (MCP + skill) |
+| `baton push --agent codex\|gemini\|cursor\|...` | hand off from another tool (Codex and Gemini send the conversation) |
+| `baton pull --into claude\|codex\|gemini\|cursor\|any` | continue in that tool, converting the conversation |
+| `baton view [--from X]` | a handoff as one readable page: brief, diff, conversation |
+| `baton mcp` | baton as an MCP server (what `connect` registers) |
+| `baton export --package` | the provider-neutral handoff package |
 | `baton push --share` / `baton invite --github U` | a private pickup link / bring someone in |
 | `baton wake [name] [--note]` | start a teammate's cloud agent on your last handoff |
 | `baton push --wake` | hand off and start it in one go |

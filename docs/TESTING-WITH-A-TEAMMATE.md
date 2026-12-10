@@ -50,7 +50,17 @@ matter most.
 - [ ] A: `baton push --wake`. The receipt says it woke B's cloud agent through the handoff PR. The
       routine run appears at claude.ai/code/routines, and its result comes back as `B-cloud`.
 
-## 5. Report back
+## 5. Another AI (optional)
+
+- [ ] Whoever uses Codex or Gemini CLI: `baton connect`, then restart it.
+- [ ] In that tool, ask it to "hand this off to <the other person>". It should preview first, then send.
+- [ ] The other person: `/pickup` in Claude. Ask "what were we doing?". It answers from the *Codex or
+      Gemini* conversation, with a note at the top saying where it came from.
+- [ ] Hand it back, then `baton pull --into codex` (or `gemini`). The printed `codex resume` /
+      `gemini --resume` command opens the conversation, continued.
+- [ ] `baton view` opens the handoff in your browser: brief, diff and conversation.
+
+## 6. Report back
 
 Open an issue (or tell Leo) with: what you ran, what you expected, what happened, and the output of
 `baton doctor`. Anything under `~/.baton/baton.log` is useful too. It contains no conversation

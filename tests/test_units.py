@@ -323,6 +323,99 @@ class DataSafety(unittest.TestCase):
             self.assertFalse(lk.exists())
 
 
+class AnyAgent(unittest.TestCase):
+    TURNS = [{"role": "user", "text": "add a retry", "tools": [], "ts": None},
+             {"role": "assistant", "text": "Done.", "tools": [{"name": "shell", "input": "pytest -q", "output": "2 passed"}], "ts": None},
+             {"role": "user", "text": "now a test", "tools": [], "ts": None},
+             {"role": "assistant", "text": "Added test_app.py", "tools": [], "ts": None}]
+
+    def test_agent_names_from_clients_and_flags(self):
+        for name, key in (("Claude Code", "claude"), ("claude-code", "claude"), ("codex-mcp-client", "codex"),
+                          ("gemini-cli-mcp-client", "gemini"), ("cursor-vscode", "cursor"), ("GitHub Copilot", "copilot"),
+                          ("Codeium Windsurf", "windsurf"), ("roo-code", "cline")):
+            self.assertEqual(baton.agent_key(name), key, name)
+
+    def round_trip(self, write, fmt):
+        back = baton.read_turns(fmt, write(self.TURNS))
+        self.assertEqual([t["role"] for t in back], [t["role"] for t in self.TURNS])
+        for a, b in zip(self.TURNS, back):
+            self.assertIn(a["text"], b["text"])
+        self.assertIn("pytest -q", back[1]["text"])
+        self.assertIn("2 passed", back[1]["text"])
+
+    def test_every_format_round_trips(self):
+        sid = "33333333-cccc-4ddd-8eee-000000000003"
+        self.round_trip(lambda t: baton.claude_session_text(t, sid, "/w"), "claude-code-jsonl")
+        self.round_trip(lambda t: baton.codex_session_text(t, sid, "/w"), "codex-rollout-jsonl")
+        self.round_trip(lambda t: baton.gemini_session_text(t, sid, "/w"), "gemini-chat-jsonl")
+
+    def test_gemini_rewind_set_and_legacy_json(self):
+        raw = "\n".join(baton.json.dumps(r) for r in (
+            {"sessionId": "s", "projectHash": "h"},
+            {"id": "1", "type": "user", "content": "keep me"}, {"id": "2", "type": "gemini", "content": "ok"},
+            {"id": "3", "type": "user", "content": "drop me"}, {"$rewindTo": "3"},
+            {"$set": {"summary": "T"}}, {"id": "2", "type": "gemini", "content": "ok, edited"}))
+        meta, msgs = baton.gemini_parse(raw)
+        self.assertEqual(meta["summary"], "T")
+        self.assertEqual([m["content"] for m in msgs], ["keep me", "ok, edited"])
+        legacy = baton.json.dumps({"sessionId": "s", "messages": [{"id": "1", "type": "user", "content": [{"text": "hi"}]}]}, indent=2)
+        self.assertEqual(baton.turns_from_gemini(legacy)[0]["text"], "hi")
+
+    def test_codex_skips_injected_context_and_falls_back_to_events(self):
+        rows = [{"type": "session_meta", "payload": {"id": "x", "cwd": "/w"}},
+                {"type": "response_item", "payload": {"type": "message", "role": "user",
+                                                      "content": [{"type": "input_text", "text": "<environment_context>x</environment_context>"}]}},
+                {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "real ask"}]}}]
+        turns = baton.turns_from_codex("\n".join(baton.json.dumps(r) for r in rows))
+        self.assertEqual([t["text"] for t in turns], ["real ask"])
+        old = [{"type": "event_msg", "payload": {"type": "user_message", "message": "hi"}},
+               {"type": "event_msg", "payload": {"type": "agent_message", "message": "hello"}}]
+        self.assertEqual([t["role"] for t in baton.turns_from_codex("\n".join(baton.json.dumps(r) for r in old))], ["user", "assistant"])
+
+    def test_prepared_turns_start_with_the_user_and_say_where_they_came_from(self):
+        out = baton.prepare_turns(self.TURNS[1:], "NOTE")
+        self.assertEqual(out[0]["role"], "user")
+        self.assertTrue(out[0]["text"].startswith("NOTE"))
+        self.assertEqual(self.TURNS[1]["tools"][0]["name"], "shell")     # the input isn't changed
+
+    def test_auto_brief_without_an_ai(self):
+        b = baton.auto_brief(self.TURNS, {"changed": ["app.py"]}, "codex")
+        for part in ("Automatic brief", "in Codex", "add a retry", "now a test", "Added test_app.py", "`app.py`"):
+            self.assertIn(part, b)
+
+    def test_mcp_protocol(self):
+        client = {}
+        r = baton.mcp_handle({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                              "params": {"protocolVersion": "2025-03-26", "clientInfo": {"name": "gemini-cli-mcp-client"}}}, client)
+        self.assertEqual(r["result"]["protocolVersion"], "2025-03-26")
+        self.assertEqual(client["agent"], "gemini")
+        self.assertIsNone(baton.mcp_handle({"jsonrpc": "2.0", "method": "notifications/initialized"}, client))
+        self.assertEqual(len(baton.mcp_handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, client)["result"]["tools"]), 4)
+        self.assertEqual(baton.mcp_handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "rm"}}, client)["error"]["code"], -32602)
+        self.assertEqual(baton.mcp_handle({"jsonrpc": "2.0", "id": 4, "method": "resources/list"}, client)["result"], {"resources": []})
+        brief = baton.mcp_brief({"goal": "G", "next_steps": "1. N", "gotchas": ""})
+        self.assertEqual(brief, "## Goal\n\nG\n\n## Next steps\n\n1. N\n")
+
+    def test_mcp_config_is_merged_and_removed_cleanly(self):
+        with tempfile.TemporaryDirectory() as d:
+            toml = Path(d) / "config.toml"
+            toml.write_text('model = "x"\n\n[mcp_servers.baton]\ncommand = "old"\nargs = ["mcp"]\n\n[mcp_servers.other]\ncommand = "y"\n')
+            baton.write_mcp_config(toml, "toml", "codex", "/bin/baton")
+            text = toml.read_text()
+            self.assertEqual(text.count("[mcp_servers.baton]"), 1)
+            self.assertIn('command = "/bin/baton"', text)
+            self.assertIn("[mcp_servers.other]", text)
+            self.assertFalse(baton.write_mcp_config(toml, "toml", "codex", "/bin/baton"))
+            baton.write_mcp_config(toml, "toml", "codex", "/bin/baton", remove=True)
+            self.assertNotIn("baton", toml.read_text())
+            self.assertIn('model = "x"', toml.read_text())
+            bad = Path(d) / "settings.json"
+            bad.write_text("{not json")
+            with self.assertRaises(baton.BatonError):
+                baton.write_mcp_config(bad, "json", "gemini", "/bin/baton")
+            self.assertEqual(bad.read_text(), "{not json")
+
+
 if __name__ == "__main__":
     sys.argv = [sys.argv[0], "-v"] + sys.argv[1:]
     unittest.main()

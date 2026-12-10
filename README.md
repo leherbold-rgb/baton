@@ -1,10 +1,11 @@
 # baton
 
-**Hand your Claude Code work to a teammate, or to their AI, and get it back. Nothing gets lost.**
+**Hand your AI coding work to a teammate, or to their AI, and get it back. Nothing gets lost.**
 
-You're deep in a Claude Code session and you run out of usage, or have to leave. With baton, your
-teammate continues the **same conversation** with your **uncommitted code** on their own machine.
-Or their Claude keeps it going while you're both away. When it's done, it comes back to you.
+You're deep in a session with Claude Code, Codex or Gemini CLI, and you run out of usage or have to
+leave. With baton, your teammate continues the **same conversation** with your **uncommitted code**
+on their own machine, **in whichever AI they use**. Or their AI keeps it going while you're both
+away. When it's done, it comes back to you.
 
 ```
 you ──/handoff──▶ teammate (same conversation + code)  ──▶ back to you
@@ -27,6 +28,14 @@ In Claude Code, each of you runs:
 Setup asks one question: *when your teammate runs out of usage, should your Claude keep their work
 going?* That's it.
 
+**Using Codex, Gemini CLI or Cursor instead?** From any terminal:
+
+```
+curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh | bash -s -- --partner <name>
+```
+
+That connects every AI tool it finds on your computer.
+
 ## Send work
 
 ```
@@ -46,6 +55,21 @@ runs out. Before anything leaves your machine, baton shows exactly what's being 
 You get your teammate's branch, their uncommitted changes and their conversation, ready for
 `claude --resume`, with paths fixed for your machine. Changed your mind? `baton undo` puts
 everything back.
+
+## Any AI, Claude optional
+
+| you work in | you can hand off | they pick up in |
+|---|---|---|
+| Claude Code, Codex, Gemini CLI | the conversation, code and brief | Claude Code, Codex or Gemini CLI, with the conversation converted |
+| Cursor, Copilot, Windsurf, any MCP tool | the code and brief | any of these, with a briefing |
+
+```
+baton connect          # wire baton into every AI tool on this computer
+```
+
+Then ask your tool in plain words: "hand this off to Eli", "pick up Leo's work". No Claude Code on
+your computer? `baton setup` connects your other tools instead. No AI at all? `baton view` opens a
+handoff as one readable page: the brief, the diff and the whole conversation.
 
 ## Keep work moving
 
@@ -98,7 +122,8 @@ you're using Claude yourself, or while your computer is busy.
 ## Learn more
 
 - [Reference](docs/REFERENCE.md): every command and how it all works
-- [Handoff format](FORMAT.md): use baton with Codex, Cursor or any other agent
+- [Handoff format](FORMAT.md): the provider-neutral package, and the session formats baton converts
+- [Ideas](docs/IDEAS.md): where baton could go, and how it gets better as more people use it
 - [Demo script](docs/DEMO.md) · [Testing with a teammate](docs/TESTING-WITH-A-TEAMMATE.md)
 - [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 

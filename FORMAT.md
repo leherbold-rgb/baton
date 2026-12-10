@@ -13,6 +13,15 @@ handoff/
   transcript.jsonl    optional: the original agent transcript, if the source tool has one
 ```
 
+`transcript.format` names the source tool's own format. baton reads and writes three, and converts
+between them through a neutral list of turns (role, text, tool calls with input and output):
+
+| format | tool | where it lives |
+|---|---|---|
+| `claude-code-jsonl` | Claude Code | `~/.claude/projects/<encoded path>/<id>.jsonl` |
+| `codex-rollout-jsonl` | Codex | `~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl` |
+| `gemini-chat-jsonl` | Gemini CLI | `~/.gemini/tmp/<project>/chats/session-<time>-<id8>.jsonl` |
+
 ## handoff.json
 
 ```json
@@ -66,9 +75,11 @@ Rules:
 
 ## Using a package in other tools
 
-- **baton:** `baton pull --into codex|cursor|any` restores the code and starts the tool, with the
-  briefing as its first prompt.
+- **baton:** `baton pull --into codex|gemini` restores the code and the conversation itself, in that
+  tool's format; `--into cursor|copilot|opencode|any` restores the code and starts the tool with the
+  briefing as its first prompt. Any MCP client can do the same through `baton mcp`.
 - **Any agent:** give it `conversation.md` and run `git apply --binary changes.patch` on the base
   commit.
-- **Handing back from another tool:** `baton push --agent <tool> --brief notes.md` (code plus
-  brief; there's no Claude transcript).
+- **Handing back from another tool:** `baton push --agent codex|gemini` sends that tool's
+  conversation too; for other tools, `baton push --agent <tool> --brief notes.md` sends the code and
+  brief.
