@@ -1078,7 +1078,8 @@ def check_visibility(root, cfg):
 
 # --------------------------------------------------------------------------- bundle
 
-AGE_PUB_RX = re.compile(r"^age1[0-9a-z]{58}$")
+# Classic X25519 keys, and the post-quantum hybrid keys age-keygen makes by default since age 1.4.
+AGE_PUB_RX = re.compile(r"^(?:age1[0-9a-z]{58}|age1pq1[0-9a-z]{1000,4000})$")
 
 
 def age_key_file():
@@ -1137,6 +1138,27 @@ def age_encrypt(data, recipients):
     return p.stdout
 
 
+def age_encrypt_blobs(name, data, recipients):
+    """{blob name: ciphertext}. age won't put post-quantum and classic recipients in one file (it would be only as
+    strong as the classic key), so a mixed team gets one copy for each kind: <name>.age and <name>.pq.age."""
+    groups = [("", [r for r in recipients if not r.startswith("age1pq1")]),
+              (".pq", [r for r in recipients if r.startswith("age1pq1")])]
+    return dict(("%s%s.age" % (name, suffix), age_encrypt(data, rs)) for suffix, rs in groups if rs)
+
+
+def age_blob(store, ref, name):
+    """Decrypt whichever copy of <name> (classic or post-quantum) your key opens; None if none does."""
+    gd = "--git-dir=%s" % store
+    found = False
+    for blob in (name + ".age", name + ".pq.age"):
+        if git_ok(gd, "cat-file", "-e", ref + ":" + blob):
+            found = True
+            d = age_decrypt(git_bytes(gd, "cat-file", "blob", ref + ":" + blob))
+            if d:
+                return True, d
+    return found, None
+
+
 def age_decrypt(data):
     if not age_key_file().exists() or not shutil.which("age"):
         return None
@@ -1152,8 +1174,8 @@ def session_text(store, ref):
     gd = "--git-dir=%s" % store
     if git_ok(gd, "cat-file", "-e", ref + ":session.jsonl"):
         return git_bytes(gd, "cat-file", "blob", ref + ":session.jsonl").decode("utf-8", "replace")
-    if git_ok(gd, "cat-file", "-e", ref + ":session.jsonl.age"):
-        d = age_decrypt(git_bytes(gd, "cat-file", "blob", ref + ":session.jsonl.age"))
+    found, d = age_blob(store, ref, "session.jsonl")
+    if found:
         try:
             return gzip.decompress(d).decode("utf-8", "replace") if d else None
         except OSError:
@@ -1172,8 +1194,8 @@ def session_extras(store, ref):
                 info, rel = entry.split("\t", 1)
                 out[rel] = git_bytes(gd, "cat-file", "blob", info.split()[2])
         return out
-    if git_ok(gd, "cat-file", "-e", ref + ":extras.tar.age"):
-        d = age_decrypt(git_bytes(gd, "cat-file", "blob", ref + ":extras.tar.age"))
+    found, d = age_blob(store, ref, "extras.tar")
+    if found:
         return read_tar(d) if d else None
     if git_ok(gd, "cat-file", "-e", ref + ":session-extra.tar.gz"):
         return read_tar(git_bytes(gd, "cat-file", "blob", ref + ":session-extra.tar.gz"))
@@ -1924,9 +1946,9 @@ def cmd_push(args, push=True):
                 parent, length, prev_bytes = chain_parent(store, sid)
                 blobs = {"meta.json": meta_bytes}
                 if transcript and enc_keys:                 # only the people it's for can read the conversation
-                    blobs["session.jsonl.age"] = age_encrypt(gzip.compress(raw.encode("utf-8"), mtime=0), enc_keys)
+                    blobs.update(age_encrypt_blobs("session.jsonl", gzip.compress(raw.encode("utf-8"), mtime=0), enc_keys))
                     if extras:
-                        blobs["extras.tar.age"] = age_encrypt(local_files("", extras, None)["session-extra.tar.gz"], enc_keys)
+                        blobs.update(age_encrypt_blobs("extras.tar", local_files("", extras, None)["session-extra.tar.gz"], enc_keys))
                 elif transcript:
                     blobs["session.jsonl"] = raw.encode("utf-8")
                     for rel, data in extras.items():

@@ -416,6 +416,33 @@ class AnyAgent(unittest.TestCase):
             self.assertEqual(bad.read_text(), "{not json")
 
 
+class PostQuantumKeys(unittest.TestCase):
+    """age 1.4 makes post-quantum keys by default, and won't mix them with classic keys in one file."""
+
+    def keys(self, d):
+        out = {}
+        for kind, flags in (("classic", []), ("pq", ["-pq"])):
+            f = Path(d) / kind
+            p = baton.subprocess.run(["age-keygen"] + flags + ["-o", str(f)], capture_output=True)
+            if p.returncode:
+                self.skipTest("this age can't make %s keys" % kind)
+            out[kind] = (f, baton.subprocess.run(["age-keygen", "-y", str(f)], capture_output=True, text=True).stdout.strip())
+        return out
+
+    @unittest.skipUnless(baton.shutil.which("age-keygen"), "needs age")
+    def test_both_kinds_of_key_are_accepted_and_a_mixed_team_can_each_read_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            k = self.keys(d)
+            for _, pub in k.values():
+                self.assertTrue(baton.AGE_PUB_RX.match(pub), pub[:20])
+            blobs = baton.age_encrypt_blobs("session.jsonl", b"the launch codes", [k["classic"][1], k["pq"][1]])
+            self.assertEqual(sorted(blobs), ["session.jsonl.age", "session.jsonl.pq.age"])
+            for kind, blob in (("classic", "session.jsonl.age"), ("pq", "session.jsonl.pq.age")):
+                with mock.patch.object(baton, "age_key_file", return_value=k[kind][0]):
+                    self.assertEqual(baton.age_decrypt(blobs[blob]), b"the launch codes")
+            self.assertEqual(list(baton.age_encrypt_blobs("x", b"y", [k["pq"][1]])), ["x.pq.age"])
+
+
 if __name__ == "__main__":
     sys.argv = [sys.argv[0], "-v"] + sys.argv[1:]
     unittest.main()
