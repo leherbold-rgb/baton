@@ -877,8 +877,8 @@ S13="13131313-0000-0000-0000-000000000013"; mksession "$LEO" "$A_REAL" "$S13"
 echo '{"type":"user","cwd":"'"$A_REAL"'","uuid":"leo-s13-1","message":{"role":"user","content":"the launch codes are purple-otter-42"}}' >> "$LEO/.claude/projects/$(ENC "$A_REAL")/$S13.jsonl"
 out="$(cd "$A" && asleo "$BATON" push --session "$S13" --to eli --note "encrypted one" --force 2>&1)" || { echo "$out"; fail "encrypted push failed"; }
 check "the receipt says only leo and eli can read it" grep -q "only leo and eli can read the conversation" <<<"$out"
-check "the remote holds only ciphertext" bash -c "git --git-dir='$T/r5.git' cat-file -e refs/baton/leo/session:session.jsonl.age && ! git --git-dir='$T/r5.git' cat-file -e refs/baton/leo/session:session.jsonl 2>/dev/null"
-check "the conversation's words are nowhere in the repo" bash -c "! git --git-dir='$T/r5.git' log --all -p 2>/dev/null | grep -q purple-otter-42 && ! git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:session.jsonl.age | grep -q purple-otter"
+check "the remote holds only ciphertext" bash -c "{ git --git-dir='$T/r5.git' cat-file -e refs/baton/leo/session:session.jsonl.age 2>/dev/null || git --git-dir='$T/r5.git' cat-file -e refs/baton/leo/session:session.jsonl.pq.age; } && ! git --git-dir='$T/r5.git' cat-file -e refs/baton/leo/session:session.jsonl 2>/dev/null"
+check "the conversation's words are nowhere in the repo" bash -c "! git --git-dir='$T/r5.git' log --all -p 2>/dev/null | grep -q purple-otter-42 && ! git --git-dir='$T/r5.git' ls-tree -r --name-only refs/baton/leo/session | grep '\.age$' | while read b; do git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:\$b; done | grep -q purple-otter"
 (cd "$B" && aseli "$BATON" pull --from leo --force >/dev/null 2>&1) || fail "eli pull (encrypted) failed"
 check "eli can read it" grep -q "purple-otter-42" "$ELI/.claude/projects/$(ENC "$B_REAL")/$S13.jsonl"
 MAL="$T/Users/mallory"; mkdir -p "$MAL"; gitc clone -q "$T/r5.git" "$MAL/app5" 2>/dev/null
