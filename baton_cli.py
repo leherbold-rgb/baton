@@ -152,6 +152,11 @@ SECRET_PATTERNS = [(name, re.compile(p)) for name, p in (
 REDACTED = "[REDACTED-by-baton]"
 MACHINE = hashlib.sha1(os.uname().nodename.encode("utf-8", "replace")).hexdigest()[:10]
 
+
+def key_machine():
+    """Which machine an encryption key belongs to: this computer and this baton home (two accounts = two machines)."""
+    return hashlib.sha1(("%s|%s" % (os.uname().nodename, BATON_HOME)).encode("utf-8", "replace")).hexdigest()[:10]
+
 # Secrets whose *value* sits after a recognisable prefix: keep the prefix, scrub the value.
 _ENV_VALUE_SKIP = re.compile(r"^(?:process\.env|os\.environ|os\.getenv|import\.meta|env\(|getenv|\$|<|\{|%|None|null|true|false|undefined|string|str|your[_-])", re.I)
 
@@ -1111,26 +1116,77 @@ def known_keys_file():
     return BATON_HOME / "known-keys.json"
 
 
-def teammate_key(store, metas, who):
-    """A teammate's published key, pinned the first time we see it (like SSH). (key, None) or (None, why)."""
-    pub = (read_policy(store, who) or {}).get("age")
-    if not pub and who in (metas or {}):
-        pub = metas[who][1].get("age")
-    if not isinstance(pub, str) or not AGE_PUB_RX.match(pub):
-        return None, "%s hasn't published an encryption key yet (they need baton 0.9 and age)" % who
+def load_known_keys():
+    """Pinned keys, {person: {machine: key}}. Older baton stored one key per person; that becomes machine "legacy"."""
     try:
         known = json.loads(known_keys_file().read_text())
     except (OSError, ValueError):
-        known = {}
+        return {}
+    if not isinstance(known, dict):
+        return {}
+    return {who: ({"legacy": v} if isinstance(v, str) else {str(m): k for m, k in v.items() if isinstance(k, str)})
+            for who, v in known.items() if isinstance(v, (str, dict))}
+
+
+def save_known_keys(known):
+    known_keys_file().parent.mkdir(parents=True, exist_ok=True)
+    known_keys_file().write_text(json.dumps(known, indent=2))
+
+
+def published_keys(store, metas, who):
+    """Every encryption key a person publishes, one per machine: {machine: (key, label)}."""
+    pol = read_policy(store, who) or {}
+    out = {}
+    for m, v in (pol.get("machines") or {}).items():
+        pub = v.get("age") if isinstance(v, dict) else None
+        if isinstance(pub, str) and AGE_PUB_RX.match(pub):
+            out[str(m)] = (pub, str(v.get("label") or m)[:40])
+    if not out:     # baton 0.9/0.10: one key per person
+        pub = pol.get("age")
+        if not pub and who in (metas or {}):
+            pub = metas[who][1].get("age")
+        if isinstance(pub, str) and AGE_PUB_RX.match(pub):
+            out["legacy"] = (pub, "their machine")
+    return out
+
+
+def teammate_keys(store, metas, who, first_sight=True, skip=None):
+    """A person's trusted keys, pinned the first time we see them (like SSH).
+
+    Returns (keys, new, why): keys we trust; labels of machines that published a key we haven't trusted yet;
+    and why there are no keys at all (or a key CHANGED, which blocks). A key that changed on a machine we know
+    is refused; a new machine needs `baton keys trust <who>`. With first_sight=False nothing is pinned on sight.
+    """
+    pubs = {m: v for m, v in published_keys(store, metas, who).items() if v[0] != skip}
+    if not pubs and skip:
+        return [], [], None
+    if not pubs:
+        return [], [], "%s hasn't published an encryption key yet (they need baton 0.9 and age)" % who
+    known = load_known_keys()
     pinned = known.get(who)
-    if pinned and pinned != pub:
-        return None, ("%s's encryption key CHANGED since you first saw it. If they reinstalled, run "
-                      "`baton keys trust %s`; if not, someone may be impersonating them" % (who, who))
-    if not pinned:
-        known[who] = pub
-        known_keys_file().parent.mkdir(parents=True, exist_ok=True)
-        known_keys_file().write_text(json.dumps(known, indent=2))
-    return pub, None
+    if pinned is None:
+        if not first_sight:
+            return [], [label for _, (_, label) in sorted(pubs.items())], None
+        known[who] = {m: pub for m, (pub, _) in pubs.items()}
+        save_known_keys(known)
+        return [pub for _, (pub, _) in sorted(pubs.items())], [], None
+    keys, new = [], []
+    for m, (pub, label) in sorted(pubs.items()):
+        if pub in pinned.values():
+            keys.append(pub)
+        elif m in pinned:
+            return [], [], ("%s's encryption key CHANGED on %s since you first saw it. If they reinstalled, run "
+                            "`baton keys trust %s`; if not, someone may be impersonating them" % (who, label, who))
+        else:
+            new.append(label)
+    return keys, new, (None if keys else "%s has a NEW machine (%s) you haven't trusted yet. If that's them, run "
+                       "`baton keys trust %s`" % (who, ", ".join(new), who))
+
+
+def teammate_key(store, metas, who):
+    """Compatibility: one trusted key for a person, or (None, why)."""
+    keys, _, why = teammate_keys(store, metas, who)
+    return (keys[0], None) if keys else (None, why)
 
 
 def age_encrypt(data, recipients):
@@ -1221,16 +1277,28 @@ def plan_encryption(root, cfg, to):
         store, metas = fetch_sessions(root, cfg)
     except BatonError as e:
         return None, "couldn't read teammates' keys (%s)" % str(e).splitlines()[0]
-    keys, names, why = [mine], [base_name(cfg["name"])], None
-    targets = [base_name(to)] if to else sorted(set(base_name(w) for w in metas) - {base_name(cfg["name"])})
+    me = base_name(cfg["name"])
+    keys, names, why = [mine], [me], None
+    # Your other machines: only the ones you've trusted here (`baton keys trust <you>`), never on first sight.
+    own, own_new, _ = teammate_keys(store, metas, me, first_sight=False, skip=mine)
+    keys += own
+    if own_new:
+        say("baton ▸ your other machine (%s) published a key. To let it read your handoffs, run here: "
+            "baton keys trust %s" % (", ".join(own_new), me), err=True)
+    targets = [base_name(to)] if to else sorted(set(base_name(w) for w in metas) - {me})
     for who in targets:
-        pub, err = teammate_key(store, metas, who)
-        if pub:
-            keys.append(pub)
+        if who == me:
+            continue
+        got, new, err = teammate_keys(store, metas, who)
+        if got:
+            keys += got
             names.append(who)
+            if new:
+                say("baton ▸ %s has a new machine (%s) that won't be able to read this until you run: "
+                    "baton keys trust %s" % (who, ", ".join(new), who), err=True)
         elif to:
             why = err
-    if why or len(names) < 2:
+    if why or (len(names) < 2 and not (to and base_name(to) == me and len(keys) > 1)):
         return None, why or "no teammate has published an encryption key yet"
     return keys, names
 
@@ -1245,25 +1313,22 @@ def cmd_keys(args):
             die("run inside the shared repo.")
         store, metas = fetch_sessions(root, cfg)
         who = slug(args.name)
-        pub = (read_policy(store, who) or {}).get("age") or (metas.get(who, (None, {}))[1].get("age"))
-        if not isinstance(pub, str) or not AGE_PUB_RX.match(pub):
-            die("%s hasn't published a key." % who)
-        try:
-            known = json.loads(known_keys_file().read_text())
-        except (OSError, ValueError):
-            known = {}
-        known[who] = pub
-        known_keys_file().write_text(json.dumps(known, indent=2))
-        say("baton ▸ now trusting %s's key %s…%s" % (who, pub[:10], pub[-6:]))
+        pubs = published_keys(store, metas, who)
+        if who == base_name(cfg["name"]):
+            pubs = {m: v for m, v in pubs.items() if v[0] != my_age_key()}
+        if not pubs:
+            die("%s hasn't published a key%s." % (who, " from another machine" if who == base_name(cfg["name"]) else ""))
+        known = load_known_keys()
+        known[who] = {m: pub for m, (pub, _) in pubs.items()}
+        save_known_keys(known)
+        for m, (pub, label) in sorted(pubs.items()):
+            say("baton ▸ now trusting %s's key on %s: %s…%s" % (who, label, pub[:10], pub[-6:]))
         return 0
     mine = my_age_key()
     say("your key:   %s" % (mine or "none (install age: brew install age)"))
-    try:
-        known = json.loads(known_keys_file().read_text())
-    except (OSError, ValueError):
-        known = {}
-    for who, pub in sorted(known.items()):
-        say("trusted:    %-10s %s…%s" % (who, pub[:10], pub[-6:]))
+    for who, machines in sorted(load_known_keys().items()):
+        for m, pub in sorted(machines.items()):
+            say("trusted:    %-10s %s…%s%s" % (who, pub[:10], pub[-6:], "" if m == "legacy" else "  (machine %s)" % m[:6]))
     say("encryption: %s" % cfg.get("encrypt", "auto"))
     return 0
 
@@ -1924,7 +1989,8 @@ def cmd_push(args, push=True):
         enc_keys, enc_info = (None, None)
         if push and root and transcript:
             enc_keys, enc_info = plan_encryption(root, cfg, to)
-            if not enc_keys and (cfg.get("encrypt") == "required" or "CHANGED" in (enc_info or "")):
+            if not enc_keys and (cfg.get("encrypt") == "required" or "CHANGED" in (enc_info or "")
+                                 or "NEW machine" in (enc_info or "")):
                 die("not sent: encryption is required and %s.\n  The conversation is backed up: %s" % (enc_info, local))
             meta["encrypted"] = {"to": enc_info, "format": "age/v1"} if enc_keys else None
             meta_bytes = (json.dumps(meta, indent=2) + "\n").encode("utf-8")
@@ -4116,9 +4182,18 @@ def publish_policy(root, cfg):
     policy = {"name": cfg["name"], "ts": time.time(), "paused": bool(cfg.get("lend_paused")),
               "lend": cfg.get("lend") or {}, "default": cfg.get("lend_default") or {},
               "cloud_pr": bool(cfg.get("cloud_pr_from")), "cloud_pr_from": cfg.get("cloud_pr_from") or [],
-              "age": my_age_key()}
+              "age": my_age_key(), "machine": key_machine()}
     try:
         store = store_for(root)
+        try:    # keep the keys your other machines published; add or refresh this one's
+            fetch_sessions(root, cfg)
+            prev = (read_policy(store, cfg["name"]) or {}).get("machines")
+        except BatonError:
+            prev = None
+        machines = {m: v for m, v in (prev or {}).items() if isinstance(v, dict) and m != key_machine()}
+        if policy["age"]:
+            machines[key_machine()] = {"age": policy["age"], "label": os.uname().nodename[:40]}
+        policy["machines"] = machines
         commit = write_bundle_commit(store, root, {"policy.json": json.dumps(policy).encode()}, "baton policy")
         sgit(store, "push", "-q", "--no-verify", store_remote(store, root, cfg),
              "+%s:refs/baton/%s/policy" % (commit, cfg["name"]), timeout=NET_TIMEOUT, env=net_env(root))
