@@ -56,6 +56,10 @@ You get your teammate's branch, their uncommitted changes and their conversation
 `claude --resume`, with paths fixed for your machine. Changed your mind? `baton undo` puts
 everything back.
 
+Every pickup also says what baton checked for itself, so you don't have to take the note on trust:
+the last test run in the conversation (passed, failed, or edited since) and any changed file the
+brief doesn't mention.
+
 ## Any AI, Claude optional
 
 | you work in | you can hand off | they pick up in |

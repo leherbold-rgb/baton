@@ -945,6 +945,8 @@ EOF
 out="$(cd "$M" && asleo "$BATON" push --agent codex --to eli 2>&1)" || { echo "$out"; fail "push --agent codex failed"; }
 echo "$out" | sed 's/^/    /'
 check "a codex conversation is handed off" grep -q "handed off to eli" <<<"$out"
+(cd "$M" && asleo "$BATON" export --mine -o "$T/cx-brief.md" >/dev/null 2>&1)
+check "the handoff says what baton checked: the last test run" bash -c "grep -q '## Checked by baton' '$T/cx-brief.md' && grep -q 'pytest -q\` - passed' '$T/cx-brief.md'"
 check "with its secret redacted" bash -c "grep -q '1 secret' <<<\"\$1\" && ! git --git-dir='$T/r9.git' log --all -p | grep -q 51HqLyjWDarjtT1zdp7dcXz9ab" _ "$out"
 meta9() { git --git-dir="$T/r9.git" cat-file blob "refs/baton/$1/session:meta.json"; }
 check "the handoff records codex's format" bash -c "meta9() { git --git-dir='$T/r9.git' cat-file blob refs/baton/leo/session:meta.json; }; meta9 | grep -q '\"format\": \"codex-rollout-jsonl\"'"

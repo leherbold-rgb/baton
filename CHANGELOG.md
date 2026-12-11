@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Checked by baton.** A handoff note says what the sender's AI believes it did; baton now adds
+  what it can check for itself: the last test run in the conversation (the command, whether it
+  passed or failed, and whether code was edited after it) and any changed file the brief never
+  mentions. It's in `baton pull`, the briefing, `baton view` and the pickup link. Works for Claude
+  Code, Codex and Gemini CLI conversations.
+- Long tool output in converted conversations keeps its end as well as its start, so a test
+  run's verdict survives.
+
 ## 0.10.0
 
 Any AI, Claude optional: work moves between people and between tools.

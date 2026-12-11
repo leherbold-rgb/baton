@@ -443,6 +443,42 @@ class PostQuantumKeys(unittest.TestCase):
             self.assertEqual(list(baton.age_encrypt_blobs("x", b"y", [k["pq"][1]])), ["x.pq.age"])
 
 
+class HandoffChecks(unittest.TestCase):
+    """baton checks what it can for itself: the last test run, and changed files the brief never mentions."""
+
+    def turns(self, *tools):
+        return [{"role": "user", "text": "fix it", "tools": []},
+                {"role": "assistant", "text": "", "tools": [{"name": n, "input": i, "output": o} for n, i, o in tools]}]
+
+    def test_a_failing_test_run_then_an_edit(self):
+        c = baton.handoff_checks("Fixed the scheduler in a.py", ["a.py", "b.py"], self.turns(
+            ("Bash", "pytest -q", "1 failed, 4 passed in 0.2s"), ("Edit", "a.py", "")))
+        self.assertEqual(c["test"], {"cmd": "pytest -q", "result": "failed", "edited_after": True})
+        self.assertEqual(c["unmentioned"], ["b.py"])
+        lines = baton.checks_lines(c)
+        self.assertIn("failed; code was edited after it", lines[0])
+        self.assertIn("`b.py`", lines[1])
+
+    def test_passing_runs_and_other_tools(self):
+        for cmd, out in (("npm test", "Tests: 12 passed"), ("go test ./...", "ok  example.com/x 0.1s"),
+                         ("bash tests/e2e.sh", "all 300 checks passed ✓"), ("cargo test", "test result: ok. 3 passed")):
+            c = baton.handoff_checks(None, [], self.turns(("shell", cmd, out)))
+            self.assertEqual(c["test"]["result"], "passed", cmd)
+        self.assertIsNone(baton.handoff_checks("x", [], self.turns(("Bash", "ls -la", "")))["test"])
+        self.assertIn("No test run", baton.checks_lines({"test": None})[0])
+        self.assertEqual(baton.test_verdict("0 failed, 3 passed"), "passed")
+
+    def test_a_senders_checks_are_cleaned_and_bounded(self):
+        bad = {"test": {"cmd": "pytest\x1b[2J", "result": "rm -rf", "edited_after": "yes"}, "unmentioned": ["a.py", 5]}
+        self.assertEqual(baton.safe_checks(bad), {"unmentioned": ["a.py"], "test": {"cmd": "pytest[2J", "result": "unknown", "edited_after": True}})
+        self.assertIsNone(baton.safe_checks("nope"))
+
+    def test_long_tool_output_keeps_its_last_lines(self):
+        s = baton._clip_ends("x" * 5000 + " 3 failed", 2000)
+        self.assertTrue(s.endswith("3 failed"))
+        self.assertLess(len(s), 2100)
+
+
 if __name__ == "__main__":
     sys.argv = [sys.argv[0], "-v"] + sys.argv[1:]
     unittest.main()
