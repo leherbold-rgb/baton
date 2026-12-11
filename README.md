@@ -56,6 +56,9 @@ You get your teammate's branch, their uncommitted changes and their conversation
 `claude --resume`, with paths fixed for your machine. Changed your mind? `baton undo` puts
 everything back.
 
+Switching computers yourself? Hand off on one, run `baton pull --mine` on the other. Each machine
+keeps its own key; confirm the other one once with `baton keys trust <you>`.
+
 Every pickup also says what baton checked for itself, so you don't have to take the note on trust:
 the last test run in the conversation (passed, failed, or edited since) and any changed file the
 brief doesn't mention.
@@ -102,7 +105,9 @@ you're using Claude yourself, or while your computer is busy.
 ## Security and privacy, honestly
 
 - **Conversations are encrypted to the people you hand off to.** Repo access alone isn't enough
-  to read them. baton creates a key for each person; a teammate's key is pinned the first time
+  to read them. Encryption is post-quantum (age's ML-KEM-768 + X25519 hybrid) when age 1.3 or newer
+  is installed, so a recording of the repo today can't be decrypted by a future quantum computer;
+  older age falls back to classic X25519. baton creates a key for each person; a teammate's key is pinned the first time
   baton sees it, and baton refuses to send if it ever changes unexpectedly. This needs
   [age](https://age-encryption.org) (`brew install age`). Without it, baton tells you clearly that
   the conversation is readable by anyone with repo access.
