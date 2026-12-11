@@ -21,6 +21,11 @@
   registry.
 - Webhook messages (Slack, Discord) now include the one-line install for teammates who don't have
   baton yet.
+- **Post-quantum, honestly.** The receipt and `--preview` now say whether the conversation is
+  post-quantum or classic, and whose older key made it classic. `baton keys upgrade` swaps a
+  classic key for a post-quantum one and keeps the old key so earlier handoffs still open.
+  `baton init --encrypt pq-only` never sends a classic copy: classic-only recipients are left out,
+  and a push you aim at one stops with the fix. `baton keys` marks each key post-quantum or classic.
 
 ## 0.10.0
 

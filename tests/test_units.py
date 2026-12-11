@@ -483,6 +483,79 @@ class PostQuantumKeys(unittest.TestCase):
                 self.assertTrue(baton.my_age_key().startswith("age1pq1"))
 
 
+class PostQuantumUpgrade(unittest.TestCase):
+    """baton keys upgrade, the honest receipt, and the pq-only mode."""
+    PQ, PQ2, OLD = "age1pq1" + "q" * 1500, "age1pq1" + "p" * 1500, "age1" + "z" * 58
+
+    def plan(self, mode, keys, to=None, mine=None):
+        def fake_keys(store, metas, who, first_sight=True, skip=None):
+            return (list(keys.get(who, [])), [], None if keys.get(who) else "%s hasn't published" % who)
+        with mock.patch.object(baton, "my_age_key", return_value=mine or self.PQ), \
+                mock.patch.object(baton.shutil, "which", return_value="/bin/age"), \
+                mock.patch.object(baton, "fetch_sessions", return_value=(None, {w: None for w in keys})), \
+                mock.patch.object(baton, "teammate_keys", side_effect=fake_keys), \
+                mock.patch.object(baton, "say"):
+            return baton.plan_encryption(None, {"name": "leo", "encrypt": mode}, to)
+
+    def test_all_post_quantum_says_so(self):
+        keys, names, classic = self.plan("auto", {"eli": [self.PQ2]})
+        self.assertEqual((names, classic), (["leo", "eli"], []))
+        self.assertEqual(baton.enc_strength(names, classic, "leo"), "post-quantum")
+
+    def test_a_classic_teammate_is_named_on_the_receipt(self):
+        keys, names, classic = self.plan("auto", {"eli": [self.OLD]})
+        self.assertEqual(classic, ["eli"])
+        self.assertIn(self.OLD, keys)
+        note = baton.enc_strength(names, classic, "leo")
+        self.assertTrue(note.startswith("classic, not post-quantum: eli's key is older"), note)
+        self.assertIn("your key", baton.enc_strength(["leo", "eli"], ["leo"], "leo"))
+
+    def test_pq_only_leaves_classic_teammates_out(self):
+        keys, names, classic = self.plan("pq-only", {"eli": [self.OLD], "ana": [self.PQ2]})
+        self.assertEqual((names, classic), (["leo", "ana"], []))
+        self.assertNotIn(self.OLD, keys)
+
+    def test_pq_only_refuses_a_named_classic_teammate_and_a_classic_own_key(self):
+        keys, why, _ = self.plan("pq-only", {"eli": [self.OLD]}, to="eli")
+        self.assertIsNone(keys)
+        self.assertIn("no post-quantum key", why)
+        keys, why, _ = self.plan("pq-only", {"eli": [self.PQ2]}, mine=self.OLD)
+        self.assertIsNone(keys)
+        self.assertIn("baton keys upgrade", why)
+
+    def test_mixed_machines_keep_only_their_post_quantum_key_in_pq_only(self):
+        keys, names, classic = self.plan("pq-only", {"eli": [self.OLD, self.PQ2]})
+        self.assertEqual((keys, names, classic), ([self.PQ, self.PQ2], ["leo", "eli"], []))
+
+    @unittest.skipUnless(baton.shutil.which("age-keygen") and baton.shutil.which("age"), "needs age")
+    def test_upgrade_makes_a_pq_key_and_old_handoffs_still_open(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            if baton.subprocess.run(["age-keygen", "-pq", "-o", str(home / "probe")], capture_output=True).returncode:
+                self.skipTest("this age can't make post-quantum keys")
+            (home / "age-key.txt").write_text(PostQuantumKeys.classic_identity() + "\n")
+            with mock.patch.object(baton, "BATON_HOME", home), \
+                    mock.patch.object(baton, "repo_root", return_value=None), mock.patch.object(baton, "say"):
+                old = baton.my_age_key()
+                self.assertFalse(baton.is_pq_key(old))
+                sent_before = baton.age_encrypt(b"old handoff", [old])
+                self.assertEqual(baton.keys_upgrade({"name": "leo"}), 0)
+                new = baton.my_age_key()
+                self.assertTrue(baton.is_pq_key(new))
+                self.assertEqual(len(list(home.glob("age-key-retired-*.txt"))), 1)
+                self.assertEqual(baton.age_decrypt(sent_before), b"old handoff")
+                self.assertEqual(baton.age_decrypt(baton.age_encrypt(b"new handoff", [new])), b"new handoff")
+                self.assertEqual(baton.keys_upgrade({"name": "leo"}), 0)     # already post-quantum: no-op
+                self.assertEqual(baton.my_age_key(), new)
+                self.assertEqual(len(list(home.glob("age-key-retired-*.txt"))), 1)
+
+    def test_a_received_handoff_keeps_only_a_real_pq_flag(self):
+        for sent, kept in ((True, True), ("yes", False), (None, False)):
+            m = Security.meta(self)
+            m["encrypted"] = {"to": ["leo"], "format": "age/v1", "pq": sent}
+            self.assertIs(baton.check_meta(m, "alice", Path("."))["encrypted"]["pq"], kept)
+
+
 class SeveralMachines(unittest.TestCase):
     """One person can publish a key per machine; trust is pinned per machine."""
     K1, K2, K3 = "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq", "age1pppppppppppppppppppppppppppppppppppppppppppppppppppppppppp", "age1zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
