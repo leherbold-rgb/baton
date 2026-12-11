@@ -1,32 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- **Two machines, one person.** Each of your machines now publishes its own encryption key, and
-  `baton keys trust <you>` lets your other machine read your handoffs, so `baton pull --mine` brings
-  the conversation too, not just the code. Before, a second machine replaced the first one's key,
-  so your teammates saw it as CHANGED every time you switched. Now they see a new machine and keep
-  using the keys they trust. See "Two machines, one person" in the reference.
-- **Checked by baton.** A handoff note says what the sender's AI believes it did; baton now adds
-  what it can check for itself: the last test run in the conversation (the command, whether it
-  passed or failed, and whether code was edited after it) and any changed file the brief never
-  mentions. It's in `baton pull`, the briefing, `baton view` and the pickup link. Works for Claude
-  Code, Codex and Gemini CLI conversations.
-- Long tool output in converted conversations keeps its end as well as its start, so a test
-  run's verdict survives.
-- **Install with pipx or uv.** `pipx install git+https://github.com/leherbold-rgb/baton` works
-  without cloning anything; hooks, the statusline and the watcher find the installed `baton`.
-  `baton update` tells package installs to update through their package manager. The package is
-  named `baton-ai` (ready for PyPI), and `server.json` describes baton's MCP server for the MCP
-  registry.
-- Webhook messages (Slack, Discord) now include the one-line install for teammates who don't have
-  baton yet.
-- **Post-quantum, honestly.** The receipt and `--preview` now say whether the conversation is
-  post-quantum or classic, and whose older key made it classic. `baton keys upgrade` swaps a
-  classic key for a post-quantum one and keeps the old key so earlier handoffs still open.
-  `baton init --encrypt pq-only` never sends a classic copy: classic-only recipients are left out,
-  and a push you aim at one stops with the fix. `baton keys` marks each key post-quantum or classic.
-
 ## 0.10.0
 
 Any AI, Claude optional: work moves between people and between tools.
@@ -56,6 +29,30 @@ Any AI, Claude optional: work moves between people and between tools.
   so it quietly left the conversation unencrypted. Update to 0.10 if you installed age recently.
 - Handoffs now record their conversation's format. Update both machines: 0.9 can't read a Codex or
   Gemini conversation.
+- **Two machines, one person.** Each of your machines now publishes its own encryption key, and
+  `baton keys trust <you>` lets your other machine read your handoffs, so `baton pull --mine` brings
+  the conversation too, not just the code. Before, a second machine replaced the first one's key,
+  so your teammates saw it as CHANGED every time you switched. Now they see a new machine and keep
+  using the keys they trust. See "Two machines, one person" in the reference.
+- **Checked by baton.** A handoff note says what the sender's AI believes it did; baton now adds
+  what it can check for itself: the last test run in the conversation (the command, whether it
+  passed or failed, and whether code was edited after it) and any changed file the brief never
+  mentions. It's in `baton pull`, the briefing, `baton view` and the pickup link. Works for Claude
+  Code, Codex and Gemini CLI conversations.
+- Long tool output in converted conversations keeps its end as well as its start, so a test
+  run's verdict survives.
+- **Install with pipx or uv.** `pipx install git+https://github.com/leherbold-rgb/baton` works
+  without cloning anything; hooks, the statusline and the watcher find the installed `baton`.
+  `baton update` tells package installs to update through their package manager. The package is
+  named `baton-ai` (ready for PyPI), and `server.json` describes baton's MCP server for the MCP
+  registry.
+- Webhook messages (Slack, Discord) now include the one-line install for teammates who don't have
+  baton yet.
+- **Post-quantum, honestly.** The receipt and `--preview` now say whether the conversation is
+  post-quantum or classic, and whose older key made it classic. `baton keys upgrade` swaps a
+  classic key for a post-quantum one and keeps the old key so earlier handoffs still open.
+  `baton init --encrypt pq-only` never sends a classic copy: classic-only recipients are left out,
+  and a push you aim at one stops with the fix. `baton keys` marks each key post-quantum or classic.
 
 ## 0.9.0
 
