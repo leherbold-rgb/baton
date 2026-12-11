@@ -419,14 +419,46 @@ class AnyAgent(unittest.TestCase):
 class PostQuantumKeys(unittest.TestCase):
     """age 1.4 makes post-quantum keys by default, and won't mix them with classic keys in one file."""
 
+    @staticmethod
+    def classic_identity():
+        """An X25519 age identity made here: age 1.4's age-keygen only makes post-quantum keys."""
+        chars = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+        def polymod(values):
+            gen, chk = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3], 1
+            for v in values:
+                b = chk >> 25
+                chk = (chk & 0x1ffffff) << 5 ^ v
+                for i in range(5):
+                    chk ^= gen[i] if (b >> i) & 1 else 0
+            return chk
+        acc, bits, data = 0, 0, []
+        for byte in os.urandom(32):
+            acc, bits = (acc << 8) | byte, bits + 8
+            while bits >= 5:
+                bits -= 5
+                data.append((acc >> bits) & 31)
+        if bits:
+            data.append((acc << (5 - bits)) & 31)
+        hrp = "age-secret-key-"
+        expanded = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+        mod = polymod(expanded + data + [0] * 6) ^ 1
+        checksum = [(mod >> 5 * (5 - i)) & 31 for i in range(6)]
+        return (hrp + "1" + "".join(chars[d] for d in data + checksum)).upper()
+
     def keys(self, d):
         out = {}
-        for kind, flags in (("classic", []), ("pq", ["-pq"])):
+        for kind in ("classic", "pq"):
             f = Path(d) / kind
-            p = baton.subprocess.run(["age-keygen"] + flags + ["-o", str(f)], capture_output=True)
-            if p.returncode:
-                self.skipTest("this age can't make %s keys" % kind)
-            out[kind] = (f, baton.subprocess.run(["age-keygen", "-y", str(f)], capture_output=True, text=True).stdout.strip())
+            if kind == "classic":
+                f.write_text(self.classic_identity() + "\n")
+            else:
+                p = baton.subprocess.run(["age-keygen", "-pq", "-o", str(f)], capture_output=True)
+                if p.returncode:
+                    self.skipTest("this age can't make post-quantum keys")
+            pub = baton.subprocess.run(["age-keygen", "-y", str(f)], capture_output=True, text=True).stdout.strip()
+            if kind == "classic" and not pub.startswith("age1") or pub.startswith("age1pq1") != (kind == "pq"):
+                self.skipTest("this age can't read a %s key" % kind)
+            out[kind] = (f, pub)
         return out
 
     @unittest.skipUnless(baton.shutil.which("age-keygen"), "needs age")
