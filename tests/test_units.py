@@ -419,14 +419,46 @@ class AnyAgent(unittest.TestCase):
 class PostQuantumKeys(unittest.TestCase):
     """age 1.4 makes post-quantum keys by default, and won't mix them with classic keys in one file."""
 
+    @staticmethod
+    def classic_identity():
+        """An X25519 age identity made here: age 1.4's age-keygen only makes post-quantum keys."""
+        chars = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+        def polymod(values):
+            gen, chk = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3], 1
+            for v in values:
+                b = chk >> 25
+                chk = (chk & 0x1ffffff) << 5 ^ v
+                for i in range(5):
+                    chk ^= gen[i] if (b >> i) & 1 else 0
+            return chk
+        acc, bits, data = 0, 0, []
+        for byte in os.urandom(32):
+            acc, bits = (acc << 8) | byte, bits + 8
+            while bits >= 5:
+                bits -= 5
+                data.append((acc >> bits) & 31)
+        if bits:
+            data.append((acc << (5 - bits)) & 31)
+        hrp = "age-secret-key-"
+        expanded = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+        mod = polymod(expanded + data + [0] * 6) ^ 1
+        checksum = [(mod >> 5 * (5 - i)) & 31 for i in range(6)]
+        return (hrp + "1" + "".join(chars[d] for d in data + checksum)).upper()
+
     def keys(self, d):
         out = {}
-        for kind, flags in (("classic", []), ("pq", ["-pq"])):
+        for kind in ("classic", "pq"):
             f = Path(d) / kind
-            p = baton.subprocess.run(["age-keygen"] + flags + ["-o", str(f)], capture_output=True)
-            if p.returncode:
-                self.skipTest("this age can't make %s keys" % kind)
-            out[kind] = (f, baton.subprocess.run(["age-keygen", "-y", str(f)], capture_output=True, text=True).stdout.strip())
+            if kind == "classic":
+                f.write_text(self.classic_identity() + "\n")
+            else:
+                p = baton.subprocess.run(["age-keygen", "-pq", "-o", str(f)], capture_output=True)
+                if p.returncode:
+                    self.skipTest("this age can't make post-quantum keys")
+            pub = baton.subprocess.run(["age-keygen", "-y", str(f)], capture_output=True, text=True).stdout.strip()
+            if kind == "classic" and not pub.startswith("age1") or pub.startswith("age1pq1") != (kind == "pq"):
+                self.skipTest("this age can't read a %s key" % kind)
+            out[kind] = (f, pub)
         return out
 
     @unittest.skipUnless(baton.shutil.which("age-keygen"), "needs age")
@@ -502,6 +534,42 @@ class SeveralMachines(unittest.TestCase):
     def test_a_policy_from_older_baton_still_gives_its_key(self):
         with mock.patch.object(baton, "read_policy", return_value={"age": self.K1}):
             self.assertEqual(baton.published_keys(None, {}, "leo"), {"legacy": (self.K1, "their machine")})
+
+
+class HandoffChecks(unittest.TestCase):
+    """baton checks what it can for itself: the last test run, and changed files the brief never mentions."""
+
+    def turns(self, *tools):
+        return [{"role": "user", "text": "fix it", "tools": []},
+                {"role": "assistant", "text": "", "tools": [{"name": n, "input": i, "output": o} for n, i, o in tools]}]
+
+    def test_a_failing_test_run_then_an_edit(self):
+        c = baton.handoff_checks("Fixed the scheduler in a.py", ["a.py", "b.py"], self.turns(
+            ("Bash", "pytest -q", "1 failed, 4 passed in 0.2s"), ("Edit", "a.py", "")))
+        self.assertEqual(c["test"], {"cmd": "pytest -q", "result": "failed", "edited_after": True})
+        self.assertEqual(c["unmentioned"], ["b.py"])
+        lines = baton.checks_lines(c)
+        self.assertIn("failed; code was edited after it", lines[0])
+        self.assertIn("`b.py`", lines[1])
+
+    def test_passing_runs_and_other_tools(self):
+        for cmd, out in (("npm test", "Tests: 12 passed"), ("go test ./...", "ok  example.com/x 0.1s"),
+                         ("bash tests/e2e.sh", "all 300 checks passed ✓"), ("cargo test", "test result: ok. 3 passed")):
+            c = baton.handoff_checks(None, [], self.turns(("shell", cmd, out)))
+            self.assertEqual(c["test"]["result"], "passed", cmd)
+        self.assertIsNone(baton.handoff_checks("x", [], self.turns(("Bash", "ls -la", "")))["test"])
+        self.assertIn("No test run", baton.checks_lines({"test": None})[0])
+        self.assertEqual(baton.test_verdict("0 failed, 3 passed"), "passed")
+
+    def test_a_senders_checks_are_cleaned_and_bounded(self):
+        bad = {"test": {"cmd": "pytest\x1b[2J", "result": "rm -rf", "edited_after": "yes"}, "unmentioned": ["a.py", 5]}
+        self.assertEqual(baton.safe_checks(bad), {"unmentioned": ["a.py"], "test": {"cmd": "pytest[2J", "result": "unknown", "edited_after": True}})
+        self.assertIsNone(baton.safe_checks("nope"))
+
+    def test_long_tool_output_keeps_its_last_lines(self):
+        s = baton._clip_ends("x" * 5000 + " 3 failed", 2000)
+        self.assertTrue(s.endswith("3 failed"))
+        self.assertLess(len(s), 2100)
 
 
 if __name__ == "__main__":

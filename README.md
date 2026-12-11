@@ -59,6 +59,10 @@ everything back.
 Switching computers yourself? Hand off on one, run `baton pull --mine` on the other. Each machine
 keeps its own key; confirm the other one once with `baton keys trust <you>`.
 
+Every pickup also says what baton checked for itself, so you don't have to take the note on trust:
+the last test run in the conversation (passed, failed, or edited since) and any changed file the
+brief doesn't mention.
+
 ## Any AI, Claude optional
 
 | you work in | you can hand off | they pick up in |
