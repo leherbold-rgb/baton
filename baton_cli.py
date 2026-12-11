@@ -61,7 +61,17 @@ INSTALL_URL = "https://raw.githubusercontent.com/%s/main/install.sh" % REPO_SLUG
 HOME = Path.home()
 BATON_HOME = Path(os.environ.get("BATON_HOME", str(HOME / ".baton")))
 CLAUDE_HOME = Path(os.environ.get("CLAUDE_CONFIG_DIR", str(HOME / ".claude")))
-SELF = Path(__file__).resolve().parent / "baton"        # the launcher: what hooks and the statusline run
+def _launcher():
+    """What hooks, the statusline and the watcher run: the `baton` launcher next to this file in a git install,
+    or the `baton` command pip, pipx or uv put on PATH."""
+    here = Path(__file__).resolve().parent / "baton"
+    if here.exists():
+        return here
+    found = shutil.which("baton")
+    return Path(found) if found else here
+
+
+SELF = _launcher()
 GIT_TIMEOUT = int(os.environ.get("BATON_GIT_TIMEOUT", "60"))
 NET_TIMEOUT = int(os.environ.get("BATON_NET_TIMEOUT", "180"))
 SF_DATALESS = 0x40000000   # macOS: file content lives only in iCloud
@@ -2127,10 +2137,10 @@ def post_webhook(cfg, event, meta, brief, root, extra=None):
         return
     code = meta.get("code") or {}
     headline = next((l.strip("#*- ").strip() for l in (brief or "").splitlines() if l.strip("#*- ").strip()), "")
-    text = "baton: %s handed off %s%s%s. Pick it up with `baton pull --from %s`" % (
+    text = "baton: %s handed off %s%s%s. Pick it up with `baton pull --from %s` (new to baton? `%s`)" % (
         meta["from"], "to %s " % meta["to"] if meta.get("to") else "",
         "(%s) " % code.get("branch") if code.get("branch") else "", "- " + headline[:140] if headline else "",
-        meta["from"])
+        meta["from"], "curl -fsSL %s | bash" % INSTALL_URL)
     if extra:
         text += "\n" + extra
     if "hooks.slack.com" in url:
@@ -5482,6 +5492,9 @@ def cmd_invite(args):
 
 def cmd_update(args):
     app = SELF.parent
+    if not (Path(__file__).resolve().parent / "baton").exists():
+        die("baton was installed as a package; update it the same way:  pipx upgrade baton-ai  "
+            "(or: uv tool upgrade baton-ai, pip install -U baton-ai)")
     if not (app / ".git").exists():
         die("%s isn't a git checkout; reinstall with:  curl -fsSL %s | bash" % (app, INSTALL_URL))
     before = git("rev-parse", "--short", "HEAD", cwd=app)

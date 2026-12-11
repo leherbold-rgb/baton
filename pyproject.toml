@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "baton-ai"
+dynamic = ["version"]
+description = "Hand a live AI coding session (conversation + uncommitted code) to a teammate or their AI: Claude Code, Codex, Gemini CLI. No server; encrypted."
+readme = "README.md"
+license = {text = "MIT"}
+authors = [{name = "Leo Herbold"}]
+requires-python = ">=3.8"
+dependencies = []
+keywords = ["claude-code", "codex", "gemini-cli", "ai-agents", "handoff", "mcp", "git"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Environment :: Console",
+    "Topic :: Software Development",
+]
+
+[project.urls]
+Homepage = "https://github.com/leherbold-rgb/baton"
+Changelog = "https://github.com/leherbold-rgb/baton/blob/main/CHANGELOG.md"
+
+[project.scripts]
+baton = "baton_cli:main"
+
+[tool.setuptools]
+py-modules = ["baton_cli"]
+
+[tool.setuptools.dynamic]
+version = {attr = "baton_cli.VERSION"}

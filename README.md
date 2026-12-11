@@ -34,7 +34,9 @@ going?* That's it.
 curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh | bash -s -- --partner <name>
 ```
 
-That connects every AI tool it finds on your computer.
+That connects every AI tool it finds on your computer. Prefer a package manager?
+`pipx install git+https://github.com/leherbold-rgb/baton` (or `uv tool install git+https://github.com/leherbold-rgb/baton`),
+then `baton setup`.
 
 ## Send work
 
@@ -115,6 +117,8 @@ you're using Claude yourself, or while your computer is busy.
 
 - **In Claude Code:** the three plugin lines above.
 - **From any terminal:** `curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh | bash`
+- **With pipx or uv:** `pipx install git+https://github.com/leherbold-rgb/baton`, then `baton setup`.
+  Update with `pipx upgrade baton-ai`.
 - **Requirements:** git and Python 3.8+ (both come with macOS's command line tools).
   [age](https://age-encryption.org) is recommended (encryption); the GitHub CLI `gh` is optional
   (privacy checks, pickup links, cloud wake). macOS and Linux.
@@ -128,3 +132,5 @@ you're using Claude yourself, or while your computer is busy.
 - [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 MIT licensed.
+
+<!-- mcp-name: io.github.leherbold-rgb/baton -->

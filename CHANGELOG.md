@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Install with pipx or uv.** `pipx install git+https://github.com/leherbold-rgb/baton` works
+  without cloning anything; hooks, the statusline and the watcher find the installed `baton`.
+  `baton update` tells package installs to update through their package manager. The package is
+  named `baton-ai` (ready for PyPI), and `server.json` describes baton's MCP server for the MCP
+  registry.
+- Webhook messages (Slack, Discord) now include the one-line install for teammates who don't have
+  baton yet.
+
 ## 0.10.0
 
 Any AI, Claude optional: work moves between people and between tools.

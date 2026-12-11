@@ -1,0 +1,19 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-09-29/server.schema.json",
+  "name": "io.github.leherbold-rgb/baton",
+  "description": "Hand a live AI coding session and its uncommitted code to a teammate or their AI. Encrypted.",
+  "repository": {
+    "url": "https://github.com/leherbold-rgb/baton",
+    "source": "github"
+  },
+  "version": "0.10.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "baton-ai",
+      "version": "0.10.0",
+      "transport": {"type": "stdio"},
+      "packageArguments": [{"type": "positional", "value": "mcp"}]
+    }
+  ]
+}
