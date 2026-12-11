@@ -443,6 +443,59 @@ class PostQuantumKeys(unittest.TestCase):
             self.assertEqual(list(baton.age_encrypt_blobs("x", b"y", [k["pq"][1]])), ["x.pq.age"])
 
 
+class SeveralMachines(unittest.TestCase):
+    """One person can publish a key per machine; trust is pinned per machine."""
+    K1, K2, K3 = "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq", "age1pppppppppppppppppppppppppppppppppppppppppppppppppppppppppp", "age1zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.p = mock.patch.object(baton, "known_keys_file", return_value=Path(self.d.name) / "known.json")
+        self.p.start()
+
+    def tearDown(self):
+        self.p.stop()
+        self.d.cleanup()
+
+    def keys_for(self, machines, **kw):
+        pol = {"machines": {m: {"age": k, "label": m} for m, k in machines.items()}}
+        with mock.patch.object(baton, "read_policy", return_value=pol):
+            return baton.teammate_keys(None, {}, "leo", **kw)
+
+    def test_first_sight_pins_every_machine(self):
+        keys, new, why = self.keys_for({"laptop": self.K1, "desktop": self.K2})
+        self.assertEqual(sorted(keys), sorted([self.K1, self.K2]))
+        self.assertEqual((new, why), ([], None))
+
+    def test_a_new_machine_needs_trust_but_known_ones_still_work(self):
+        self.keys_for({"laptop": self.K1})
+        keys, new, why = self.keys_for({"laptop": self.K1, "desktop": self.K2})
+        self.assertEqual((keys, new, why), ([self.K1], ["desktop"], None))
+        keys, new, why = self.keys_for({"desktop": self.K2})
+        self.assertEqual(keys, [])
+        self.assertIn("NEW machine", why)
+
+    def test_a_changed_key_on_a_known_machine_is_refused(self):
+        self.keys_for({"laptop": self.K1})
+        keys, _, why = self.keys_for({"laptop": self.K3})
+        self.assertEqual(keys, [])
+        self.assertIn("CHANGED", why)
+
+    def test_old_single_key_pins_still_count(self):
+        baton.known_keys_file().write_text('{"leo": "%s"}' % self.K1)
+        keys, new, why = self.keys_for({"laptop": self.K1})
+        self.assertEqual((keys, new, why), ([self.K1], [], None))
+        self.assertEqual(baton.load_known_keys(), {"leo": {"legacy": self.K1}})
+
+    def test_your_own_machines_are_never_trusted_on_sight(self):
+        keys, new, _ = self.keys_for({"desktop": self.K2}, first_sight=False)
+        self.assertEqual((keys, new), ([], ["desktop"]))
+        self.assertEqual(self.keys_for({"laptop": self.K1}, first_sight=False, skip=self.K1), ([], [], None))
+
+    def test_a_policy_from_older_baton_still_gives_its_key(self):
+        with mock.patch.object(baton, "read_policy", return_value={"age": self.K1}):
+            self.assertEqual(baton.published_keys(None, {}, "leo"), {"legacy": (self.K1, "their machine")})
+
+
 if __name__ == "__main__":
     sys.argv = [sys.argv[0], "-v"] + sys.argv[1:]
     unittest.main()

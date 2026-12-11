@@ -891,6 +891,20 @@ check "and says what to do" grep -q "CHANGED.*baton keys trust eli" <<<"$out"
 (cd "$A" && asleo "$BATON" keys trust eli >/dev/null 2>&1)
 out="$(cd "$A" && asleo "$BATON" push --session "$S13" --to eli --force 2>&1)" || { echo "$out"; fail "push after trust failed"; }
 check "after trusting the new key, it's encrypted to it" grep -q "only leo and eli can read" <<<"$out"
+# one person, two machines: leo's desktop (another baton home, same name) gets its own key
+asdesk() { HOME="$LEO2" GIT_CONFIG_GLOBAL=/dev/null CLAUDE_CODE_SESSION_ID= "$@"; }
+(cd "$A" && asleo "$BATON" lend eli --runs-per-day 50 >/dev/null 2>&1)            # leo's laptop publishes its key
+(cd "$B" && aseli "$BATON" push --session "$S5" --to leo --preview --force >/dev/null 2>&1)   # eli pins it
+(cd "$C" && asdesk "$BATON" lend eli --runs-per-day 50 >/dev/null 2>&1)            # leo's desktop publishes its own
+check "both of leo's machines are in his published keys" bash -c "git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/policy:policy.json | python3 -c 'import json,sys; sys.exit(0 if len(json.load(sys.stdin)[\"machines\"])==2 else 1)'"
+out="$(cd "$B" && aseli "$BATON" push --session "$S5" --to leo --preview --force 2>&1)" || true
+check "eli doesn't see leo's key as CHANGED when leo adds a machine" bash -c '! grep -q CHANGED <<<"$1" && grep -q "only eli and leo can read" <<<"$1" && grep -q "leo has a new machine" <<<"$1"' _ "$out"
+out="$(cd "$A" && asleo "$BATON" push --session "$S13" --to eli --force 2>&1)" || { echo "$out"; fail "push with an untrusted own machine failed"; }
+check "leo's laptop says how to let his desktop read his handoffs" grep -q "your other machine .* baton keys trust leo" <<<"$out"
+(cd "$A" && asleo "$BATON" keys trust leo >/dev/null 2>&1)
+(cd "$A" && asleo "$BATON" push --session "$S13" --to eli --force >/dev/null 2>&1) || fail "push after trusting own machine failed"
+(cd "$C" && asdesk "$BATON" pull --mine --force >/dev/null 2>&1) || fail "desktop pull --mine (encrypted) failed"
+check "leo's desktop reads his encrypted conversation" grep -q "purple-otter-42" "$LEO2/.claude/projects/$(ENC "$(cd "$C" && pwd -P)")/$S13.jsonl"
 
 echo "preflight: see exactly what would leave the machine"
 before_ref="$(git --git-dir="$T/r5.git" rev-parse refs/baton/leo/session)"

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Two machines, one person.** Each of your machines now publishes its own encryption key, and
+  `baton keys trust <you>` lets your other machine read your handoffs, so `baton pull --mine` brings
+  the conversation too, not just the code. Before, a second machine replaced the first one's key,
+  so your teammates saw it as CHANGED every time you switched. Now they see a new machine and keep
+  using the keys they trust. See "Two machines, one person" in the reference.
+
 ## 0.10.0
 
 Any AI, Claude optional: work moves between people and between tools.

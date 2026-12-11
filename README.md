@@ -56,6 +56,9 @@ You get your teammate's branch, their uncommitted changes and their conversation
 `claude --resume`, with paths fixed for your machine. Changed your mind? `baton undo` puts
 everything back.
 
+Switching computers yourself? Hand off on one, run `baton pull --mine` on the other. Each machine
+keeps its own key; confirm the other one once with `baton keys trust <you>`.
+
 ## Any AI, Claude optional
 
 | you work in | you can hand off | they pick up in |
