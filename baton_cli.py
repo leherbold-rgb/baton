@@ -1861,11 +1861,12 @@ def cmd_push(args, push=True):
         meta = make_meta(root, transcript, cfg, code, brief, reason, usage, to, redactions, nbytes, error)
         if transcript:
             try:
-                chk = handoff_checks(brief, code.get("changed"), read_turns(FORMAT_OF[SESSION_AGENT[0]], read_session_raw(transcript)))
+                chk = handoff_checks(brief, (code or {}).get("changed"),
+                                     read_turns(FORMAT_OF[SESSION_AGENT[0]], read_session_raw(transcript)))
                 if chk.get("test") and cfg["redact"]:
                     chk["test"]["cmd"] = redact(chk["test"]["cmd"], cfg)[0]
                 meta["checks"] = chk
-            except (OSError, BatonError, KeyError, ValueError):
+            except Exception:   # the checks are a courtesy: never let them stop a handoff
                 pass
         meta_bytes = (json.dumps(meta, indent=2) + "\n").encode("utf-8")
         (local / "meta.json").write_bytes(meta_bytes)

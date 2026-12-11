@@ -1064,7 +1064,8 @@ check "connect: finds codex, gemini and cursor" bash -c "grep -q 'connected to C
 check "codex gets an MCP server and keeps its own settings" bash -c "grep -q '^\[mcp_servers.baton\]' '$SAM/.codex/config.toml' && grep -q 'model = \"gpt-5\"' '$SAM/.codex/config.toml' && grep -q 'mcp_servers.other' '$SAM/.codex/config.toml'"
 check "gemini too, with its theme left alone" python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));sys.exit(0 if d["theme"]=="dark" and d["mcpServers"]["baton"]["args"]==["mcp"] else 1)' "$SAM/.gemini/settings.json"
 check "and a baton skill in the shared and gemini/cursor skill folders" bash -c "grep -q -- '--agent codex' '$SAM/.agents/skills/baton/SKILL.md' && [ -f '$SAM/.gemini/skills/baton/SKILL.md' ] && [ -f '$SAM/.cursor/skills/baton/SKILL.md' ]"
-check "running it again changes nothing" bash -c "grep -q 'already set' <<<\"\$(HOME='$SAM' '$BATON' connect 2>&1)\" && [ \$(grep -c 'mcp_servers.baton' '$SAM/.codex/config.toml') = 1 ]"
+out="$(assam "$BATON" connect 2>&1)"     # same PATH as the first run: a baton installed on this machine isn't this one
+check "running it again changes nothing" bash -c "grep -q 'already set' <<<\"\$1\" && [ \$(grep -c 'mcp_servers.baton' '$SAM/.codex/config.toml') = 1 ]" _ "$out"
 check "pickups open in codex by default when there's no claude here" bash -c "grep -q '\"agent\": \"codex\"' '$SAM/.baton/config.json'"
 assam "$BATON" connect --remove >/dev/null 2>&1
 check "connect --remove undoes it and keeps everything else" bash -c "! grep -q 'mcp_servers.baton' '$SAM/.codex/config.toml' && grep -q 'mcp_servers.other' '$SAM/.codex/config.toml' && grep -q dark '$SAM/.gemini/settings.json' && ! grep -q baton '$SAM/.gemini/settings.json' && [ ! -e '$SAM/.agents/skills/baton' ]"
