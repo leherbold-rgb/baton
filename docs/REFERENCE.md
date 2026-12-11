@@ -336,6 +336,21 @@ It's safe to re-run, and you can delete the old folder when you're happy.
 | a handoff's metadata has been tampered with | unsafe session ids, paths and SHAs are refused before anything is written |
 | you regret a pull | `baton undo` |
 
+## Two machines, one person
+
+Use the same name on both (`baton init --name leo`). Each machine makes its own encryption key and
+publishes it next to the others; nothing secret is copied between machines.
+
+- The first time one machine sees the other's key, it asks you to confirm it once:
+  `baton keys trust leo` (run it on each machine). Until then, handoffs still go out, encrypted to
+  the machines you've already trusted.
+- `baton pull --mine` on the other machine then picks up your latest handoff, conversation included.
+- Teammates see your new machine as new, not as a changed key. Their baton keeps using the keys
+  they already trust and tells them to run `baton keys trust leo` to add it.
+- A key that changes on a machine someone already knows still blocks sending until they confirm it.
+- Update baton on all your machines: baton 0.10 and older publish one key per person, which
+  replaces the others.
+
 ## Threat model
 
 Anyone who can push to the shared repo can create handoffs, just as they can push code. baton

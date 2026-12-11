@@ -474,6 +474,103 @@ class PostQuantumKeys(unittest.TestCase):
                     self.assertEqual(baton.age_decrypt(blobs[blob]), b"the launch codes")
             self.assertEqual(list(baton.age_encrypt_blobs("x", b"y", [k["pq"][1]])), ["x.pq.age"])
 
+    @unittest.skipUnless(baton.shutil.which("age-keygen"), "needs age")
+    def test_new_baton_keys_are_post_quantum_when_age_can(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.keys(d)  # skips on an age without -pq
+            with mock.patch.object(baton, "age_key_file", return_value=Path(d) / "mine.txt"), \
+                    mock.patch.object(baton, "BATON_HOME", Path(d)):
+                self.assertTrue(baton.my_age_key().startswith("age1pq1"))
+
+
+class SeveralMachines(unittest.TestCase):
+    """One person can publish a key per machine; trust is pinned per machine."""
+    K1, K2, K3 = "age1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq", "age1pppppppppppppppppppppppppppppppppppppppppppppppppppppppppp", "age1zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.p = mock.patch.object(baton, "known_keys_file", return_value=Path(self.d.name) / "known.json")
+        self.p.start()
+
+    def tearDown(self):
+        self.p.stop()
+        self.d.cleanup()
+
+    def keys_for(self, machines, **kw):
+        pol = {"machines": {m: {"age": k, "label": m} for m, k in machines.items()}}
+        with mock.patch.object(baton, "read_policy", return_value=pol):
+            return baton.teammate_keys(None, {}, "leo", **kw)
+
+    def test_first_sight_pins_every_machine(self):
+        keys, new, why = self.keys_for({"laptop": self.K1, "desktop": self.K2})
+        self.assertEqual(sorted(keys), sorted([self.K1, self.K2]))
+        self.assertEqual((new, why), ([], None))
+
+    def test_a_new_machine_needs_trust_but_known_ones_still_work(self):
+        self.keys_for({"laptop": self.K1})
+        keys, new, why = self.keys_for({"laptop": self.K1, "desktop": self.K2})
+        self.assertEqual((keys, new, why), ([self.K1], ["desktop"], None))
+        keys, new, why = self.keys_for({"desktop": self.K2})
+        self.assertEqual(keys, [])
+        self.assertIn("NEW machine", why)
+
+    def test_a_changed_key_on_a_known_machine_is_refused(self):
+        self.keys_for({"laptop": self.K1})
+        keys, _, why = self.keys_for({"laptop": self.K3})
+        self.assertEqual(keys, [])
+        self.assertIn("CHANGED", why)
+
+    def test_old_single_key_pins_still_count(self):
+        baton.known_keys_file().write_text('{"leo": "%s"}' % self.K1)
+        keys, new, why = self.keys_for({"laptop": self.K1})
+        self.assertEqual((keys, new, why), ([self.K1], [], None))
+        self.assertEqual(baton.load_known_keys(), {"leo": {"legacy": self.K1}})
+
+    def test_your_own_machines_are_never_trusted_on_sight(self):
+        keys, new, _ = self.keys_for({"desktop": self.K2}, first_sight=False)
+        self.assertEqual((keys, new), ([], ["desktop"]))
+        self.assertEqual(self.keys_for({"laptop": self.K1}, first_sight=False, skip=self.K1), ([], [], None))
+
+    def test_a_policy_from_older_baton_still_gives_its_key(self):
+        with mock.patch.object(baton, "read_policy", return_value={"age": self.K1}):
+            self.assertEqual(baton.published_keys(None, {}, "leo"), {"legacy": (self.K1, "their machine")})
+
+
+class HandoffChecks(unittest.TestCase):
+    """baton checks what it can for itself: the last test run, and changed files the brief never mentions."""
+
+    def turns(self, *tools):
+        return [{"role": "user", "text": "fix it", "tools": []},
+                {"role": "assistant", "text": "", "tools": [{"name": n, "input": i, "output": o} for n, i, o in tools]}]
+
+    def test_a_failing_test_run_then_an_edit(self):
+        c = baton.handoff_checks("Fixed the scheduler in a.py", ["a.py", "b.py"], self.turns(
+            ("Bash", "pytest -q", "1 failed, 4 passed in 0.2s"), ("Edit", "a.py", "")))
+        self.assertEqual(c["test"], {"cmd": "pytest -q", "result": "failed", "edited_after": True})
+        self.assertEqual(c["unmentioned"], ["b.py"])
+        lines = baton.checks_lines(c)
+        self.assertIn("failed; code was edited after it", lines[0])
+        self.assertIn("`b.py`", lines[1])
+
+    def test_passing_runs_and_other_tools(self):
+        for cmd, out in (("npm test", "Tests: 12 passed"), ("go test ./...", "ok  example.com/x 0.1s"),
+                         ("bash tests/e2e.sh", "all 300 checks passed ✓"), ("cargo test", "test result: ok. 3 passed")):
+            c = baton.handoff_checks(None, [], self.turns(("shell", cmd, out)))
+            self.assertEqual(c["test"]["result"], "passed", cmd)
+        self.assertIsNone(baton.handoff_checks("x", [], self.turns(("Bash", "ls -la", "")))["test"])
+        self.assertIn("No test run", baton.checks_lines({"test": None})[0])
+        self.assertEqual(baton.test_verdict("0 failed, 3 passed"), "passed")
+
+    def test_a_senders_checks_are_cleaned_and_bounded(self):
+        bad = {"test": {"cmd": "pytest\x1b[2J", "result": "rm -rf", "edited_after": "yes"}, "unmentioned": ["a.py", 5]}
+        self.assertEqual(baton.safe_checks(bad), {"unmentioned": ["a.py"], "test": {"cmd": "pytest[2J", "result": "unknown", "edited_after": True}})
+        self.assertIsNone(baton.safe_checks("nope"))
+
+    def test_long_tool_output_keeps_its_last_lines(self):
+        s = baton._clip_ends("x" * 5000 + " 3 failed", 2000)
+        self.assertTrue(s.endswith("3 failed"))
+        self.assertLess(len(s), 2100)
+
 
 if __name__ == "__main__":
     sys.argv = [sys.argv[0], "-v"] + sys.argv[1:]

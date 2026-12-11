@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Two machines, one person.** Each of your machines now publishes its own encryption key, and
+  `baton keys trust <you>` lets your other machine read your handoffs, so `baton pull --mine` brings
+  the conversation too, not just the code. Before, a second machine replaced the first one's key,
+  so your teammates saw it as CHANGED every time you switched. Now they see a new machine and keep
+  using the keys they trust. See "Two machines, one person" in the reference.
+- **Checked by baton.** A handoff note says what the sender's AI believes it did; baton now adds
+  what it can check for itself: the last test run in the conversation (the command, whether it
+  passed or failed, and whether code was edited after it) and any changed file the brief never
+  mentions. It's in `baton pull`, the briefing, `baton view` and the pickup link. Works for Claude
+  Code, Codex and Gemini CLI conversations.
+- Long tool output in converted conversations keeps its end as well as its start, so a test
+  run's verdict survives.
 - **Install with pipx or uv.** `pipx install git+https://github.com/leherbold-rgb/baton` works
   without cloning anything; hooks, the statusline and the watcher find the installed `baton`.
   `baton update` tells package installs to update through their package manager. The package is
@@ -31,9 +43,12 @@ Any AI, Claude optional: work moves between people and between tools.
   `baton view` opens any handoff as one readable page: brief, diff and conversation.
 - **Format drift is watched.** CI installs the newest Gemini CLI and Codex every Monday and checks
   that they open the sessions baton writes (`tests/compat.sh`).
-- **age 1.4 keys work.** age 1.4 makes post-quantum keys (`age1pq1…`) by default; baton didn't
-  recognise them and quietly left the conversation unencrypted. They're accepted now, and a team
-  mixing new and old keys gets one encrypted copy per key type, since age can't mix them in one file.
+- **Post-quantum encryption.** New baton keys are post-quantum (age's ML-KEM-768 + X25519 hybrid,
+  `age1pq1…`) wherever age 1.3+ is installed, so handoffs recorded today stay private even against a
+  future quantum computer. Older age falls back to classic keys, and keys made before 0.10 are kept.
+  A team mixing both gets one encrypted copy per key type, since age can't mix them in one file.
+- **Fixed: age 1.4 keys.** age 1.4 makes post-quantum keys by default, and 0.9 didn't recognise them,
+  so it quietly left the conversation unencrypted. Update to 0.10 if you installed age recently.
 - Handoffs now record their conversation's format. Update both machines: 0.9 can't read a Codex or
   Gemini conversation.
 
