@@ -906,6 +906,39 @@ check "leo's laptop says how to let his desktop read his handoffs" grep -q "your
 (cd "$C" && asdesk "$BATON" pull --mine --force >/dev/null 2>&1) || fail "desktop pull --mine (encrypted) failed"
 check "leo's desktop reads his encrypted conversation" grep -q "purple-otter-42" "$LEO2/.claude/projects/$(ENC "$(cd "$C" && pwd -P)")/$S13.jsonl"
 
+# post-quantum: an honest receipt, pq-only never sends a classic copy, and baton keys upgrade
+out="$(cd "$A" && asleo "$BATON" push --session "$S13" --to eli --force 2>&1)" || { echo "$out"; fail "push failed"; }
+check "the receipt says how strong the encryption is" grep -Eq "can read the conversation \((post-quantum|classic, not post-quantum)" <<<"$out"
+if age-keygen -pq -o "$T/pq-probe" >/dev/null 2>&1; then
+  # eli is on an old classic key (as if made by age 1.2)
+  python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from test_units import PostQuantumKeys as P; print(P.classic_identity())" \
+    "$(dirname "$BATON")/tests" > "$ELI/.baton/age-key.txt"
+  (cd "$B" && aseli "$BATON" lend leo --runs-per-day 50 >/dev/null 2>&1); (cd "$A" && asleo "$BATON" keys trust eli >/dev/null 2>&1)
+  out="$(cd "$A" && asleo "$BATON" push --session "$S13" --to eli --force 2>&1)" || { echo "$out"; fail "push to a classic key failed"; }
+  check "with a classic teammate the receipt says so, and how to fix it" grep -q "(classic, not post-quantum: eli's key is older" <<<"$out"
+  out="$(cd "$A" && BATON_ENCRYPT=pq-only asleo "$BATON" push --session "$S13" --to eli --force 2>&1)" && fail "pq-only should refuse a classic recipient" || ok "pq-only refuses to send to a classic key"
+  check "and says eli can run baton keys upgrade" grep -q "eli has no post-quantum key.*baton keys upgrade" <<<"$out"
+  out="$(cd "$B" && aseli "$BATON" keys upgrade 2>&1)" || { echo "$out"; fail "keys upgrade failed"; }
+  check "keys upgrade makes a post-quantum key and keeps the old one" bash -c 'grep -q "new post-quantum key" <<<"$1" && ls "$2"/.baton/age-key-retired-*.txt >/dev/null' _ "$out" "$ELI"
+  check "and tells teammates what to run" grep -q "baton keys trust eli" <<<"$out"
+  out="$(cd "$B" && aseli "$BATON" keys 2>&1)"
+  check "baton keys shows the key is post-quantum" grep -q "post-quantum (ML-KEM-768" <<<"$out"
+  (cd "$A" && asleo "$BATON" keys trust eli >/dev/null 2>&1)
+  out="$(cd "$A" && BATON_ENCRYPT=pq-only asleo "$BATON" push --session "$S13" --to eli --force 2>&1)" || { echo "$out"; fail "pq-only push failed"; }
+  check "after the upgrade pq-only sends it, post-quantum" grep -q "only leo and eli can read the conversation (post-quantum)" <<<"$out"
+  check "and the remote has no classic copy" bash -c "git --git-dir='$T/r5.git' cat-file -e refs/baton/leo/session:session.jsonl.pq.age && ! git --git-dir='$T/r5.git' cat-file -e refs/baton/leo/session:session.jsonl.age 2>/dev/null"
+  rm -rf "$ELI/.claude/projects/$(ENC "$B_REAL")/$S13.jsonl"
+  (cd "$B" && aseli "$BATON" pull --from leo --force >/dev/null 2>&1) || fail "eli pull (post-quantum) failed"
+  check "eli reads it with the new key" grep -q "purple-otter-42" "$ELI/.claude/projects/$(ENC "$B_REAL")/$S13.jsonl"
+  out="$(cd "$B" && aseli "$BATON" keys upgrade 2>&1)"
+  check "upgrading again changes nothing" grep -q "already post-quantum" <<<"$out"
+else
+  out="$(cd "$A" && BATON_ENCRYPT=pq-only asleo "$BATON" push --session "$S13" --to eli --force 2>&1)" && fail "pq-only should refuse a classic key" || ok "pq-only refuses when your own key is classic"
+  check "and says how to fix it" grep -q "baton keys upgrade" <<<"$out"
+  out="$(cd "$B" && aseli "$BATON" keys upgrade 2>&1)" && fail "upgrade needs an age that makes post-quantum keys" || ok "keys upgrade explains it needs a newer age"
+  check "and names the fix" grep -q "1.3 or newer" <<<"$out"
+fi
+
 echo "preflight: see exactly what would leave the machine"
 before_ref="$(git --git-dir="$T/r5.git" rev-parse refs/baton/leo/session)"
 echo 'STRIPE_KEY=sk_''live_51HqLyjWDarjtT1zdp7dcXz9ab in the logs' > "$T/secretline.txt"

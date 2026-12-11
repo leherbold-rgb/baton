@@ -98,7 +98,7 @@ DEFAULTS = {
     "allow_unverified": False,     # push to github.com even when its privacy can't be confirmed
     "redact_patterns": [],
     "redact_high_entropy": True,
-    "encrypt": "auto",             # auto: encrypt conversations to their recipients when possible | required | off   # also scrub long random-looking tokens with no known prefix         # extra regexes to scrub from transcripts (team-specific tokens, hostnames)
+    "encrypt": "auto",             # auto: encrypt conversations to their recipients when possible | required | pq-only | off
     "env_hints": True,             # share .env *key names* (never values) so the receiver sees what's missing
     "notify_webhook": None,        # Slack / Discord / generic JSON webhook told about handoffs
     "brief_reminder_at": 75,       # context % at which Claude is asked to refresh the brief (0 = off)
@@ -516,7 +516,7 @@ def load_config():
         cfg.update(saved)
     if not cfg["name"]:
         cfg["name"] = slug(os.environ.get("USER") or "me")
-    if os.environ.get("BATON_ENCRYPT") in ("auto", "required", "off"):
+    if os.environ.get("BATON_ENCRYPT") in ENCRYPT_MODES:
         cfg["encrypt"] = os.environ["BATON_ENCRYPT"]
     if os.environ.get("CLAUDE_CODE_REMOTE") == "true":
         # Claude cloud session: its git proxy only accepts branch pushes, and nobody watches a statusline.
@@ -1094,11 +1094,22 @@ def check_visibility(root, cfg):
 # --------------------------------------------------------------------------- bundle
 
 # Classic X25519 keys, and post-quantum hybrid keys (age1pq1…). baton makes new keys post-quantum when age can.
+ENCRYPT_MODES = ("auto", "required", "pq-only", "off")
 AGE_PUB_RX = re.compile(r"^(?:age1[0-9a-z]{58}|age1pq1[0-9a-z]{1000,4000})$")
 
 
 def age_key_file():
     return BATON_HOME / "age-key.txt"
+
+
+def age_identity_files():
+    """Your current key, then keys `baton keys upgrade` retired, so handoffs sent to an old key still open."""
+    old = sorted(BATON_HOME.glob("age-key-retired-*.txt"), reverse=True) if BATON_HOME.exists() else []
+    return [f for f in [age_key_file()] + old if f.exists()]
+
+
+def is_pq_key(pub):
+    return isinstance(pub, str) and pub.startswith("age1pq1")
 
 
 def my_age_key():
@@ -1185,8 +1196,8 @@ def teammate_keys(store, metas, who, first_sight=True, skip=None):
         if pub in pinned.values():
             keys.append(pub)
         elif m in pinned:
-            return [], [], ("%s's encryption key CHANGED on %s since you first saw it. If they reinstalled, run "
-                            "`baton keys trust %s`; if not, someone may be impersonating them" % (who, label, who))
+            return [], [], ("%s's encryption key CHANGED on %s since you first saw it. If they reinstalled or ran "
+                            "`baton keys upgrade`, run `baton keys trust %s`; if not, someone may be impersonating them" % (who, label, who))
         else:
             new.append(label)
     return keys, new, (None if keys else "%s has a NEW machine (%s) you haven't trusted yet. If that's them, run "
@@ -1231,10 +1242,14 @@ def age_blob(store, ref, name):
 
 
 def age_decrypt(data):
-    if not age_key_file().exists() or not shutil.which("age"):
+    ids = age_identity_files()
+    if not ids or not shutil.which("age"):
         return None
+    args = ["age", "-d"]
+    for f in ids:
+        args += ["-i", str(f)]
     try:
-        p = subprocess.run(["age", "-d", "-i", str(age_key_file())], input=data, capture_output=True, timeout=120)
+        p = subprocess.run(args, input=data, capture_output=True, timeout=120)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return p.stdout if p.returncode == 0 else None
@@ -1274,24 +1289,38 @@ def session_extras(store, ref):
 
 
 def plan_encryption(root, cfg, to):
-    """Who a handoff's conversation will be encrypted to: (recipient keys, names) or (None, why not)."""
+    """Who a handoff's conversation will be encrypted to.
+
+    Returns (recipient keys, names, classic): classic names the people whose copy uses a classic (not
+    post-quantum) key. Or (None, why not, []). With encrypt "pq-only", classic keys are left out entirely.
+    """
     mode = cfg.get("encrypt", "auto")
     if mode == "off":
-        return None, "encryption is turned off (baton init --encrypt auto)"
+        return None, "encryption is turned off (baton init --encrypt auto)", []
     if not shutil.which("age"):
-        return None, "age isn't installed (brew install age / apt install age)"
+        return None, "age isn't installed (brew install age / apt install age)", []
     mine = my_age_key()
     if not mine:
-        return None, "couldn't create your encryption key"
+        return None, "couldn't create your encryption key", []
+    pq_only = mode == "pq-only"
+    if pq_only and not is_pq_key(mine):
+        return None, ("encryption is set to pq-only but your key is classic. Run `baton keys upgrade` "
+                      "(needs age 1.3+)"), []
     try:
         store, metas = fetch_sessions(root, cfg)
     except BatonError as e:
-        return None, "couldn't read teammates' keys (%s)" % str(e).splitlines()[0]
+        return None, "couldn't read teammates' keys (%s)" % str(e).splitlines()[0], []
     me = base_name(cfg["name"])
-    keys, names, why = [mine], [me], None
+    keys, names, classic, why = [mine], [me], [], None
     # Your other machines: only the ones you've trusted here (`baton keys trust <you>`), never on first sight.
     own, own_new, _ = teammate_keys(store, metas, me, first_sight=False, skip=mine)
+    if pq_only and any(not is_pq_key(k) for k in own):
+        say("baton ▸ pq-only: your other machine's key is classic, so it won't get this conversation. "
+            "Run `baton keys upgrade` there, then `baton keys trust %s` here" % me, err=True)
+        own = [k for k in own if is_pq_key(k)]
     keys += own
+    if not is_pq_key(mine) or any(not is_pq_key(k) for k in own):
+        classic.append(me)
     if own_new:
         say("baton ▸ your other machine (%s) published a key. To let it read your handoffs, run here: "
             "baton keys trust %s" % (", ".join(own_new), me), err=True)
@@ -1300,21 +1329,43 @@ def plan_encryption(root, cfg, to):
         if who == me:
             continue
         got, new, err = teammate_keys(store, metas, who)
+        if got and pq_only and not any(is_pq_key(k) for k in got):
+            err = ("%s has no post-quantum key yet and encryption is set to pq-only. They can run "
+                   "`baton keys upgrade`, then you run `baton keys trust %s`" % (who, who))
+            if not to:
+                say("baton ▸ %s won't get this conversation: %s" % (who, err), err=True)
+            got = []
+        elif pq_only:
+            got = [k for k in got if is_pq_key(k)]
         if got:
             keys += got
             names.append(who)
+            if any(not is_pq_key(k) for k in got):
+                classic.append(who)
             if new:
                 say("baton ▸ %s has a new machine (%s) that won't be able to read this until you run: "
                     "baton keys trust %s" % (who, ", ".join(new), who), err=True)
         elif to:
             why = err
     if why or (len(names) < 2 and not (to and base_name(to) == me and len(keys) > 1)):
-        return None, why or "no teammate has published an encryption key yet"
-    return keys, names
+        return None, why or "no teammate has published an encryption key yet", []
+    return keys, names, classic
+
+
+def enc_strength(names, classic, me):
+    """How strong the conversation's encryption is, in a few honest words."""
+    if not classic:
+        return "post-quantum"
+    whose = " and ".join("your" if n == me else n + "'s" for n in classic)
+    return "classic, not post-quantum: %s key%s older (%s)" % (
+        whose, "s are" if len(classic) > 1 else " is",
+        "run `baton keys upgrade`" if classic == [me] else "`baton keys upgrade` fixes it")
 
 
 def cmd_keys(args):
     cfg = load_config()
+    if args.action == "upgrade":
+        return keys_upgrade(cfg)
     if args.action == "trust":
         if not args.name:
             die("baton keys trust <teammate>")
@@ -1336,10 +1387,56 @@ def cmd_keys(args):
         return 0
     mine = my_age_key()
     say("your key:   %s" % (mine or "none (install age: brew install age)"))
+    if mine:
+        say("            %s" % ("post-quantum (ML-KEM-768 + X25519)" if is_pq_key(mine) else
+                                "classic X25519, not post-quantum - run `baton keys upgrade`"))
     for who, machines in sorted(load_known_keys().items()):
         for m, pub in sorted(machines.items()):
-            say("trusted:    %-10s %s…%s%s" % (who, pub[:10], pub[-6:], "" if m == "legacy" else "  (machine %s)" % m[:6]))
+            say("trusted:    %-10s %s…%s%s%s" % (who, pub[:10], pub[-6:], "" if m == "legacy" else "  (machine %s)" % m[:6],
+                                                 "" if is_pq_key(pub) else "  classic"))
     say("encryption: %s" % cfg.get("encrypt", "auto"))
+    return 0
+
+
+def keys_upgrade(cfg):
+    """Swap this machine's classic key for a post-quantum one. The old key is kept so old handoffs still open."""
+    if not shutil.which("age-keygen"):
+        die("age isn't installed (brew install age / apt install age).")
+    old = my_age_key()
+    if old and is_pq_key(old):
+        say("baton ▸ your key is already post-quantum (ML-KEM-768 + X25519). Nothing to do.")
+        return 0
+    BATON_HOME.mkdir(parents=True, exist_ok=True)
+    new = BATON_HOME / "age-key.new.txt"
+    if new.exists():
+        new.unlink()
+    p = subprocess.run(["age-keygen", "-pq", "-o", str(new)], capture_output=True, text=True, timeout=20)
+    if p.returncode != 0:
+        if new.exists():
+            new.unlink()
+        v = subprocess.run(["age", "--version"], capture_output=True, text=True, timeout=20).stdout.strip()
+        die("your age (%s) can't make post-quantum keys. Update it to 1.3 or newer (brew upgrade age), "
+            "then run baton keys upgrade again." % (v or "unknown version"))
+    os.chmod(str(new), 0o600)
+    if age_key_file().exists():
+        retired = BATON_HOME / ("age-key-retired-%s.txt" % time.strftime("%Y%m%d-%H%M%S"))
+        os.replace(str(age_key_file()), str(retired))
+        os.chmod(str(retired), 0o600)
+    os.replace(str(new), str(age_key_file()))
+    pub = my_age_key()
+    say("baton ▸ new post-quantum key (ML-KEM-768 + X25519): %s…%s" % (pub[:14], pub[-6:]))
+    if old:
+        say("  · your old key is kept, so handoffs already sent to you still open")
+    root = repo_root(Path(os.getcwd()))
+    if root and remote_url(root, cfg["remote"]):
+        publish_policy(root, cfg)
+        say("  · teammates will see your key as CHANGED until each of them runs: baton keys trust %s\n"
+            "    (tell them yourself, out of band - that's what stops someone else faking an upgrade)"
+            % base_name(cfg["name"]))
+        say("  · in your other repos, run `baton init` once to publish the new key there too")
+    else:
+        say("  · run `baton init` in each shared repo to publish it, then ask teammates to run: baton keys trust %s"
+            % base_name(cfg["name"]))
     return 0
 
 
@@ -2005,17 +2102,18 @@ def cmd_push(args, push=True):
             (local / "meta.json").write_bytes(meta_bytes)
         if push and not root:
             say("baton: %s isn't a git repo, so this is a local backup only." % cwd, err=True)
-        enc_keys, enc_info = (None, None)
+        enc_keys, enc_info, enc_classic = (None, None, [])
         if push and root and transcript:
-            enc_keys, enc_info = plan_encryption(root, cfg, to)
-            if not enc_keys and (cfg.get("encrypt") == "required" or "CHANGED" in (enc_info or "")
+            enc_keys, enc_info, enc_classic = plan_encryption(root, cfg, to)
+            if not enc_keys and (cfg.get("encrypt") in ("required", "pq-only") or "CHANGED" in (enc_info or "")
                                  or "NEW machine" in (enc_info or "")):
                 die("not sent: encryption is required and %s.\n  The conversation is backed up: %s" % (enc_info, local))
-            meta["encrypted"] = {"to": enc_info, "format": "age/v1"} if enc_keys else None
+            meta["encrypted"] = ({"to": enc_info, "format": "age/v1", "pq": not enc_classic}
+                                 if enc_keys else None)
             meta_bytes = (json.dumps(meta, indent=2) + "\n").encode("utf-8")
             (local / "meta.json").write_bytes(meta_bytes)
         if push and root:
-            pf = preflight_lines(cfg, code, red_stats, nbytes, transcript, brief, enc_keys, enc_info, to)
+            pf = preflight_lines(cfg, code, red_stats, nbytes, transcript, brief, enc_keys, enc_info, to, enc_classic)
             (local / "preflight.txt").write_text("\n".join(pf) + "\n")
             if getattr(args, "preview", False):
                 say("baton ▸ preview: this is what `baton push` would send%s (nothing sent)" % (" to " + to if to else ""))
@@ -2081,7 +2179,8 @@ def cmd_push(args, push=True):
     else:
         tick("conversation", "none (code + brief only)", mark="·")
     if pushed and transcript:
-        tick("encrypted", "only %s can read the conversation" % " and ".join(enc_info) if enc_keys else
+        tick("encrypted", "only %s can read the conversation (%s)" % (" and ".join(enc_info), enc_strength(
+                 enc_info, enc_classic, base_name(cfg["name"]))) if enc_keys else
              "NO - %s. Anyone who can read the repo can read this conversation." % enc_info, mark="✓" if enc_keys else "!")
     if redactions:
         tick("redacted", ", ".join("%s ×%d" % (k, v) for k, v in sorted(red_stats.items(), key=lambda kv: -kv[1])))
@@ -2137,7 +2236,7 @@ def cmd_push(args, push=True):
     return 0
 
 
-def preflight_lines(cfg, code, stats, nbytes, transcript, brief, enc_keys, enc_info, to):
+def preflight_lines(cfg, code, stats, nbytes, transcript, brief, enc_keys, enc_info, to, enc_classic=()):
     """Exactly what's about to leave this machine."""
     out = []
     if code:
@@ -2147,8 +2246,9 @@ def preflight_lines(cfg, code, stats, nbytes, transcript, brief, enc_keys, enc_i
         if code.get("skipped"):
             out.append("  kept here     %s (look like secrets)" % ", ".join(code["skipped"]))
     if transcript:
-        out.append("  conversation  %s, %s" % (human(nbytes), "encrypted so only %s can read it" % " and ".join(enc_info)
-                                                if enc_keys else "NOT encrypted (%s)" % enc_info))
+        out.append("  conversation  %s, %s" % (human(nbytes), "encrypted so only %s can read it (%s)" % (
+            " and ".join(enc_info), enc_strength(enc_info, list(enc_classic), base_name(cfg["name"])))
+            if enc_keys else "NOT encrypted (%s)" % enc_info))
     total = sum(stats.values()) if stats else 0
     out.append("  redacted      %s" % (", ".join("%s ×%d" % (k, v) for k, v in sorted(stats.items(), key=lambda kv: -kv[1]))
                                        if total else "nothing matched a secret pattern"))
@@ -2549,8 +2649,8 @@ def check_meta(meta, who, root):
         for k in ("relay_id", "relay_owner"):
             meta[k] = clean(meta[k])[:80] if isinstance(meta.get(k), str) else None
     enc = meta.get("encrypted")
-    meta["encrypted"] = ({"to": [slug(x) for x in enc.get("to") or [] if isinstance(x, str)][:8], "format": "age/v1"}
-                         if isinstance(enc, dict) else None)
+    meta["encrypted"] = ({"to": [slug(x) for x in enc.get("to") or [] if isinstance(x, str)][:8], "format": "age/v1",
+                          "pq": enc.get("pq") is True} if isinstance(enc, dict) else None)
     env = meta.get("env_keys") if isinstance(meta.get("env_keys"), dict) else {}
     meta["env_keys"] = {k: [x for x in v if isinstance(x, str) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", x)]
                         for k, v in env.items() if k in ENV_FILES and isinstance(v, list)}
@@ -6853,7 +6953,8 @@ def main(argv=None):
     p.set_defaults(fn=cmd_repo)
     sub.add_parser("relay", help="where your relays are: which step is done, active or next").set_defaults(fn=cmd_relay)
     p = sub.add_parser("keys", help="your encryption key and the teammate keys you trust")
-    p.add_argument("action", nargs="?", choices=["trust"])
+    p.add_argument("action", nargs="?", choices=["trust", "upgrade"],
+                   help="trust: accept a teammate's published keys; upgrade: switch to a post-quantum key")
     p.add_argument("name", nargs="?")
     p.set_defaults(fn=cmd_keys)
     p = sub.add_parser("inbox", help="what's waiting for you, running, done or sent - across all your repos")
@@ -6915,7 +7016,8 @@ def main(argv=None):
     p.add_argument("--watch", help="comma list of: context,five_hour,seven_day")
     p.add_argument("--remote")
     p.add_argument("--webhook", help="Slack/Discord/JSON webhook URL told about handoffs ('off' to remove)")
-    p.add_argument("--encrypt", choices=["auto", "required", "off"], help="encrypt conversations to their recipients")
+    p.add_argument("--encrypt", choices=list(ENCRYPT_MODES), help="encrypt conversations to their recipients "
+                   "(pq-only: only to post-quantum keys, never a classic copy)")
     p.add_argument("--repo", help="repo to hand off through when a Claude session isn't inside one ('off' to clear)")
     p.add_argument("--auto-continue", choices=["on", "off"], help="automatic handoffs ask your partner's agent to keep going")
     p.set_defaults(fn=cmd_init)

@@ -283,6 +283,8 @@ in: `baton invite --github <their-username>`.
 | `baton policy [--add-stop TEXT ...]` | what an unattended agent on your usage may do |
 | `baton pull --preview` / `baton undo` | see exactly what a pull would change / put it all back |
 | `baton pull --mine` | your own latest handoff, from your other machine |
+| `baton keys [trust <who>\|upgrade]` | your encryption key and the ones you trust / switch to a post-quantum key |
+| `baton init --encrypt auto\|required\|pq-only\|off` | how conversations are encrypted (`pq-only`: never a classic copy) |
 | `baton export [--from X] [-o FILE]` | a handoff as Markdown for any tool (Cursor, Codex, a PR) |
 | `baton repo create [--invite USER] [--handoff]` | no repo for this project yet? make a private one |
 | `baton init --repo PATH` | hand off sessions that aren't inside a repo through this one |
@@ -350,6 +352,30 @@ publishes it next to the others; nothing secret is copied between machines.
 - A key that changes on a machine someone already knows still blocks sending until they confirm it.
 - Update baton on all your machines: baton 0.10 and older publish one key per person, which
   replaces the others.
+
+## Post-quantum encryption
+
+Conversations are encrypted with [age](https://age-encryption.org). baton makes new keys
+post-quantum (ML-KEM-768 + X25519 hybrid, `age1pq1…`) when age 1.3 or newer is installed; older
+age makes classic X25519 keys.
+
+- **The receipt says which you got.** `only leo and eli can read the conversation (post-quantum)`
+  when every recipient key is post-quantum; otherwise `(classic, not post-quantum: eli's key is
+  older ...)`. age won't put both kinds in one file, so a mixed team gets two copies, and the
+  classic copy is only as strong as X25519.
+- **`baton keys upgrade`** swaps your classic key for a post-quantum one. The old key is kept
+  (`~/.baton/age-key-retired-*.txt`), so handoffs already sent to you still open. Inside a repo it
+  publishes the new key straight away. Your teammates' baton then sees your key as CHANGED and
+  won't send to it until each of them runs `baton keys trust <you>`. Tell them yourself, out of
+  band: that's what stops someone with repo access from faking an "upgrade".
+- **`baton init --encrypt pq-only`** (or `BATON_ENCRYPT=pq-only`) never makes a classic copy.
+  Recipients with only classic keys are left out and told why; if you name one with `--to`, or
+  your own key is classic, the push stops and says what to run. The conversation stays backed up
+  locally.
+- `baton keys` shows whether your key and each trusted key is post-quantum.
+
+What is and isn't covered: only the conversation is encrypted. The code and the brief travel like
+a pushed branch, protected by your git host's TLS and access control.
 
 ## Threat model
 
