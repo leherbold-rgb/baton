@@ -59,7 +59,7 @@ VERSION = "0.10.0"
 REPO_SLUG = "leherbold-rgb/baton"
 INSTALL_URL = "https://raw.githubusercontent.com/%s/main/install.sh" % REPO_SLUG
 HOME = Path.home()
-BATON_HOME = Path(os.environ.get("BATON_HOME", str(HOME / ".baton")))
+BATON_HOME = Path(os.environ.get("BATON_HOME") or str(HOME / ".baton"))     # empty means default, never the cwd
 CLAUDE_HOME = Path(os.environ.get("CLAUDE_CONFIG_DIR", str(HOME / ".claude")))
 def _launcher():
     """What hooks, the statusline and the watcher run: the `baton` launcher next to this file in a git install,

@@ -1,2 +1,0 @@
-[console_scripts]
-baton = baton_cli:main

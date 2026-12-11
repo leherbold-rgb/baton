@@ -1,3 +1,10 @@
 __pycache__/
 *.pyc
 .DS_Store
+
+# baton keys made by a stray test run must never be committed
+age-key*.txt
+known-keys.json
+build/
+*.egg-info/
+dist/
