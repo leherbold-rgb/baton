@@ -9,7 +9,10 @@ get better as more people use it. Shipped work is in [CHANGELOG.md](../CHANGELOG
 - **The space is real and funded.** YC's Fall 2026 requests for startups include "multiplayer AI":
   teams that watch, redirect and hand off live agent sessions. Mosaic (YC S26) shares agent sessions
   across a team. Skillsync (YC W26) moves context between coding agents. Conductor, Zed and others
-  are building team agent workspaces.
+  are building team agent workspaces. Lore (Tanagram) turns a Claude Code or Codex session into a
+  shareable link, and SageOx (reportedly a $15M seed) loads shared team memory into every agent.
+  Claude Code's own cloud sessions can be shared read-only by link, and its users are asking for
+  team sharing (anthropics/claude-code#40981).
 - **Converting a session between AI tools is already free.** sessport, txcript (from Skillsync) and
   casr all do it. baton 0.10 does it too, but it's table stakes, not a moat.
 - **Platform risk.** Anthropic, OpenAI and Google can each add sharing inside their own tool. None

@@ -1083,7 +1083,7 @@ def check_visibility(root, cfg):
 
 # --------------------------------------------------------------------------- bundle
 
-# Classic X25519 keys, and the post-quantum hybrid keys age-keygen makes by default since age 1.4.
+# Classic X25519 keys, and post-quantum hybrid keys (age1pq1…). baton makes new keys post-quantum when age can.
 AGE_PUB_RX = re.compile(r"^(?:age1[0-9a-z]{58}|age1pq1[0-9a-z]{1000,4000})$")
 
 
@@ -1098,9 +1098,14 @@ def my_age_key():
         return None
     if not f.exists():
         BATON_HOME.mkdir(parents=True, exist_ok=True)
-        p = subprocess.run(["age-keygen", "-o", str(f)], capture_output=True, text=True, timeout=20)
+        # Post-quantum (ML-KEM-768 + X25519 hybrid) where age supports it (1.3+), classic X25519 on older age.
+        p = subprocess.run(["age-keygen", "-pq", "-o", str(f)], capture_output=True, text=True, timeout=20)
         if p.returncode != 0:
-            return None
+            if f.exists():
+                f.unlink()
+            p = subprocess.run(["age-keygen", "-o", str(f)], capture_output=True, text=True, timeout=20)
+            if p.returncode != 0:
+                return None
     os.chmod(str(f), 0o600)
     p = subprocess.run(["age-keygen", "-y", str(f)], capture_output=True, text=True, timeout=20)
     pub = p.stdout.strip()

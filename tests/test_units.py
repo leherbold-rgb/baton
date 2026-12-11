@@ -442,6 +442,14 @@ class PostQuantumKeys(unittest.TestCase):
                     self.assertEqual(baton.age_decrypt(blobs[blob]), b"the launch codes")
             self.assertEqual(list(baton.age_encrypt_blobs("x", b"y", [k["pq"][1]])), ["x.pq.age"])
 
+    @unittest.skipUnless(baton.shutil.which("age-keygen"), "needs age")
+    def test_new_baton_keys_are_post_quantum_when_age_can(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.keys(d)  # skips on an age without -pq
+            with mock.patch.object(baton, "age_key_file", return_value=Path(d) / "mine.txt"), \
+                    mock.patch.object(baton, "BATON_HOME", Path(d)):
+                self.assertTrue(baton.my_age_key().startswith("age1pq1"))
+
 
 class SeveralMachines(unittest.TestCase):
     """One person can publish a key per machine; trust is pinned per machine."""
