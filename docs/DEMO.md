@@ -3,6 +3,25 @@
 The goal is one recording that makes someone say "wait, it's the *same* conversation?". Real
 machines, real Claude Code, no cuts in the middle of the handoff.
 
+## The one-terminal version: `baton try`
+
+No second machine, no teammate, no setup: `baton try --fast` runs the real handoff (push with the
+brief and encryption receipt, the teammate's inbox, their pickup, the hand-back) between two pretend
+machines in a throwaway folder, in about 5 seconds. Without `--fast` it pauses a moment between steps,
+which reads better on a recording. Use a big font and record one terminal:
+
+| time | what's on screen |
+|---|---|
+| 0–3 s | Type `baton try`. The first lines say it's a sandbox and nothing of yours is touched. |
+| 3–10 s | 1/5: the push receipt: ✓ conversation · ✓ encrypted · ✓ redacted · ✓ code · ✓ verified. |
+| 10–14 s | 2/5: sam's `baton inbox` shows it waiting. |
+| 14–22 s | 3/5: sam's pickup: the brief, ✓ code, ✓ conversation, "! checked: last test run failed". |
+| 22–27 s | 4/5 and 5/5: sam hands it back; your pickup says the test now passes. |
+| 27–30 s | The last lines: the three commands to do it for real. |
+
+It's real output, so check the run before posting it (no "NO" or "unexpected" on any `checked` line).
+The two-machine recording below is still the one that shows the *same conversation* in Claude Code.
+
 ## Setup (before recording)
 
 - Two machines, A (sender) and B (receiver), side by side or as a split screen. Both have baton set

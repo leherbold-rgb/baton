@@ -271,6 +271,7 @@ so `/handoff` goes straight back to them.
 
 | command | what it does |
 |---|---|
+| `baton try [--fast] [--agent codex\|gemini]` | the whole loop alone: push, inbox, pickup, hand-back with a pretend teammate, in a throwaway sandbox (no network, nothing of yours touched) |
 | `baton setup` | one-shot setup (safe to re-run) |
 | `baton push` / `baton pull` | hand off / take over |
 | `baton pull <link>` / `setup --pickup <link>` | pick up from a link, from any folder; clones the repo if needed |
