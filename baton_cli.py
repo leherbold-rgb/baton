@@ -5695,6 +5695,7 @@ def watch_service(cfg, args):
             die("who should it watch for? baton watch --install --from <teammate>")
         if not shutil.which("claude"):
             die("`claude` isn't on PATH here, so a background watcher couldn't start it. Install Claude Code first.")
+        not_a_cache_copy(SELF)
         cfg["watch_repos"] = repos
         save_config(cfg)
     argv = [str(SELF), "watch", "--interval", str(args.interval)]      # the launcher finds python itself
@@ -5800,11 +5801,11 @@ def is_ours(cmd):
 
 
 def install_claude(cfg):
+    exe = shlex.quote(not_a_cache_copy(SELF))       # before anything is written
     settings = CLAUDE_HOME / "settings.json"
     data = json.loads(settings.read_text()) if settings.exists() else {}
     if settings.exists():
         shutil.copy2(str(settings), str(settings.with_name("settings.json.baton-backup-%s" % now_stamp())))
-    exe = shlex.quote(str(SELF))
 
     sl = data.get("statusLine") or {}
     if sl.get("command") and not is_ours(sl["command"]):
@@ -7247,12 +7248,20 @@ def in_plugin_cache(path):
     return "/plugins/cache/" in str(path).replace("\\", "/")
 
 
+def not_a_cache_copy(exe):
+    """Refuse to wire hooks, the watcher or other AI tools to a plugin's cache copy: the next plugin update deletes it."""
+    if in_plugin_cache(exe):
+        die("this baton is a plugin's copy (%s), which every plugin update replaces, so nothing can be wired to it.\n"
+            "  Run `baton setup` first: it installs baton to ~/.baton/app and sets up from there." % exe)
+    return str(exe)
+
+
 def baton_command():
     """An absolute path to baton, so tools that don't inherit your shell's PATH (desktop apps) can still start it.
     Never a plugin's cache copy (the Claude Code plugin puts one on PATH): hooks wired to it would break on update."""
     found = shutil.which("baton")
     found = Path(found).resolve() if found else None
-    return str(found) if found and found.name == "baton" and not in_plugin_cache(found) else str(SELF)
+    return str(found) if found and found.name == "baton" and not in_plugin_cache(found) else not_a_cache_copy(SELF)
 
 
 def connect_targets():

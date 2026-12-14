@@ -1059,10 +1059,44 @@ class NativeChannels(unittest.TestCase):
         exe = self.ROOT / "bin" / "baton"
         self.assertTrue(os.access(str(exe), os.X_OK))
         with tempfile.TemporaryDirectory() as d:
-            env = dict(os.environ, HOME=d, BATON_HOME=os.path.join(d, ".baton"), BATON_APP=os.path.join(d, "none"))
+            env = dict(os.environ, HOME=d, BATON_HOME=os.path.join(d, ".baton"), BATON_APP=os.path.join(d, "none"),
+                       PATH=os.pathsep.join([str(exe.parent), "/usr/bin", "/bin"]))    # no other baton to defer to
             import subprocess
             out = subprocess.run([sys.executable, str(exe), "--version"], env=env, stdout=subprocess.PIPE, timeout=60)
             self.assertEqual(out.stdout.decode().strip(), "baton " + baton.VERSION)
+
+    def test_claude_plugin_defers_to_a_baton_you_already_have(self):
+        """pipx, uv or a git-checkout install must not be shadowed by the plugin's cache copy on Claude's PATH."""
+        import subprocess
+        exe = self.ROOT / "bin" / "baton"
+        with tempfile.TemporaryDirectory() as d:
+            mine, cache = Path(d) / "pipx-bin", Path(d) / "plugins" / "cache" / "baton" / "baton" / "0.9.0" / "bin"
+            for folder, said in ((mine, "the baton you have"), (cache, "an old plugin copy")):
+                folder.mkdir(parents=True)
+                (folder / "baton").write_text("#!/bin/sh\necho %s\n" % said)
+                os.chmod(str(folder / "baton"), 0o755)
+            env = dict(os.environ, HOME=d, BATON_HOME=os.path.join(d, ".baton"), BATON_APP=os.path.join(d, "none"))
+            for path, want in (([exe.parent, cache, mine], "the baton you have"),
+                               ([exe.parent, cache], "baton " + baton.VERSION)):
+                env["PATH"] = os.pathsep.join([str(p) for p in path] + ["/usr/bin", "/bin"])
+                out = subprocess.run([sys.executable, str(exe), "--version"], env=env, stdout=subprocess.PIPE, timeout=60)
+                self.assertEqual(out.stdout.decode().strip(), want)
+            env["PATH"] = os.pathsep.join([str(exe.parent), str(mine), "/usr/bin", "/bin"])
+            out = subprocess.run([sys.executable, str(exe), "setup", "--partner", "x"], env=env, stdout=subprocess.PIPE,
+                                 timeout=60)
+            self.assertEqual(out.stdout.decode().strip(), "the baton you have")     # not install.sh
+            self.assertFalse((Path(d) / ".baton" / "app").exists())
+
+    def test_nothing_is_wired_to_a_plugin_cache_copy(self):
+        cached = Path("/home/u/.claude/plugins/cache/baton/baton/0.10.0/baton")
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(baton, "SELF", cached), \
+                mock.patch.object(baton, "CLAUDE_HOME", Path(d)), \
+                mock.patch.object(baton.shutil, "which", return_value=None):
+            for wire in (lambda: baton.install_claude({}), baton.baton_command):
+                with self.assertRaises(baton.BatonError) as e:
+                    wire()
+                self.assertIn("baton setup", str(e.exception))
+            self.assertEqual(os.listdir(d), [])                                  # settings.json untouched
 
     def test_hooks_are_never_wired_to_a_plugin_cache_copy(self):
         cached = "/home/u/.claude/plugins/cache/baton/baton/0.10.0/bin/baton"
