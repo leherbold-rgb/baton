@@ -186,6 +186,49 @@ class Visibility(unittest.TestCase):
     def test_unknown_allowed_in_cloud_session(self):
         self.run_check(None, env={"CLAUDE_CODE_REMOTE": "true"})
 
+    def run_other_host(self, url, cfg_extra=None):
+        cfg = dict(baton.DEFAULTS, **(cfg_extra or {}))
+        with mock.patch.object(baton, "remote_url", return_value=url), \
+             mock.patch.object(baton, "_run_git", return_value=mock.Mock(stdout=url + "\n")), \
+             mock.patch.object(baton, "gh_repo", side_effect=AssertionError("only GitHub is asked")):
+            baton.check_visibility(Path("."), cfg)
+
+    def test_gitlab_refused_with_the_command_to_confirm(self):
+        with self.assertRaises(baton.BatonError) as e:
+            self.run_other_host("git@gitlab.com:team/app.git")
+        self.assertIn("baton init --private", str(e.exception))
+
+    def test_gitlab_confirmed_private_passes(self):
+        url = "https://gitlab.com/team/app.git"
+        self.run_other_host(url, {"confirmed_private": [baton.private_key(url)]})
+
+    def test_confirming_one_repo_does_not_cover_another(self):
+        with self.assertRaises(baton.BatonError):
+            self.run_other_host("https://bitbucket.org/team/other.git",
+                                {"confirmed_private": [baton.private_key("https://bitbucket.org/team/app.git")]})
+
+    def test_confirmation_ignores_credentials_and_dot_git(self):
+        self.assertEqual(baton.private_key("https://user:tok@gitlab.com/Team/App.git"),
+                         baton.private_key("https://gitlab.com/team/app"))
+
+    def test_confirmation_never_covers_a_public_github_repo(self):
+        with self.assertRaises(baton.BatonError):
+            self.run_check("PUBLIC", {"confirmed_private": [baton.private_key(self.URL)]})
+
+
+class ParentFolder(unittest.TestCase):
+    def test_child_repo_the_session_touched_comes_first(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d).resolve()
+            for name in ("alpha", "beta"):
+                (d / name / ".git").mkdir(parents=True)
+            (d / "notes").mkdir()
+            t = d / "s.jsonl"
+            t.write_text('{"cwd":"%s","message":"edit %s/beta/x.py"}\n' % (d, d))
+            self.assertEqual(baton.child_repos(d, t), [d / "beta"])
+            self.assertEqual(baton.child_repos(d, None), [d / "alpha", d / "beta"])
+            self.assertEqual(baton.child_repos(d / "notes", None), [])
+
 
 class Security(unittest.TestCase):
     def meta(self, **over):

@@ -6,13 +6,23 @@ get better as more people use it. Shipped work is in [CHANGELOG.md](../CHANGELOG
 
 ## Where we stand (December 2026)
 
-- **The space is real and funded.** YC's Fall 2026 requests for startups include "multiplayer AI":
-  teams that watch, redirect and hand off live agent sessions. Mosaic (YC S26) shares agent sessions
-  across a team. Skillsync (YC W26) moves context between coding agents. Conductor, Zed and others
-  are building team agent workspaces. Lore (Tanagram) turns a Claude Code or Codex session into a
-  shareable link, and SageOx (reportedly a $15M seed) loads shared team memory into every agent.
-  Claude Code's own cloud sessions can be shared read-only by link, and its users are asking for
-  team sharing (anthropics/claude-code#40981).
+- **The space is real and funded.** (Checked 2026-12-13; sources in the private competitor map.)
+  - Mosaic (YC S26), whose product is now called Ocean, lets a teammate pick up where someone left
+    off and reports about 2,000 installs and 37 orgs. It's the closest YC company.
+  - Zed Delta (Aug 2026, a Claude Code plugin since Oct) lets a teammate join a conversation plus
+    its uncommitted edits by link. Zed has raised $42M+.
+  - Bellows sells cross-agent "Hand over" at $19/seat ("Your agent hit its limit. The work kept going.").
+  - Entire ($60M seed, 5.4k stars) stores agent sessions as git refs a teammate can resume, without
+    encryption or uncommitted work.
+  - Others: Agent Relay, herdr and Jcode (YC F26/S26), SageOx (reportedly a $15M seed), Braid,
+    WorkLedger, Vibivibi (hosted E2E session sharing), cct (age-encrypted, own machines only),
+    SessionFS, Supafork, Kungfu, cli-continues, Warp session sharing. Skillsync (YC W26) has
+    pivoted to agent skills. Lore has moved to lore.link.
+  - Native tools have mostly solved resuming *your own* work elsewhere: Claude teleport and Remote
+    Control, Codex handoff and `--cloud`, Cursor (now Grok Build) cloud agents, Copilot CLI `/share`.
+    Handing to *another person* is still read-only or same-account in all of them. Users ask for it
+    in anthropics/claude-code#98937 (open) and #11455; #40981 was closed as a duplicate.
+  - YC's Fall 2026 "multiplayer AI" request is only confirmed from secondary sources so far.
 - **Converting a session between AI tools is already free.** sessport, txcript (from Skillsync) and
   casr all do it. baton 0.10 does it too, but it's table stakes, not a moat.
 - **Platform risk.** Anthropic, OpenAI and Google can each add sharing inside their own tool. None
@@ -23,7 +33,11 @@ get better as more people use it. Shipped work is in [CHANGELOG.md](../CHANGELOG
   - a brief;
   - who owns it next (inbox, relay);
   - usage lending with limits;
-  - no server, because it runs through a repo the team already has.
+  - no baton server, because it runs through a repo the team already has (unattended cloud runs
+    use GitHub and claude.ai routines).
+- **What isn't unique:** checking a handoff's claims. tagteam-ai, handoffmd, relevio, Succession and
+  WorkLedger all check handoffs against git or evidence. No tool found combines handing off to another
+  person, switching AI tools, uncommitted code, encryption to the recipient and no server.
 
 ## Customer signal to follow up
 

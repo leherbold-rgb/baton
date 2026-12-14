@@ -100,6 +100,7 @@ DEFAULTS = {
     "chain_statusline": None,  # your previous statusline command, rendered before baton's segment
     "allow_public": False,
     "allow_unverified": False,     # push to github.com even when its privacy can't be confirmed
+    "confirmed_private": [],       # non-GitHub remotes you confirmed are private (`baton init --private`)
     "redact_patterns": [],
     "redact_high_entropy": True,
     "encrypt": "auto",             # auto: encrypt conversations to their recipients when possible | required | pq-only | off
@@ -339,6 +340,36 @@ def git_env(root, extra=None):
         env.setdefault("GIT_COMMITTER_NAME", "baton")
         env.setdefault("GIT_COMMITTER_EMAIL", "baton@localhost")
     return env
+
+
+def child_repos(cwd, transcript=None):
+    """Git repos directly under cwd; if the session's transcript mentions some of them, only those."""
+    try:
+        kids = sorted(d for d in Path(cwd).iterdir() if d.is_dir() and (d / ".git").exists())
+    except OSError:
+        return []
+    text = ""
+    if isinstance(transcript, (str, Path)) and Path(transcript).is_file():
+        try:
+            with open(str(transcript), "rb") as f:
+                text = f.read(32 << 20).decode("utf-8", "replace")
+        except OSError:
+            pass
+    touched = [d for d in kids if str(d) + "/" in text or str(d) + '"' in text]
+    return touched or kids
+
+
+def not_in_repo(cwd, transcript, local):
+    """Why a manual push from outside any repo sent nothing, and the exact way out."""
+    kids = child_repos(cwd, transcript)
+    repo = shlex.quote(str(kids[0])) if len(kids) == 1 else "<repo>"
+    msg = ("not sent: %s isn't inside a git repo (a Claude session started in a parent folder?), "
+           "so the conversation is only backed up locally:\n  %s\n" % (cwd, local))
+    if len(kids) > 1:
+        msg += "  Repos here: %s\n" % ", ".join(d.name for d in kids)
+    return msg + ("  Send it through the repo:  cd %s && baton push\n"
+                  "  Or always hand off sessions started outside a repo through it:  baton init --repo %s"
+                  % (repo, repo))
 
 
 def find_git_root(path):
@@ -1061,6 +1092,16 @@ def real_host(host):
     return host
 
 
+def private_key(url):
+    """One spelling per remote (scheme, user, credentials, .git and case ignored) for `baton init --private`."""
+    u = scrub_url(url or "").strip().lower()
+    u = re.sub(r"^[a-z][a-z0-9+.\-]*://", "", u)
+    u = re.sub(r"^[^/@:]+@", "", u)
+    u = re.sub(r"^([^/:]+):(?!\d+/)", r"\1/", u)      # scp-like host:org/repo
+    u = re.sub(r"^([^/:]+):\d+/", r"\1/", u)          # an explicit port
+    return re.sub(r"(\.git)?/*$", "", u)
+
+
 def check_visibility(root, cfg):
     """Refuse to put transcripts anywhere we can't confirm is private."""
     url = remote_url(root, cfg["remote"])
@@ -1072,11 +1113,11 @@ def check_visibility(root, cfg):
     if cfg.get("allow_public") or host is None:
         return                                  # local path: nothing leaves the machine
     if host != "github.com":
-        if cfg.get("allow_unverified"):
+        if cfg.get("allow_unverified") or private_key(push_url) in (cfg.get("confirmed_private") or []):
             return
         die("baton can't check whether %s repos are private, so it won't push session transcripts to %s.\n"
-            "  If this repo is private, set \"allow_unverified\": true in %s." % (host, scrub_url(push_url),
-                                                                               BATON_HOME / "config.json"))
+            "  If this repo is private, confirm it once (only this remote is trusted):\n"
+            "    cd %s && baton init --private" % (host, scrub_url(push_url), shlex.quote(str(root))))
     if "github.com" not in push_url:            # an SSH alias for github.com: ask GitHub about the real repo
         m = re.search(r"[:/]([^/:]+/[^/]+?)(?:\.git)?/?$", push_url)
         url = "https://github.com/%s" % m.group(1) if m else url
@@ -2127,6 +2168,8 @@ def cmd_push(args, push=True):
             meta_bytes = (json.dumps(meta, indent=2) + "\n").encode("utf-8")
             (local / "meta.json").write_bytes(meta_bytes)
         if push and not root:
+            if not args.auto:
+                die(not_in_repo(cwd, transcript, local))
             say("baton: %s isn't a git repo, so this is a local backup only." % cwd, err=True)
         enc_keys, enc_info, enc_classic = (None, None, [])
         if push and root and transcript:
@@ -6278,6 +6321,30 @@ def cmd_status(args):
     return 0
 
 
+def confirm_private(cfg, on):
+    """`baton init --private [off]`: the user vouches that this repo's remote (GitLab, Bitbucket, ...) is private."""
+    root = find_git_root(Path(os.getcwd()))
+    if not root:
+        die("run `baton init --private` inside the repo you're confirming.")
+    url = remote_url(root, cfg["remote"])
+    if not url:
+        die("no git remote '%s' in %s (set one, or `baton init --remote <name>`)." % (cfg["remote"], root))
+    p = _run_git(["remote", "get-url", "--push", cfg["remote"]], root, None, None, None, True)
+    push_url = p.stdout.strip() or url
+    key = private_key(push_url)
+    keep = [k for k in (cfg.get("confirmed_private") or []) if k != key]
+    if not on:
+        cfg["confirmed_private"] = keep
+        say("baton ▸ %s is no longer confirmed private; baton won't send transcripts there." % scrub_url(push_url))
+        return
+    if real_host(remote_host(push_url)) == "github.com":
+        say("baton ▸ %s is on GitHub, which baton asks directly; nothing to confirm." % scrub_url(push_url))
+        return
+    cfg["confirmed_private"] = keep + [key]
+    say("baton ▸ confirmed %s is private: baton will send session transcripts there (only this remote)."
+        % scrub_url(push_url))
+
+
 def cmd_init(args):
     cfg = load_config()
     interactive = tty()
@@ -6309,6 +6376,8 @@ def cmd_init(args):
         cfg["notify_webhook"] = None if args.webhook == "off" else args.webhook
     if args.encrypt:
         cfg["encrypt"] = args.encrypt
+    if args.private:
+        confirm_private(cfg, args.private == "on")
     save_config(cfg)
     say("saved %s" % (BATON_HOME / "config.json"))
     say(json.dumps({k: cfg[k] for k in ("name", "partner", "threshold", "watch", "auto_action", "remote")}, indent=2))
@@ -7491,6 +7560,8 @@ def main(argv=None):
     p.add_argument("--encrypt", choices=list(ENCRYPT_MODES), help="encrypt conversations to their recipients "
                    "(pq-only: only to post-quantum keys, never a classic copy)")
     p.add_argument("--repo", help="repo to hand off through when a Claude session isn't inside one ('off' to clear)")
+    p.add_argument("--private", nargs="?", const="on", choices=["on", "off"],
+                   help="confirm this repo's remote is private, for hosts baton can't check (GitLab, Bitbucket...)")
     p.add_argument("--auto-continue", choices=["on", "off"], help="automatic handoffs ask your partner's agent to keep going")
     p.set_defaults(fn=cmd_init)
 

@@ -34,8 +34,10 @@ runs `baton setup`, which:
 Restart Claude Code or reload the VS Code window afterwards. Both of you need push access to the
 project repo. Requires git and Python 3.8+ (both ship with macOS's command line tools), plus the GitHub CLI
 (`gh`, logged in) for GitHub remotes: baton uses it to confirm a repo is private before pushing,
-and won't push if it can't. To push without that check, set `"allow_unverified": true` in
-`~/.baton/config.json`.
+and won't push if it can't. baton can't ask GitLab, Bitbucket or other hosts, so for those run
+`baton init --private` inside the repo once to confirm its remote is private (only that remote is
+trusted; `baton init --private off` takes it back). To push anywhere without checking, set
+`"allow_unverified": true` in `~/.baton/config.json`.
 
 ## Use
 
@@ -303,6 +305,7 @@ so `/handoff` goes straight back to them.
 | `baton export [--from X] [-o FILE]` | a handoff as Markdown for any tool (Cursor, Codex, a PR) |
 | `baton repo create [--invite USER] [--handoff]` | no repo for this project yet? make a private one |
 | `baton init --repo PATH` | hand off sessions that aren't inside a repo through this one |
+| `baton init --private [off]` | confirm this repo's remote is private, for hosts baton can't check (GitLab, Bitbucket) |
 | `baton init --webhook URL` | tell Slack, Discord or any webhook about handoffs |
 | `baton guide` (or `/baton:help`) | a tour of every command, with your names filled in |
 | `baton update` | pull the latest baton |

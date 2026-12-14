@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **A push that sends nothing says so.** `baton push` from a folder above the repo (a Claude session
+  started in `~/code`, say) used to make a local backup and exit 0, so it looked like the handoff went
+  out. It now exits non-zero with "not sent", names the repo the session worked in, and gives the exact
+  fix: `cd <repo> && baton push`, or `baton init --repo <repo>`. Hook-driven pushes are unchanged.
+- **`baton init --private`** confirms a GitLab, Bitbucket or other non-GitHub remote is private, so
+  baton sends transcripts there. Only that exact remote is trusted (a changed remote must be confirmed
+  again), and GitHub repos are still checked with GitHub. The refusal now prints this command instead
+  of asking you to edit config.json.
+
 - **Proven pickup.** A handoff note can say "tests pass" for work that never landed. After `baton pull`,
   baton now offers to re-run the sender's last test command on the receiver's machine: it shows the
   exact command (control characters stripped, only a single-line command that looks like a test run)

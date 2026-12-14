@@ -542,6 +542,35 @@ out="$(cd "$LEO" && asleo "$BATON" push --session "$S9" --note "from my home fol
 check "pushed through the configured repo" bash -c "git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:meta.json | grep -q '$S9'"
 asleo "$BATON" init --repo off >/dev/null
 
+echo "parent folder: a session started above the repo is refused loudly, with the fix"
+PAR="$LEO/parent"; mkdir -p "$PAR/notes"; gitc clone -q "$T/r5.git" "$PAR/proj" 2>/dev/null
+gitc clone -q "$T/r5.git" "$PAR/other" 2>/dev/null
+PAR_REAL="$(cd "$PAR" && pwd -P)"; S10="10101010-0000-0000-0000-000000000010"; mksession "$LEO" "$PAR_REAL" "$S10"
+echo '{"type":"assistant","cwd":"'"$PAR_REAL"'","message":{"role":"assistant","content":"edited '"$PAR_REAL"'/proj/a.txt"}}' >> "$LEO/.claude/projects/$(ENC "$PAR_REAL")/$S10.jsonl"
+out="$(cd "$PAR" && asleo "$BATON" push --session "$S10" 2>&1)" && { echo "$out"; fail "push from a parent folder should exit non-zero"; }
+check "it says nothing was sent" grep -q "not sent" <<<"$out"
+check "and names the repo the session worked in" grep -qF "cd $PAR_REAL/proj && baton push" <<<"$out"
+check "and the default-repo fix" grep -qF "baton init --repo $PAR_REAL/proj" <<<"$out"
+check "the conversation is still backed up" grep -q "backed up" <<<"$out"
+
+echo "other git hosts: refused with the exact command, then sendable once confirmed private"
+GL="$LEO/code/gl-app"; gitc clone -q "$T/r5.git" "$GL" 2>/dev/null
+( cd "$GL" && git remote set-url origin "https://gitlab.invalid/team/gl-app.git" )
+GL_REAL="$(cd "$GL" && pwd -P)"; S11="11111111-0000-0000-0000-000000000011"; mksession "$LEO" "$GL_REAL" "$S11"
+out="$(cd "$GL" && asleo "$BATON" push --session "$S11" 2>&1)" && { echo "$out"; fail "an unconfirmed gitlab remote should be refused"; }
+check "the refusal names the command to run" grep -q "baton init --private" <<<"$out"
+out="$(cd "$GL" && asleo "$BATON" init --private 2>&1)" || { echo "$out"; fail "init --private failed"; }
+check "init --private confirms this repo's remote" grep -q "gitlab.invalid/team/gl-app" "$LEO/.baton/config.json"
+check "without turning on allow_unverified" bash -c '! grep -q "\"allow_unverified\": true" "$1"' _ "$LEO/.baton/config.json"
+out="$(cd "$GL" && asleo "$BATON" push --session "$S11" 2>&1)" || true
+check "the confirmed repo is no longer refused for privacy" bash -c '! grep -qE "can.t check whether|init --private" <<<"$1"' _ "$out"
+( cd "$GL" && git remote set-url origin "https://gitlab.invalid/team/elsewhere.git" )
+out="$(cd "$GL" && asleo "$BATON" push --session "$S11" 2>&1)" && fail "a new remote must be confirmed again"
+check "a changed remote needs its own confirmation" grep -q "baton init --private" <<<"$out"
+( cd "$GL" && git remote set-url origin "https://gitlab.invalid/team/gl-app.git" )
+out="$(cd "$GL" && asleo "$BATON" init --private off 2>&1)" || { echo "$out"; fail "init --private off failed"; }
+check "init --private off withdraws it" bash -c '! grep -q "gitlab.invalid" "$1"' _ "$LEO/.baton/config.json"
+
 
 echo "watch: defers on a busy machine, beacon + team, local-vs-cloud routing, ask, usage caps"
 cat > "$T/fakeclaude/claude" <<'SH'
