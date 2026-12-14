@@ -1147,6 +1147,10 @@ check "leo's branch is checked out in jo's clone" [ "$(cd "$JR" && git rev-parse
 check "leo's conversation is resumable on jo's machine" bash -c "ls '$JO/.claude/projects/$(ENC "$JR_REAL")/'*.jsonl >/dev/null 2>&1"
 check "it says where a hand-back goes" grep -q "hand back .*it goes back to leo" <<<"$out"
 check "jo's baton hands back to leo by default" grep -q '"partner": "leo"' "$JO/.baton/config.json"
+check "the join published jo's encryption key on the repo" git --git-dir="$T/remote.git" show-ref --verify --quiet refs/baton/jo/policy
+pv="$(cd "$LR" && BATON_ENCRYPT=auto asleo "$BATON" push --to jo --preview 2>&1)" || { echo "$pv"; fail "preview to jo failed"; }
+grep -q "encrypted so only .*jo can read it" <<<"$pv" || echo "$pv" | sed 's/^/    /'
+check "so leo's first handoff after the join is encrypted to jo" bash -c 'grep -q "encrypted so only .*jo can read it" <<<"$1" && ! grep -q "NOT encrypted" <<<"$1"' _ "$pv"
 out="$(cd "$JR" && asjo "$BATON" push --note "jo: done, over to you" 2>&1)" || { echo "$out"; fail "jo's hand-back failed"; }
 check "jo hands back to leo with a plain push" grep -q "handed off to leo" <<<"$out"
 info="$(cd "$LR" && asleo "$BATON" pull --from jo --info 2>&1)"
@@ -1155,5 +1159,13 @@ out="$(cd "$JO" && asjo "$BATON" pull "$T/remote.git" --from leo --preview 2>&1)
 check "pull <link> from anywhere reuses the clone jo has" bash -c 'grep -q "using your clone at" <<<"$1" && [ ! -e "$2" ]' _ "$out" "$JO/code/remote-2"
 out="$(cd "$JO" && asjo "$BATON" pull 'ext::sh -c touch% /tmp/baton-pwned' 2>&1)" && fail "a hostile link should be refused"
 check "a link that isn't one is refused before anything runs" grep -q "isn't a pickup link" <<<"$out"
+KIM="$T/Users/kim"; mkdir -p "$KIM"
+askim() { HOME="$KIM" GIT_CONFIG_GLOBAL=/dev/null CLAUDE_CODE_SESSION_ID= "$@"; }
+askim "$BATON" init --name kim >/dev/null
+out="$(cd "$KIM" && askim "$BATON" pull "$T/remote.git" --from nobody 2>&1)" && fail "pull from nobody should fail"
+check "a pickup that fails sets no partner" bash -c '! grep -q "\"partner\": \"" "$1"' _ "$KIM/.baton/config.json"
+out="$(cd "$KIM" && askim "$BATON" pull "$T/remote.git" --from leo 2>&1)" || { echo "$out"; fail "kim's pull <link> failed"; }
+check "pull <link> with no partner takes over in the clone it made" bash -c 'grep -q "took over from leo" <<<"$1" && [ -d "$2/.git" ] && [ ! -e "$2-2" ]' _ "$out" "$KIM/code/remote"
+check "and makes the sender the partner, so the hand-back goes home" bash -c 'grep -q "it goes back to leo" <<<"$1" && grep -q "\"partner\": \"leo\"" "$2"' _ "$out" "$KIM/.baton/config.json"
 
 printf '\n\033[32mall %d checks passed\033[0m\n' "$pass"

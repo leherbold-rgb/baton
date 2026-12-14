@@ -2886,12 +2886,10 @@ def cmd_pull(args):
     who = pick_handoff(handoffs, cfg, cfg["name"] if getattr(args, "mine", False) else args.frm)
     ref, meta = handoffs[who]
     back_to = cfg.get("partner")
+    new_partner = None
     if (not back_to and base_name(who) != base_name(cfg["name"]) and not args.info and not getattr(args, "preview", False)
             and not args.cloud and not getattr(args, "branch_as", None) and not os.environ.get("BATON_NIGHT")):
-        back_to = base_name(who)        # so /handoff goes back to whoever handed you this, with no setup
-        saved = load_config()
-        saved["partner"] = back_to
-        save_config(saved)
+        back_to = new_partner = base_name(who)   # so /handoff goes back to whoever handed you this, with no setup
     brief = sgit(store, "cat-file", "blob", ref + ":HANDOFF.md") if meta.get("has_brief") else None
 
     if args.info:
@@ -2935,6 +2933,7 @@ def cmd_pull(args):
         save_undo(root, undo)
         mark_seen(root, who, meta.get("created_ts", 0))
         remember_relay(root, cfg, meta)
+        save_partner(new_partner)
         return hand_to_other_agent(root, store, ref, meta, who, brief, notes + hints, target,
                                    launch=not getattr(args, "no_launch", False))
     sid = dest_cwd = None
@@ -2968,6 +2967,7 @@ def cmd_pull(args):
     save_undo(root, undo)
     mark_seen(root, who, meta.get("created_ts", 0))
     remember_relay(root, cfg, meta)
+    save_partner(new_partner)       # only now: the takeover worked
     enforce_backup_cap(cfg)
 
     say("baton ▸ took over from %s%s\n%s" % (who, "" if sid else " (code + brief, no conversation)", describe(meta, brief)))
@@ -3006,6 +3006,15 @@ def cmd_pull(args):
 
 AGENT_CLIS = {"codex": ["codex"], "cursor": ["cursor-agent"], "gemini": ["gemini", "-i"], "copilot": ["copilot", "-i"],
               "opencode": ["opencode", "--prompt"]}
+
+
+def save_partner(name):
+    """After a successful pickup with no partner set: the sender becomes who /handoff goes back to."""
+    if name:
+        saved = load_config()
+        if not saved.get("partner"):
+            saved["partner"] = name
+            save_config(saved)
 
 
 def write_briefing_file(root, store, ref, meta, who, brief, notes):
@@ -5661,9 +5670,11 @@ def cmd_setup(args):
                     fix_icloud(r, cfg)
                 except BatonError as e:
                     say("  couldn't fix %s: %s" % (r, e))
-    setup_continuation(cfg, args)
+    published = setup_continuation(cfg, args)
     say("")
     if pick and here:
+        if not published and my_age_key():
+            publish_policy(here, cfg)       # your key on the repo, so handoffs to you can be encrypted from now on
         return setup_pickup(cfg, pick, here)
     say("  Your teammate runs this one line (in Claude Code, type ! first):")
     say("    " + join_line(cfg, pickup_link(here, cfg) if here and remote_url(here, cfg["remote"]) else None))
@@ -5687,7 +5698,8 @@ def setup_pickup(cfg, pick, root):
 
 
 def setup_continuation(cfg, args):
-    """The one question: when your teammate runs out of usage, should your Claude keep their work going?"""
+    """The one question: when your teammate runs out of usage, should your Claude keep their work going?
+    True if it shared your policy (and with it your encryption key) on the repo."""
     choice = getattr(args, "continue_", None)
     partner = cfg.get("partner")
     if not partner:
@@ -5724,6 +5736,7 @@ def setup_continuation(cfg, args):
         try:
             watch_service(cfg, ns)
             publish_policy(root, cfg)
+            return True
         except BatonError as e:
             say("  ! couldn't start the watcher: %s" % e)
         return
@@ -5731,6 +5744,7 @@ def setup_continuation(cfg, args):
     say("  Cloud agent, once, no token shared: run `baton cloud prompt` here and follow its four steps")
     say("  (/baton:cloud in Claude Code does them with you).")
     publish_policy(root, cfg)
+    return True
 
 
 GUIDE = """baton {version}: hand your Claude Code work to {partner} (or anyone), and get it back.
@@ -5911,40 +5925,35 @@ def clone_for_link(info, cfg):
     here = find_git_root(Path(os.getcwd()))
     if here and same_remote(remote_url(here, cfg["remote"]), info["url"]):
         return here
-    for sub in CLONE_SEARCH:
-        base = HOME / sub if sub else HOME
-        try:
-            dirs = [d for d in base.iterdir() if d.is_dir() and not d.name.startswith(".")
-                    and d.name not in ("Library", "Documents", "Desktop", "node_modules")] if base.is_dir() else []
-        except OSError:
-            continue
-        for d in sorted(dirs):
-            if (d / ".git").exists() and not icloud_location(d) and same_remote(config_remote_url(d, cfg["remote"]),
-                                                                                info["url"]):
-                say("baton ▸ using your clone at %s" % d)
-                return d.resolve()
+    hits = find_clones(info["url"], BATON_HOME)
+    if hits:
+        say("baton ▸ using your clone at %s" % hits[0])
+        return hits[0]
     name = re.sub(r"\.git$", "", Path(info["url"].rstrip("/")).name) or "project"
-    name = re.sub(r"^.*:", "", name) or "project"
+    name = re.sub(r"[^A-Za-z0-9_.-]", "-", re.sub(r"^.*:", "", name)) or "project"
     dest, n = HOME / "code" / name, 2
     while dest.exists():
         dest, n = HOME / "code" / ("%s-%d" % (name, n)), n + 1
     dest.parent.mkdir(parents=True, exist_ok=True)
     say("baton ▸ you don't have this repo yet: cloning it to %s" % dest)
-    if info.get("slug") and shutil.which("gh"):     # gh knows your login and protocol: private repos just work
-        p = subprocess.run(["gh", "repo", "clone", info["slug"], str(dest), "--", "-q"], capture_output=True,
-                           text=True, timeout=NET_TIMEOUT * 3)
-        if p.returncode != 0:
-            shutil.rmtree(str(dest), ignore_errors=True)
-            die("couldn't clone %s: %s\n  Accept the repo invitation first (https://github.com/%s/invitations), "
-                "and make sure `gh auth status` is logged in." % (info["slug"], scrub(p.stderr.strip()).splitlines()[-1]
-                                                                  if p.stderr.strip() else "gh failed", info["slug"]))
-    else:
-        try:
-            git("clone", "-q", "--", info["url"], str(dest), timeout=NET_TIMEOUT * 3)
-        except BatonError as e:
-            shutil.rmtree(str(dest), ignore_errors=True)
-            die("couldn't clone %s: %s\n  Do you have access to it? Ask your teammate to run `baton invite --github "
-                "<your-username>`." % (scrub_url(info["url"]), str(e).splitlines()[0]))
+    cmd = (["gh", "repo", "clone", info["slug"], str(dest), "--", "-q"] if info.get("slug") and shutil.which("gh")
+           else ["git", "clone", "-q", "--", info["url"], str(dest)])    # gh knows your login: private repos just work
+    where = scrub_url(info["url"])
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
+                           timeout=NET_TIMEOUT * 3)
+    except subprocess.TimeoutExpired:
+        shutil.rmtree(str(dest), ignore_errors=True)
+        die("cloning %s timed out. Clone it yourself, then run `baton pull` inside it." % where)
+    except OSError as e:
+        shutil.rmtree(str(dest), ignore_errors=True)
+        die("couldn't clone %s: %s" % (where, e))
+    if p.returncode != 0:
+        shutil.rmtree(str(dest), ignore_errors=True)
+        err = scrub(p.stderr.strip().splitlines()[-1]) if (p.stderr or "").strip() else "clone failed"
+        die("couldn't clone %s: %s\n  If it's private, make sure you can see it (your teammate can run "
+            "`baton invite --github <your-username>`), and that git can log in (for GitHub: gh auth login)."
+            % (where, err))
     return dest.resolve()
 
 

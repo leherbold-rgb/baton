@@ -732,6 +732,36 @@ class PickupLinks(unittest.TestCase):
             self.assertFalse(baton.same_remote(str(real), "https://github.com/team/app"))
             self.assertFalse(baton.same_remote(None, str(real)))
 
+    def _clone_with(self, effect):
+        with tempfile.TemporaryDirectory() as home:
+            info = {"slug": None, "url": "https://git.example.com/team/app.git", "who": None, "pr": None}
+            calls = []
+
+            def run(cmd, **kw):
+                if "clone" not in cmd:                       # e.g. reading this checkout's remote
+                    return mock.Mock(returncode=1, stdout="", stderr="")
+                calls.append(kw)
+                Path(cmd[-1]).mkdir(parents=True)            # git had started writing the clone
+                return effect(cmd)
+            with mock.patch.object(baton, "HOME", Path(home)), mock.patch.object(baton.subprocess, "run", run):
+                with self.assertRaises(baton.BatonError) as e:
+                    baton.clone_for_link(info, {"remote": "origin"})
+            self.assertFalse((Path(home) / "code" / "app").exists(), "the half-made clone is removed")
+            self.assertEqual(calls[0]["env"].get("GIT_TERMINAL_PROMPT"), "0", "git never waits for a password")
+            return str(e.exception)
+
+    def test_clone_timeout_cleans_up(self):
+        def boom(cmd):
+            raise baton.subprocess.TimeoutExpired(cmd, 1)
+        self.assertIn("timed out", self._clone_with(boom))
+
+    def test_clone_failure_points_to_invite(self):
+        def fail(cmd):
+            return mock.Mock(returncode=128, stderr="fatal: repository not found\n")
+        msg = self._clone_with(fail)
+        self.assertIn("repository not found", msg)
+        self.assertIn("baton invite --github", msg)
+
     def test_webhook_carries_the_join_line(self):
         sent = []
 
