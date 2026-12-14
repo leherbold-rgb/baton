@@ -3297,7 +3297,14 @@ def checks_lines(checks):
 # last test command on the receiver's machine - only with the receiver's explicit consent - and tell the sender
 # what happened, tied to the exact commit it ran on.
 
-SHELL_META_RX = re.compile(r"[;&|`$<>(){}\\]")
+SHELL_META_RX = re.compile(r"[;&|`$<>(){}\\~*?!#]")
+# A "simple" command starts with a known test runner, nothing before it (env assignments count as compound).
+# Anything else can still be offered, but only ever runs after a person reads it and types y.
+SIMPLE_TEST_RX = re.compile(r"^(?:pytest|py\.test|python3? -m (?:pytest|unittest)|(?:npm|pnpm|yarn|bun)(?: run)? test"
+                            r"|npx (?:jest|vitest)|jest|vitest|go test|cargo test|rspec|mix test|make (?:test|check)"
+                            r"|(?:bash|sh) (?:\./)?tests?/[\w./-]+|\./tests?/[\w./-]+|mvn test|\./gradlew test|gradle test"
+                            r"|dotnet test|phpunit|tox)(?=\s|$)")
+PROOF_MAX_CMD = 160         # safe_checks cuts the command here without a marker: never offer one that long
 PROOF_TIMEOUT = 1800
 
 
@@ -3309,11 +3316,11 @@ def rerun_command(checks):
         return None, "the handoff recorded no test run"
     if "\n" in cmd or "\t" in cmd:
         return None, "the recorded command spans several lines"
-    if cmd.endswith("[truncated]"):
+    if cmd.endswith("[truncated]") or len(cmd) >= PROOF_MAX_CMD:
         return None, "the recorded command was cut short"
     if not TEST_CMD_RX.search(cmd):
         return None, "the recorded command doesn't look like a test run"
-    return cmd, bool(SHELL_META_RX.search(cmd))
+    return cmd, not SIMPLE_TEST_RX.match(cmd) or bool(SHELL_META_RX.search(cmd))
 
 
 def proof_consent(cmd, compound, who, mode):
@@ -3323,7 +3330,8 @@ def proof_consent(cmd, compound, who, mode):
     if mode != "yes" and not (tty() and sys.stdout.isatty()):
         return False
     if compound:
-        say("  ! this command does more than run one program (pipes, ;, &&, $, redirects): read it first.")
+        say("  ! this isn't just a test runner (it runs something else first, or uses pipes, ;, &&, $, ~, globs or "
+            "redirects): read it first.")
         if mode == "yes" and not (tty() and sys.stdout.isatty()):
             say("  ! not running a compound command without a person to confirm it; run `baton verify` in a terminal.")
             return False
