@@ -17,6 +17,7 @@ import hashlib
 import importlib
 import io
 import json
+import math
 import os
 import re
 import shlex
@@ -67,6 +68,9 @@ def _launcher():
     here = Path(__file__).resolve().parent / "baton"
     if here.exists():
         return here
+    running = Path(os.path.abspath(sys.argv[0])) if sys.argv and sys.argv[0] else None
+    if running and running.name == "baton" and running.is_file():
+        return running      # this install's own script, even when a hook runs it without it on PATH
     found = shutil.which("baton")
     return Path(found) if found else here
 
@@ -1157,11 +1161,13 @@ def save_known_keys(known):
 def published_keys(store, metas, who):
     """Every encryption key a person publishes, one per machine: {machine: (key, label)}."""
     pol = read_policy(store, who) or {}
+    machines = pol.get("machines")
     out = {}
-    for m, v in (pol.get("machines") or {}).items():
+    for m, v in (machines.items() if isinstance(machines, dict) else ()):
         pub = v.get("age") if isinstance(v, dict) else None
-        if isinstance(pub, str) and AGE_PUB_RX.match(pub):
-            out[str(m)] = (pub, str(v.get("label") or m)[:40])
+        if isinstance(pub, str) and AGE_PUB_RX.match(pub):     # whoever can push wrote these: no terminal escapes
+            m = clean(str(m))[:64]
+            out[m] = (pub, clean(str(v.get("label") or m))[:40])
     if not out:     # baton 0.9/0.10: one key per person
         pub = pol.get("age")
         if not pub and who in (metas or {}):
@@ -1181,9 +1187,13 @@ def teammate_keys(store, metas, who, first_sight=True, skip=None):
     pubs = {m: v for m, v in published_keys(store, metas, who).items() if v[0] != skip}
     if not pubs and skip:
         return [], [], None
+    known = load_known_keys()
+    if not pubs and known.get(who):     # trusted keys that vanished: refuse, or anyone who can push turns encryption off
+        return [], [], ("%s's encryption key CHANGED: you trust %d key(s) of theirs but they publish none now. If they "
+                        "turned encryption off, run `baton keys trust %s`; if not, someone may be trying to read your "
+                        "handoff" % (who, len(known[who]), who))
     if not pubs:
         return [], [], "%s hasn't published an encryption key yet (they need baton 0.9 and age)" % who
-    known = load_known_keys()
     pinned = known.get(who)
     if pinned is None:
         if not first_sight:
@@ -1325,10 +1335,13 @@ def plan_encryption(root, cfg, to):
         say("baton ▸ your other machine (%s) published a key. To let it read your handoffs, run here: "
             "baton keys trust %s" % (", ".join(own_new), me), err=True)
     targets = [base_name(to)] if to else sorted(set(base_name(w) for w in metas) - {me})
+    blocked = None      # a key that CHANGED or a NEW machine: with no --to too, never fall back to plaintext over it
     for who in targets:
         if who == me:
             continue
         got, new, err = teammate_keys(store, metas, who)
+        if not got and err and ("CHANGED" in err or "NEW machine" in err):
+            blocked = blocked or err
         if got and pq_only and not any(is_pq_key(k) for k in got):
             err = ("%s has no post-quantum key yet and encryption is set to pq-only. They can run "
                    "`baton keys upgrade`, then you run `baton keys trust %s`" % (who, who))
@@ -1348,7 +1361,7 @@ def plan_encryption(root, cfg, to):
         elif to:
             why = err
     if why or (len(names) < 2 and not (to and base_name(to) == me and len(keys) > 1)):
-        return None, why or "no teammate has published an encryption key yet", []
+        return None, why or blocked or "no teammate has published an encryption key yet", []
     return keys, names, classic
 
 
@@ -1377,9 +1390,15 @@ def cmd_keys(args):
         pubs = published_keys(store, metas, who)
         if who == base_name(cfg["name"]):
             pubs = {m: v for m, v in pubs.items() if v[0] != my_age_key()}
+        known = load_known_keys()
+        if not pubs and who != base_name(cfg["name"]) and known.get(who):
+            del known[who]
+            save_known_keys(known)
+            say("baton ▸ %s publishes no encryption key now: forgot the keys you trusted. Handoffs to them won't be "
+                "encrypted until they publish one again" % who)
+            return 0
         if not pubs:
             die("%s hasn't published a key%s." % (who, " from another machine" if who == base_name(cfg["name"]) else ""))
-        known = load_known_keys()
         known[who] = {m: pub for m, (pub, _) in pubs.items()}
         save_known_keys(known)
         for m, (pub, label) in sorted(pubs.items()):
@@ -1392,7 +1411,8 @@ def cmd_keys(args):
                                 "classic X25519, not post-quantum - run `baton keys upgrade`"))
     for who, machines in sorted(load_known_keys().items()):
         for m, pub in sorted(machines.items()):
-            say("trusted:    %-10s %s…%s%s%s" % (who, pub[:10], pub[-6:], "" if m == "legacy" else "  (machine %s)" % m[:6],
+            say("trusted:    %-10s %s…%s%s%s" % (clean(who), clean(pub[:10]), clean(pub[-6:]),
+                                                 "" if m == "legacy" else "  (machine %s)" % clean(m)[:6],
                                                  "" if is_pq_key(pub) else "  classic"))
     say("encryption: %s" % cfg.get("encrypt", "auto"))
     return 0
@@ -2616,6 +2636,14 @@ def safe_checks(chk):
     return out
 
 
+def finite(x):
+    """A real number: JSON also allows NaN, Infinity and integers too big for a float."""
+    try:
+        return isinstance(x, (int, float)) and math.isfinite(x)
+    except OverflowError:
+        return False
+
+
 def check_meta(meta, who, root):
     """A handoff's meta.json comes from whoever could push to the remote: validate before using any of it."""
     if not isinstance(meta, dict):
@@ -2624,8 +2652,8 @@ def check_meta(meta, who, root):
         if meta.get(k) is not None and not isinstance(meta[k], str):
             die("bad %s" % k)
         meta[k] = clean(meta.get(k))
-    if not isinstance(meta.get("created_ts"), (int, float)):
-        die("bad created_ts")
+    if not finite(meta.get("created_ts")):
+        die("bad created_ts")       # JSON allows NaN and Infinity
     meta["created_ts"] = min(float(meta["created_ts"]), time.time() + 300)    # no "newest forever" timestamps
     if meta.get("from") and slug(meta["from"]) != who:
         meta["claimed_from"] = meta["from"]
@@ -2641,6 +2669,8 @@ def check_meta(meta, who, root):
             s["rel_cwd"] = None                 # outside the repo: land in the repo root instead
         for k in ("title", "last_prompt"):
             s[k] = clean(s.get(k)) if isinstance(s.get(k), str) else None
+        if s.get("format") is not None and not isinstance(s.get("format"), str):
+            s["format"] = None
         if not isinstance(s.get("messages", 0), int):
             s["messages"] = 0
     c = meta.get("code")
@@ -2665,8 +2695,14 @@ def check_meta(meta, who, root):
                              for x in r][:12]
         for k in ("relay_id", "relay_owner"):
             meta[k] = clean(meta[k])[:80] if isinstance(meta.get(k), str) else None
+    for k, n in (("agent", 40), ("route_why", 300)):
+        meta[k] = clean(meta[k])[:n] if isinstance(meta.get(k), str) else None
+    usage = meta.get("usage")
+    meta["usage"] = {clean(k)[:20]: v for k, v in (usage.items() if isinstance(usage, dict) else ())
+                     if finite(v) and not isinstance(v, bool)}
     enc = meta.get("encrypted")
-    meta["encrypted"] = ({"to": [slug(x) for x in enc.get("to") or [] if isinstance(x, str)][:8], "format": "age/v1",
+    to = enc.get("to") if isinstance(enc, dict) else None
+    meta["encrypted"] = ({"to": [slug(x) for x in (to if isinstance(to, list) else []) if isinstance(x, str)][:8], "format": "age/v1",
                           "pq": enc.get("pq") is True} if isinstance(enc, dict) else None)
     env = meta.get("env_keys") if isinstance(meta.get("env_keys"), dict) else {}
     meta["env_keys"] = {k: [x for x in v if isinstance(x, str) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", x)]
@@ -4422,7 +4458,8 @@ def publish_policy(root, cfg):
             prev = (read_policy(store, cfg["name"]) or {}).get("machines")
         except BatonError:
             prev = None
-        machines = {m: v for m, v in (prev or {}).items() if isinstance(v, dict) and m != key_machine()}
+        machines = {m: v for m, v in (prev.items() if isinstance(prev, dict) else ())
+                    if isinstance(v, dict) and m != key_machine()}
         if policy["age"]:
             machines[key_machine()] = {"age": policy["age"], "label": os.uname().nodename[:40]}
         policy["machines"] = machines
