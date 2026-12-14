@@ -34,7 +34,8 @@ going?* That's it. The plugin brings the `baton` command with it; no separate in
 gemini extensions install https://github.com/leherbold-rgb/baton
 ```
 
-**In Codex**, add the marketplace, then open `/plugins` in Codex and install **baton**:
+**In Codex** (new and not yet tried in a real Codex: if it fails, use the terminal line below), add the
+marketplace, then open `/plugins` in Codex and install **baton**:
 
 ```
 codex plugin marketplace add leherbold-rgb/baton
