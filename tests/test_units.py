@@ -645,6 +645,65 @@ class HandoffChecks(unittest.TestCase):
         self.assertLess(len(s), 2100)
 
 
+class PickupFromAnyFolder(unittest.TestCase):
+    """A teammate's first pickup is one command: a repo link, from any folder, with or without a clone."""
+
+    def test_repo_links(self):
+        gh = "https://github.com/acme/app.git"
+        for link in ("https://github.com/acme/app", "https://github.com/acme/app/pull/12", "github.com/acme/app.git",
+                     "https://www.github.com/acme/app/tree/main/src", "https://github.com/acme/app#readme"):
+            self.assertEqual(baton.repo_from_link(link), gh, link)
+        for link in ("git@github.com:acme/app.git", "ssh://git@gitlab.com/a/b.git", "https://gitlab.com/a/b",
+                     "/srv/git/app.git"):
+            self.assertEqual(baton.repo_from_link(link), link)
+        for junk in ("hello", "", "rm -rf /", "leo", "--upload-pack=touch /tmp/x.git", "-oProxyCommand=x@h:r"):
+            self.assertIsNone(baton.repo_from_link(junk), junk)
+
+    def test_pickup_link_is_clickable_and_has_no_credentials(self):
+        cfg = {"remote": "origin", "name": "leo"}
+        for remote, want in (("git@github.com:acme/app.git", "https://github.com/acme/app"),
+                             ("https://x-access-token:ghs_abc@github.com/acme/app.git", "https://github.com/acme/app"),
+                             ("https://bob:pw@git.example.com/team/app.git", "https://git.example.com/team/app.git"),
+                             ("/srv/my repos/app.git", "'/srv/my repos/app.git'")):
+            with mock.patch.object(baton, "remote_url", return_value=remote):
+                self.assertEqual(baton.pickup_link(Path("/r"), cfg), want, remote)
+                self.assertTrue(baton.invite_line(cfg, Path("/r")).endswith("--partner leo --pickup " + want))
+        self.assertTrue(baton.invite_line(cfg).endswith("--partner leo"))
+
+    def test_handoff_pr_page_gives_the_one_line(self):
+        meta = {"from": "leo", "created_at": "now", "code": {"branch": "main", "head": "a" * 40}}
+        body = baton.pickup_card({}, meta, None, "acme/app")
+        self.assertIn("--partner leo --pickup https://github.com/acme/app`", body)
+        self.assertIn("`baton pull https://github.com/acme/app --from leo`", body)
+        self.assertIn("In your clone of this repo", baton.pickup_card({}, meta, None))
+
+    def test_finds_an_existing_clone_or_clones_one(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t).resolve()
+            home, cfg = t / "home", {"remote": "origin", "name": "eli"}
+            run = lambda *a, **k: baton.subprocess.run(a, check=True, capture_output=True, **k)
+            run("git", "init", "-q", "--bare", str(t / "app.git"))
+            with mock.patch.object(baton, "HOME", home), mock.patch.object(baton, "BATON_HOME", home / ".baton"), \
+                    mock.patch.object(baton, "say"), mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": "/dev/null"}):
+                (home / "code" / "app").mkdir(parents=True)       # an unrelated folder with the same name
+                cwd = os.getcwd()
+                os.chdir(str(t))
+                try:
+                    fresh = baton.clone_for_link(str(t / "app.git"), cfg)
+                    self.assertEqual(fresh, (home / "code" / "app-2").resolve())
+                    self.assertTrue((fresh / ".git").is_dir())
+                    self.assertEqual(baton.clone_for_link(str(t / "app.git"), cfg), fresh)   # found, not cloned twice
+                    self.assertEqual(baton.clone_for_link(str(fresh), cfg), fresh)            # a path to the clone
+                    with self.assertRaises(baton.BatonError) as e:
+                        baton.clone_for_link(str(t / "missing.git"), cfg)
+                    self.assertIn("couldn't clone", str(e.exception))
+                    self.assertFalse((home / "code" / "missing").exists())                 # no half-made clone left
+                    with self.assertRaises(baton.BatonError):
+                        baton.clone_for_link("not a repo", cfg)
+                finally:
+                    os.chdir(cwd)
+
+
 if __name__ == "__main__":
     sys.argv = [sys.argv[0], "-v"] + sys.argv[1:]
     unittest.main()

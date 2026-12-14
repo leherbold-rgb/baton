@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **A teammate's first pickup is one line, from any folder.** Every handoff receipt now says
+  `baton pull <repo link> --from you`, which works from any folder: baton finds the receiver's clone
+  of that repo, or clones it into `~/code`. A teammate who has never used baton gets one line that
+  installs it and picks the work up (`install.sh ... --partner you --pickup <repo link>`). Before,
+  the receipt said `baton pull --from you`, which fails outside the repo and never said which repo.
+- `baton setup` and `baton invite` run inside the repo put `--pickup <repo link>` in the invite
+  line. Run before the first handoff, it shares the receiver's encryption key on the repo, so the
+  first handoff is already encrypted instead of going out readable by anyone with repo access.
+- The handoff PR page says the same one line, and `/pickup` accepts a repo link.
+
 ## 0.10.0
 
 Any AI, Claude optional: work moves between people and between tools.

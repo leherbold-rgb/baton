@@ -2197,7 +2197,12 @@ def cmd_push(args, push=True):
              mark="✓" if verified else "!")
     tick("backup", str(local))
     if pushed:
-        tick("next", "%s runs:  baton pull --from %s" % (to or "your teammate", cfg["name"]), mark="→")
+        link = pickup_link(root, cfg)
+        tick("next", "%s runs, in any folder:  baton pull %s --from %s" % (to or "your teammate", link, cfg["name"]),
+             mark="→")
+        if not on_repo(store, to, root, cfg["remote"]):
+            tick("", "no baton yet? this one line installs it and picks this up:", mark=" ")
+            tick("", "curl -fsSL %s | bash -s -- --partner %s --pickup %s" % (INSTALL_URL, cfg["name"], link), mark=" ")
         targets = wake_targets(cfg, to, auto_only=args.auto and not getattr(args, "wake", False))
         route = meta.get("route")
         if route in ("local", "none"):
@@ -2818,10 +2823,14 @@ IMPORT_NOTES = []
 
 def cmd_pull(args):
     cfg = load_config()
-    cwd = Path(args.cwd or os.getcwd()).resolve()
-    root = repo_root(cwd)
+    if getattr(args, "repo", None):
+        root = clone_for_link(args.repo, cfg)
+    else:
+        cwd = Path(args.cwd or os.getcwd()).resolve()
+        root = repo_root(cwd)
     if not root:
-        die("run `baton pull` inside your clone of the project repo.")
+        die("run `baton pull` inside your clone of the project repo, or give it the repo from any folder:\n"
+            "  baton pull <repo URL or GitHub link>   (it finds your clone, or clones it to ~/code)")
     store, handoffs = fetch_handoffs(root, cfg)
     who = pick_handoff(handoffs, cfg, cfg["name"] if getattr(args, "mine", False) else args.frm)
     ref, meta = handoffs[who]
@@ -3661,6 +3670,98 @@ def find_clones(url, exclude):
     return hits
 
 
+def repo_from_link(link):
+    """The repo a pickup link points at: git URLs as they are; a GitHub web link (the repo page, a handoff PR,
+    a file) becomes its clone URL. None if it doesn't look like a repo at all."""
+    s = (link or "").strip()
+    if s.startswith("-"):           # never let a link become an option to git clone
+        return None
+    m = re.match(r"^(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?(?:[/?#].*)?$", s, re.I)
+    if m:
+        return "https://github.com/%s/%s.git" % (m.group(1), m.group(2))
+    if re.match(r"^[a-z][a-z0-9+.\-]*://\S+$", s, re.I) or re.match(r"^[^/\s@:]+@[^/\s:]+:\S+$", s):
+        return s
+    if s.startswith(("/", "~")) or s.endswith(".git"):
+        return s
+    return None
+
+
+def clone_for_link(link, cfg):
+    """Your clone of the repo a link points at, from any folder: this one, one baton finds, or a fresh one in ~/code.
+
+    This is what makes a teammate's first pickup one command: they don't need to know where the repo is,
+    or have it cloned at all.
+    """
+    p = Path(link).expanduser()
+    if p.is_dir() and not str(link).endswith(".git"):
+        root = repo_root(p)
+        if not root:
+            die("%s isn't inside a git repo." % link)
+        return root
+    url = repo_from_link(link)
+    if not url:
+        die("'%s' isn't a repo link. Use the repo's URL (as in `git clone <url>`), a GitHub link to it, or the path "
+            "to your clone." % clean(str(link))[:200])
+    if url.startswith("~"):
+        url = os.path.expanduser(url)
+    want = norm_url(url)
+    here = repo_root(Path(os.getcwd()))
+    if here and norm_url(remote_url(here, cfg["remote"]) or "") == want:
+        return here
+    hits = find_clones(url, BATON_HOME)
+    if hits:
+        say("baton ▸ using your clone of %s at %s" % (scrub_url(url), hits[0]))
+        return hits[0]
+    name = re.sub(r"[^A-Za-z0-9_.-]", "-", re.sub(r"(\.git)?/*$", "", url).replace(":", "/").split("/")[-1]) or "repo"
+    base = HOME / "code"
+    dest = base / name
+    n = 2
+    while dest.exists():
+        dest, n = base / ("%s-%d" % (name, n)), n + 1
+    say("baton ▸ no clone of %s on this computer yet; cloning it to %s" % (scrub_url(url), dest))
+    base.mkdir(parents=True, exist_ok=True)
+    gh = re.match(r"^https://github\.com/([^/]+/[^/]+?)\.git$", url)
+    cmd = (["gh", "repo", "clone", gh.group(1), str(dest), "--", "-q"] if gh and shutil.which("gh")   # gh's login + protocol
+           else ["git", "clone", "-q", "--", url, str(dest)])
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           env=dict(os.environ, GIT_TERMINAL_PROMPT="0"), timeout=max(NET_TIMEOUT, 600))
+    except subprocess.TimeoutExpired:
+        shutil.rmtree(str(dest), ignore_errors=True)
+        die("cloning %s timed out. Clone it yourself, then run `baton pull` inside it." % scrub_url(url))
+    if p.returncode != 0:
+        shutil.rmtree(str(dest), ignore_errors=True)
+        err = scrub((p.stderr or "").strip().splitlines()[-1] if (p.stderr or "").strip() else "git clone failed")
+        die("couldn't clone %s: %s\n  If it's private, make sure you can see it (your teammate can run "
+            "`baton invite --github <your-username>`), and that git can log in (for GitHub: gh auth login)."
+            % (scrub_url(url), err))
+    return dest.resolve()
+
+
+def on_repo(store, who, root=None, remote="origin"):
+    """Has `who` used baton on this repo (as far as the last fetch knows)? No network."""
+    if not who:
+        return False
+    refs = ["refs/baton-remote/%s/" % who, "refs/baton-branch/%s-session" % who]
+    try:
+        if sgit(store, "for-each-ref", "--count=1", "--format=%(refname)", *refs).strip():
+            return True
+    except BatonError:
+        pass
+    return bool(root) and git_ok("rev-parse", "-q", "--verify", "refs/remotes/%s/baton/%s" % (remote, who), cwd=root)
+
+
+def pickup_link(root, cfg):
+    """What a teammate passes to `baton pull` / `--pickup` to find this repo: its remote URL, credentials removed."""
+    url = remote_url(root, cfg["remote"]) if root else None
+    if not url:
+        return None
+    gh = re.search(r"github\.com[:/]+([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$", url)
+    if gh:      # a link anyone can click, and clone over https or ssh, whichever their git uses
+        return "https://github.com/%s/%s" % (gh.group(1), gh.group(2))
+    return shlex.quote(scrub_url(url))
+
+
 def rescue_work(old_root, new_root, cfg):
     """Carry the iCloud copy's uncommitted work into new_root. Returns a status line."""
     try:
@@ -4477,7 +4578,7 @@ def pr_state_file():
     return BATON_HOME / "state" / "handoff-prs.json"
 
 
-def pickup_card(cfg, meta, brief):
+def pickup_card(cfg, meta, brief, slug_=None):
     code = meta.get("code") or {}
     headline = next((l.strip("#*- ").strip() for l in (brief or "").splitlines() if l.strip("#*- ").strip()), "")
     lines = ["**baton handoff from %s** - a draft that's never merged. Its branch always holds %s's latest handoff: "
@@ -4488,9 +4589,16 @@ def pickup_card(cfg, meta, brief):
         lines += ["", "<details><summary>Brief</summary>", "", clean(brief).strip()[:6000], "", "</details>"]
     if meta.get("checks"):
         lines += ["", "**Checked by baton**"] + ["- " + clean(l) for l in checks_lines(meta["checks"])]
-    lines += ["", "**Pick it up**", "1. Install baton (once): `curl -fsSL %s | bash -s -- --partner %s`" % (INSTALL_URL, meta["from"]),
-              "2. In your clone of this repo: `baton pull --from %s`" % meta["from"], "",
-              "Closing this PR stops sharing; baton won't reopen it."]
+    if slug_:     # one line from any folder: installs baton if needed, finds or clones this repo, picks up
+        link = "https://github.com/%s" % slug_
+        lines += ["", "**Pick it up** (any folder; it finds your clone of this repo or makes one)",
+                  "- New to baton: `curl -fsSL %s | bash -s -- --partner %s --pickup %s`" % (INSTALL_URL, meta["from"], link),
+                  "- Have baton: `baton pull %s --from %s`" % (link, meta["from"]), ""]
+    else:
+        lines += ["", "**Pick it up**",
+                  "1. Install baton (once): `curl -fsSL %s | bash -s -- --partner %s`" % (INSTALL_URL, meta["from"]),
+                  "2. In your clone of this repo: `baton pull --from %s`" % meta["from"], ""]
+    lines += ["Closing this PR stops sharing; baton won't reopen it."]
     return "\n".join(lines)
 
 
@@ -4512,7 +4620,7 @@ def ensure_handoff_pr(root, cfg, meta, brief, wake=False):
     pr = gh_api("repos/%s/pulls/%s" % (slug_, number)) if number else None
     if pr and pr.get("state") != "open":
         return None, "your handoff PR #%s is closed (that stops sharing); reopen it to share or wake again" % number
-    body = pickup_card(cfg, meta, brief)
+    body = pickup_card(cfg, meta, brief, slug_)
     if not pr:
         repo = gh_api("repos/%s" % slug_) or {}
         base = repo.get("default_branch") or "main"
@@ -5436,8 +5544,10 @@ description: Take over a Claude Code session a teammate handed off with baton. R
 Pick up a teammate's handoff with baton. Extra instructions from the user: $ARGUMENTS
 
 1. Run `__BATON__ pull --info` (add `--from <name>` if the user named someone) and show the user what is waiting.
-2. If `git status --porcelain` shows local changes, say that baton will stash them, then run `__BATON__ pull`
-   (same `--from`).
+   If the user gave a repo URL or GitHub link (their teammate's handoff message has one), or this folder isn't
+   the shared repo, put it first: `__BATON__ pull <link> --info`. baton finds their clone, or clones it to ~/code.
+2. If `git status --porcelain` in that clone shows local changes, say that baton will stash them, then run
+   `__BATON__ pull` (same link and `--from`).
 3. Summarise the brief in a few lines. Tell the user the full conversation was imported: to continue *that*
    conversation (with all its context), run the printed `claude --resume <id>` command, or open it from the
    past-conversations list in the VS Code extension. Offer to start on the first next step here as well.
@@ -5512,6 +5622,10 @@ def cmd_setup(args):
         say("baton %s ▸ cloud mode as '%s' (pushes go to claude/baton/%s)" % (VERSION, cfg["name"], cfg["name"]))
         return 0
     save_config(cfg)
+    pickup_root = None
+    if getattr(args, "pickup", None):     # the teammate's one line: everything below happens in the shared repo
+        pickup_root = clone_for_link(args.pickup, cfg)
+        os.chdir(str(pickup_root))
     others = [a for a, path, _, _ in connect_targets() if agent_installed(a, path)]
     # Claude Code is optional: someone who only uses Codex, Gemini or Cursor gets those connected instead.
     with_claude = bool(shutil.which("claude")) or CLAUDE_HOME.exists() or not others
@@ -5573,16 +5687,46 @@ def cmd_setup(args):
                     fix_icloud(r, cfg)
                 except BatonError as e:
                     say("  couldn't fix %s: %s" % (r, e))
-    setup_continuation(cfg, args)
+    published = setup_continuation(cfg, args)
+    if pickup_root:
+        if not published and my_age_key():
+            publish_policy(pickup_root, cfg)     # your key on the repo, so handoffs to you can be encrypted
+        say("")
+        setup_pickup(pickup_root, cfg, args.pickup)
+        say("")
+        say("  Restart Claude Code (or reload the VS Code window) so the hooks load. `baton guide` shows what to use.")
+        return 0
     say("")
     say("  Your teammate runs this one line (in Claude Code, type ! first):")
-    say("    curl -fsSL %s | bash -s -- --partner %s" % (INSTALL_URL, cfg["name"]))
+    say("    %s" % invite_line(cfg, here))
     say("  Restart Claude Code (or reload the VS Code window) so the hooks load. `baton guide` shows what to use.")
     return 0
 
 
+def invite_line(cfg, root=None):
+    """The one line a teammate runs: installs baton and, given the shared repo, finds or clones it and picks up."""
+    link = pickup_link(root, cfg) if root else None
+    return "curl -fsSL %s | bash -s -- --partner %s%s" % (INSTALL_URL, cfg["name"], " --pickup %s" % link if link else "")
+
+
+def setup_pickup(root, cfg, link):
+    """End of `setup --pickup`: take over what's waiting, or say how to once there is something."""
+    ns = argparse.Namespace(repo=None, frm=None, info=False, preview=False, mine=False, resume=False, force=False,
+                            no_code=False, branch_as=None, into=None, no_launch=True, briefing=False, cloud=False,
+                            cwd=str(root))
+    try:
+        cmd_pull(ns)
+    except BatonError as e:
+        if not str(e).startswith(("nothing to pull", "no handoff from")):
+            raise
+        say("baton ▸ ready in %s. Nothing is waiting for you there yet." % root)
+        say("  When %s hands off, pick it up from any folder:  baton pull %s"
+            % (cfg.get("partner") or "your teammate", pickup_link(root, cfg) or ""))
+
+
 def setup_continuation(cfg, args):
-    """The one question: when your teammate runs out of usage, should your Claude keep their work going?"""
+    """The one question: when your teammate runs out of usage, should your Claude keep their work going?
+    True if it shared your policy (and with it your encryption key) on the repo."""
     choice = getattr(args, "continue_", None)
     partner = cfg.get("partner")
     if not partner:
@@ -5619,13 +5763,15 @@ def setup_continuation(cfg, args):
         try:
             watch_service(cfg, ns)
             publish_policy(root, cfg)
+            return True
         except BatonError as e:
             say("  ! couldn't start the watcher: %s" % e)
-        return
+        return False
     say("")
     say("  Cloud agent, once, no token shared: run `baton cloud prompt` here and follow its four steps")
     say("  (/baton:cloud in Claude Code does them with you).")
     publish_policy(root, cfg)
+    return True
 
 
 GUIDE = """baton {version}: hand your Claude Code work to {partner} (or anyone), and get it back.
@@ -5733,7 +5879,8 @@ def cmd_guide(args):
 def cmd_invite(args):
     """The one line a teammate runs; with --github, also give them access to the shared repo."""
     cfg = load_config()
-    line = "curl -fsSL %s | bash -s -- --partner %s" % (INSTALL_URL, cfg["name"])
+    here = repo_root(Path(os.getcwd()))
+    line = invite_line(cfg, here if here and remote_url(here, cfg["remote"]) else None)
     if not args.github:
         say(line)
         return 0
@@ -6851,6 +6998,8 @@ def main(argv=None):
     p.add_argument("--cloud", action="store_true", help="inside a Claude cloud session: no hooks, push to claude/ branches")
     p.add_argument("--continue", dest="continue_", choices=["local", "cloud", "off"],
                    help="when your partner runs out of usage, keep their work going on this computer / in the cloud")
+    p.add_argument("--pickup", metavar="REPO", help="the shared repo's URL or GitHub link: find or clone it, share your "
+                                                     "encryption key there and pick up what's waiting for you")
     p.set_defaults(fn=cmd_setup)
 
     p = sub.add_parser("push", help="snapshot session + code and push them for your teammate")
@@ -6861,6 +7010,8 @@ def main(argv=None):
     p.set_defaults(fn=cmd_snapshot)
 
     p = sub.add_parser("pull", help="take over the latest handoff: restore code + import the conversation")
+    p.add_argument("repo", nargs="?", help="from any folder: the repo's URL or a GitHub link to it (baton finds your "
+                                           "clone, or clones it to ~/code). Default: the repo you're in")
     p.add_argument("--from", dest="frm", help="whose handoff (default: partner, else newest)")
     p.add_argument("--info", action="store_true", help="just show what's waiting")
     p.add_argument("--preview", action="store_true", help="show exactly what would change, without changing anything")

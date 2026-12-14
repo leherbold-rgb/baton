@@ -3,6 +3,7 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh | bash
 #   curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh | bash -s -- --partner <your-teammate>
+#   ... | bash -s -- --partner <your-teammate> --pickup <repo link>   # also find or clone the repo and pick up
 #
 # Extra arguments are passed to `baton setup`. Re-running it updates baton.
 set -euo pipefail

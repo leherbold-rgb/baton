@@ -56,6 +56,25 @@ baton pull               # restore their branch and changes, import the conversa
 baton pull --resume      # ...and drop straight into `claude --resume`
 ```
 
+**From any folder, with or without a clone.** Give `pull` the repo: its URL, a GitHub link to it (the
+repo page, a handoff PR, a file), or the path to your clone. baton uses the folder you're in if it's
+that repo, else a clone it finds in `~/code`, `~/dev`, `~/Projects` and similar, else it clones the
+repo into `~/code/<repo>` (with `gh repo clone` when `gh` is installed).
+
+```bash
+baton pull https://github.com/acme/app --from leo
+```
+
+A teammate without baton gets all of it in one line, which every handoff receipt prints (and
+`baton invite` / `baton setup` print when you run them inside the repo):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh | bash -s -- --partner leo --pickup https://github.com/acme/app
+```
+
+`setup --pickup` also shares their encryption key on that repo, so if they run it before your first
+handoff, that handoff is encrypted to them. With nothing waiting yet, it says how to pick up later.
+
 In VS Code, run `baton pull` (or `/pickup`), then open the conversation from Claude's
 past-conversations list. The resumed Claude is told it was handed over, by whom, and gets the brief.
 
@@ -257,6 +276,8 @@ in: `baton invite --github <their-username>`.
 |---|---|
 | `baton setup` | one-shot setup (safe to re-run) |
 | `baton push` / `baton pull` | hand off / take over |
+| `baton pull <repo link>` | take over from any folder: finds your clone of that repo, or clones it |
+| `baton setup --pickup <repo link>` | a new teammate's one line: set up, find or clone the repo, share your key, pick up |
 | `baton list` | handoffs waiting on the remote |
 | `baton doctor [--fix] [--all]` | health check for this repo (`--all`: every repo you use Claude in) |
 | `baton snapshot` | local-only backup |

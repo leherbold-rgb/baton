@@ -1120,4 +1120,44 @@ rm -rf "$SAM/.baton"
 out="$(assam "$BATON" setup --name sam --partner leo 2>&1)" || { echo "$out"; fail "setup without claude failed"; }
 check "setup without Claude Code connects the tools you have instead" bash -c "grep -q 'connected Codex, Gemini CLI, Cursor' <<<\"\$1\" && [ ! -e '$SAM/.claude/settings.json' ] && ! grep -q 'Claude Code statusline' <<<\"\$1\"" _ "$out"
 
+echo "activation: a brand-new teammate picks up with one line, from any folder, no clone needed"
+command -v age >/dev/null || fail "these tests need age (brew install age / apt install age)"
+ANA="$T/Users/ana"; BEN="$T/Users/ben"; CARA="$T/Users/cara"; mkdir -p "$ANA/code" "$BEN" "$CARA"
+asana()  { HOME="$ANA"  GIT_CONFIG_GLOBAL=/dev/null CLAUDE_CODE_SESSION_ID= BATON_ENCRYPT=auto "$@"; }
+asben()  { HOME="$BEN"  GIT_CONFIG_GLOBAL=/dev/null CLAUDE_CODE_SESSION_ID= BATON_ENCRYPT=auto "$@"; }
+ascara() { HOME="$CARA" GIT_CONFIG_GLOBAL=/dev/null CLAUDE_CODE_SESSION_ID= BATON_ENCRYPT=auto "$@"; }
+gitc init -q --bare "$T/shop.git"
+gitc clone -q "$T/shop.git" "$ANA/code/shop" 2>/dev/null
+( cd "$ANA/code/shop" && echo v1 > app.txt && gitc add -A && gitc commit -qm init && gitc push -q origin main 2>/dev/null \
+  && echo v2-wip >> app.txt )
+S20="20202020-0000-0000-0000-000000000020"; mksession "$ANA" "$(cd "$ANA/code/shop" && pwd -P)" "$S20"
+out="$(cd "$ANA/code/shop" && asana "$BATON" setup --name ana --partner ben </dev/null 2>&1)" || { echo "$out"; fail "ana's setup failed"; }
+check "setup inside the repo: the invite line carries the repo" grep -qF -- "--partner ana --pickup $T/shop.git" <<<"$out"
+line="$(grep -o -- '--partner ana --pickup .*' <<<"$out" | head -1)"
+out="$(cd "$BEN" && asben "$BATON" setup --name ben $line </dev/null 2>&1)" || { echo "$out"; fail "ben's one line failed"; }
+echo "$out" | grep -E "clon|ready|Nothing" | sed 's/^/    /'
+check "ben's one line, run from his home folder, cloned the repo into ~/code" [ -d "$BEN/code/shop/.git" ]
+check "nothing to pick up yet, and it says how to later" bash -c 'grep -q "Nothing is waiting" <<<"$1" && grep -qF "baton pull $2" <<<"$1"' _ "$out" "$T/shop.git"
+check "ben's key is on the repo before ana's first handoff" git --git-dir="$T/shop.git" show-ref --verify --quiet refs/baton/ben/policy
+out="$(cd "$ANA/code/shop" && asana "$BATON" push --note "ship v2" </dev/null 2>&1)" || { echo "$out"; fail "ana's push failed"; }
+check "so ana's FIRST handoff is already encrypted to ben" grep -q "only ana and ben can read the conversation" <<<"$out"
+check "the receipt says how to pick up from any folder" grep -qF "baton pull $T/shop.git --from ana" <<<"$out"
+check "no install line for a teammate who already has baton" bash -c '! grep -q "no baton yet" <<<"$1"' _ "$out"
+out="$(cd "$BEN" && asben "$BATON" pull "$T/shop.git" </dev/null 2>&1)" || { echo "$out"; fail "ben's pull by link failed"; }
+check "ben picks up from his home folder, by link" grep -q "took over from ana" <<<"$out"
+check "ana's uncommitted code is in his clone" [ "$(cat "$BEN/code/shop/app.txt")" = "$(printf 'v1\nv2-wip')" ]
+check "and her conversation, decrypted" grep -q "work in" "$BEN/.claude/projects/$(ENC "$(cd "$BEN/code/shop" && pwd -P)")/$S20.jsonl"
+check "it found his clone instead of making a second one" [ ! -e "$BEN/code/shop-2" ]
+# handoff first, to someone with no baton and no clone at all
+out="$(cd "$ANA/code/shop" && asana "$BATON" push --to cara --note "for cara" </dev/null 2>&1)" || { echo "$out"; fail "push to cara failed"; }
+check "a teammate new to the repo gets the install-and-pickup line" grep -qF -- "--partner ana --pickup $T/shop.git" <<<"$out"
+line="$(grep -o -- '--partner ana --pickup .*' <<<"$out" | head -1)"
+out="$(cd "$CARA" && ascara "$BATON" setup --name cara $line </dev/null 2>&1)" || { echo "$out"; fail "cara's one line failed"; }
+check "cara: one command from nothing to ana's work" bash -c 'grep -q "took over from ana" <<<"$1" && [ "$(cat "$2/code/shop/app.txt")" = "$(printf "v1\nv2-wip")" ]' _ "$out" "$CARA"
+check "with the conversation ready to resume" grep -q "claude --resume $S20" <<<"$out"
+out="$(cd "$CARA" && ascara "$BATON" pull 2>&1)" && fail "pull outside a repo should explain" || true
+check "pull outside a repo says it can take a link" grep -q "baton pull <repo URL or GitHub link>" <<<"$out"
+out="$(cd "$CARA" && ascara "$BATON" pull "not a repo" 2>&1)" && fail "a non-link should be refused" || true
+check "a non-link is refused with what to pass" grep -q "isn't a repo link" <<<"$out"
+
 printf '\n\033[32mall %d checks passed\033[0m\n' "$pass"

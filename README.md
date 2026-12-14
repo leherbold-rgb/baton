@@ -58,6 +58,17 @@ You get your teammate's branch, their uncommitted changes and their conversation
 `claude --resume`, with paths fixed for your machine. Changed your mind? `baton undo` puts
 everything back.
 
+**New to baton, or don't have the repo cloned?** Every handoff receipt prints one line for you. It
+installs baton, finds your clone of the repo (or clones it into `~/code`) and picks the work up, from
+any folder:
+
+```
+curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh | bash -s -- --partner leo --pickup https://github.com/acme/app
+```
+
+Already have baton? `baton pull https://github.com/acme/app` does the same from anywhere. Run the
+line before your teammate's first handoff and that handoff is already encrypted to you.
+
 Switching computers yourself? Hand off on one, run `baton pull --mine` on the other. Each machine
 keeps its own key; confirm the other one once with `baton keys trust <you>`.
 
