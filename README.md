@@ -63,7 +63,10 @@ keeps its own key; confirm the other one once with `baton keys trust <you>`.
 
 Every pickup also says what baton checked for itself, so you don't have to take the note on trust:
 the last test run in the conversation (passed, failed, or edited since) and any changed file the
-brief doesn't mention.
+brief doesn't mention. It also checks **the brief's own claims against the code that arrived**: every
+file, function and "tests pass" the brief calls done is looked up in the git objects on the receiver's
+machine, so "Created users.py" when there's no users.py, or "all tests pass" after a failed run, is
+flagged before anyone builds on it. The sender sees the same check in `baton push --preview`.
 
 ## Any AI, Claude optional
 

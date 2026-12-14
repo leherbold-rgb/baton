@@ -2038,8 +2038,11 @@ def cmd_push(args, push=True):
         meta = make_meta(root, transcript, cfg, code, brief, reason, usage, to, redactions, nbytes, error)
         if transcript:
             try:
-                chk = handoff_checks(brief, (code or {}).get("changed"),
-                                     read_turns(FORMAT_OF[SESSION_AGENT[0]], read_session_raw(transcript)))
+                turns = read_turns(FORMAT_OF[SESSION_AGENT[0]], read_session_raw(transcript))
+                chk = handoff_checks(brief, (code or {}).get("changed"), turns)
+                base = session_base(root, (code or {}).get("head"), turns)
+                if base:
+                    chk["base"] = base
                 if chk.get("test") and cfg["redact"]:
                     chk["test"]["cmd"] = redact(chk["test"]["cmd"], cfg)[0]
                 meta["checks"] = chk
@@ -2114,6 +2117,10 @@ def cmd_push(args, push=True):
             (local / "meta.json").write_bytes(meta_bytes)
         if push and root:
             pf = preflight_lines(cfg, code, red_stats, nbytes, transcript, brief, enc_keys, enc_info, to, enc_classic)
+            claims = claims_lines(claim_report(root, meta, brief))
+            pf += ["  claims        " + clean(l).replace("`", "") for l in claims]
+            if any(l.startswith("Brief says") for l in claims):
+                pf.append("                %s will see this too: fix the brief, or the code, before you send" % (to or "your teammate"))
             (local / "preflight.txt").write_text("\n".join(pf) + "\n")
             if getattr(args, "preview", False):
                 say("baton ▸ preview: this is what `baton push` would send%s (nothing sent)" % (" to " + to if to else ""))
@@ -2191,6 +2198,9 @@ def cmd_push(args, push=True):
         if code["skipped"]:
             tick("kept here", "%s (look like secrets; untracked files like these never leave this machine)"
                  % ", ".join(code["skipped"]), mark="!")
+    if pushed and root and brief and not (tty() and not args.auto and not getattr(args, "yes", False)):
+        for line in claims_lines(claim_report(root, meta, brief)):
+            tick("brief", line.replace("`", ""), mark="!" if claim_line_bad(line) else "✓")
     if pushed:
         tick("verified", "both refs are on %s" % cfg["remote"] if verified else
              "couldn't read the refs back from %s; run `baton list` to check" % cfg["remote"],
@@ -2596,6 +2606,8 @@ def safe_checks(chk):
                        "edited_after": bool(t.get("edited_after"))}
     else:
         out["test"] = None
+    if isinstance(chk.get("base"), str) and SHA_RX.match(chk["base"]):
+        out["base"] = chk["base"]       # only ever used if it's really an ancestor of their HEAD
     return out
 
 
@@ -2835,6 +2847,8 @@ def cmd_pull(args):
     if getattr(args, "preview", False):
         say("baton ▸ preview of %s's handoff (nothing changed yet)\n%s" % (who, describe(meta, brief)))
         print_preview(preview, who)
+        for line in claims_lines(claim_report(root, meta, brief)):
+            tick("checked", clean(line).replace("`", ""), mark="!" if claim_line_bad(line) else "✓")
         return 0
     if preview and preview["collisions"]:
         say("baton ▸ heads-up: %d of your uncommitted file(s) are also changed in %s's handoff:" % (
@@ -2917,6 +2931,8 @@ def cmd_pull(args):
     for line in checks_lines(meta.get("checks")):
         bad = " - failed" in line or "edited after" in line or line.startswith("Changed but") or line.startswith("No test")
         tick("checked", line.replace("`", ""), mark="!" if bad else "✓")
+    for line in claims_lines(claim_report(root, meta, brief)) if code else []:
+        tick("checked", clean(line).replace("`", ""), mark="!" if claim_line_bad(line) else "✓")
     for h in hints:
         tick("setup", h, mark="!")
     risky = risky_changes(root, old["head"], code) if code else []
@@ -3133,8 +3149,9 @@ def briefing_markdown(root, store, ref, meta, who, brief, notes=()):
     out = ["# baton handoff from %s" % who, "", describe(meta)]
     out += ["  note     " + n for n in notes]
     out += ["", "## Their brief", "", brief.strip() if brief else "(no brief - work from the end of the conversation below)"]
-    if meta.get("checks"):
-        out += ["", "## Checked by baton", ""] + ["- " + l for l in checks_lines(meta["checks"])]
+    claims = claims_lines(claim_report(root, meta, brief))
+    if meta.get("checks") or claims:
+        out += ["", "## Checked by baton", ""] + ["- " + clean(l) for l in checks_lines(meta.get("checks")) + claims]
     if code.get("changed"):
         out += ["", "## Uncommitted files they handed over", ""] + ["- `%s`" % f for f in code["changed"][:80]]
     raw = session_text(store, ref) if meta.get("session") else None
@@ -3202,6 +3219,248 @@ def checks_lines(checks):
                      + (" and %d more" % (len(un) - 8) if len(un) > 8 else ""))
     elif un is not None:
         lines.append("Every changed file is mentioned in the brief.")
+    return lines
+
+
+def claim_line_bad(line):
+    return line.startswith("Brief says") or (line.startswith("The brief's claims") and " all " not in line)
+
+
+# ---- The brief's claims, checked against the code that actually arrived.
+# A handoff note is the sender's AI describing what it believes it did. baton reads the claims of finished work in
+# it (files, functions, "tests pass") and checks each one against the git objects the receiver fetched, on the
+# receiver's machine. Nothing here runs a command from the brief: it's only regexes and fixed git calls.
+
+CODE_EXTS = ("py|pyi|js|jsx|mjs|cjs|ts|tsx|go|rs|rb|java|kt|kts|swift|c|h|cc|cpp|hpp|cs|php|m|mm|scala|dart|lua|ex|exs|"
+             "erl|clj|hs|ml|r|jl|pl|sh|bash|zsh|fish|ps1|sql|md|mdx|rst|txt|json|jsonc|yml|yaml|toml|ini|cfg|conf|xml|"
+             "html|htm|css|scss|sass|less|vue|svelte|astro|graphql|gql|proto|tf|lock|gradle|csv|ipynb|env\\.example")
+PATH_TOKEN_RX = re.compile(r"(?<![\w@$.-])((?:\.{1,2}/|/)?(?:[\w.@+-]+/)+[\w.@+-]*|[\w.+-]*\w\.(?:%s)|"
+                           r"(?:Makefile|Dockerfile|Gemfile|Procfile|Justfile|Rakefile))(?![\w/])" % CODE_EXTS)
+IDENT_RX = re.compile(r"^-{0,2}[A-Za-z_$][\w$-]*(?:(?:\.|::|#)[A-Za-z_$][\w$]*)*(?:\(\))?$")
+BARE_IDENT_RX = re.compile(r"(?<![\w./-])([a-z][a-z0-9]*(?:_[a-z0-9]+)+|_[a-z]\w+|[a-z]+(?:[A-Z][a-z0-9]+)+|[A-Za-z_]\w{2,}(?=\(\)))(?![\w/-])")
+NOT_SYMBOLS = {"true", "false", "none", "null", "nil", "undefined", "self", "this", "main", "test", "tests", "todo",
+               "iphone", "ipad", "ios", "macos", "ebay", "icloud", "github", "gitlab", "javascript", "typescript",
+               "youtube", "openai", "readme", "and/or", "e.g", "i.e", "etc"}
+CLAIM_SECTION_RX = re.compile(r"\b(?:done|complete|completed|finished|current state|state|status|what works|progress|"
+                              r"changes|changed|summary|shipped|landed|accomplished|so far)\b", re.I)
+OTHER_SECTION_RX = re.compile(r"\b(?:next|todo|to-do|to do|unresolved|open|question|risk|in flight|in progress|half|"
+                              r"remaining|left|verify|verification|decision|gotcha|objective|goal|request|uncommitted|"
+                              r"blocked|plan|idea|context|background|why|caveat|known issue)", re.I)
+DONE_RX = re.compile(r"\b(?:added|implemented|created|wrote|written|fixed|updated|changed|refactored|removed|deleted|"
+                     r"renamed|moved|extracted|replaced|migrated|converted|wired|hooked up|done|finished|completed|"
+                     r"landed|committed)\b|✅|✔|☑|\[x\]", re.I)
+UNDONE_RX = re.compile(r"\b(?:not yet|todo|to-do|tbd|wip|still|half|partial|partially|in progress|remaining|needs? to|"
+                       r"left to|unfinished|incomplete|pending|blocked|stub|stubbed|haven'?t|hasn'?t|didn'?t|doesn'?t|"
+                       r"isn'?t|aren'?t|won'?t|can'?t|cannot|not (?:done|started|finished|implemented|committed|"
+                       r"working|wired|tested)|will|should|next|try|trying|draft|planned|maybe|might|could|unless)\b|"
+                       r"\[ \]|❌|⏳|🚧", re.I)
+TEST_CLAIM_RX = re.compile(r"\b(?:tests?|specs?|test suite|suite|e2e|ci)\b[^.;\n]{0,40}?\b(?:pass|passes|passed|passing|"
+                           r"green|succeed|succeeds|succeeded)\b|\b(?:passing|green)\b[^.;\n]{0,15}\btests?\b|"
+                           r"(?:✅|✔)\s*(?:all\s+)?tests?\b", re.I)
+
+
+def brief_claims(brief):
+    """The brief's claims of finished work: clauses in a done/state section, or anywhere that say something was
+    done, minus anything hedged or unfinished. Returns [(clause, files, symbols, says_tests_pass)]."""
+    out, section = [], "neutral"
+    for line in (brief or "").splitlines():
+        h = re.match(r"^\s*#+\s*(.+?)\s*#*\s*$", line) or re.match(r"^\s*\*\*(.+?)\*\*:?\s*$", line)
+        if h:
+            title = h.group(1)
+            section = "other" if OTHER_SECTION_RX.search(title) and not re.search(r"\bdone\b", title, re.I) else \
+                "claim" if CLAIM_SECTION_RX.search(title) else "neutral"
+            continue
+        if section == "other" and not re.search(r"\[x\]|✅", line, re.I):
+            continue
+        text = re.sub(r"\w+://\S+", " ", line)
+        for clause in re.split(r";|(?<=[.!?])\s+(?=[A-Z`*])|,\s+(?:but|while|though|except)\b", text):
+            c = clause.replace("**", "").strip(" \t-*>")
+            if len(c) < 3 or UNDONE_RX.search(c):
+                continue
+            if section != "claim" and not DONE_RX.search(c):
+                continue
+            ticks = re.findall(r"`([^`\n]{1,120})`", c)
+            files, symbols = [], []
+            for t in ticks:
+                t = t.strip()
+                if " " in t:
+                    continue
+                if PATH_TOKEN_RX.fullmatch(t) and ("/" in t or "." in t or t[:1].isupper()):
+                    files.append(t)
+                elif IDENT_RX.match(t) and re.search(r"[_(]|::|#|\.|[a-z][A-Z]|^--|^[A-Z][A-Z0-9_]{3,}$", t):
+                    sym = re.split(r"\.|::|#", t.rstrip("()"))[-1]
+                    if len(sym.lstrip("-")) >= 3 and sym.lower() not in NOT_SYMBOLS:
+                        symbols.append(sym)
+            bare = re.sub(r"`[^`\n]*`", " ", c)
+            for m in PATH_TOKEN_RX.finditer(bare):
+                if m.group(1).lower() not in NOT_SYMBOLS and not re.match(r"^[A-Z][\w]*\.js$", m.group(1)):
+                    files.append(m.group(1).rstrip("."))
+            for m in BARE_IDENT_RX.finditer(re.sub(PATH_TOKEN_RX, " ", bare)):
+                if m.group(1).lower() not in NOT_SYMBOLS and len(m.group(1)) >= 4:
+                    symbols.append(m.group(1))
+            tests = bool(TEST_CLAIM_RX.search(c))
+            files = list(dict.fromkeys(f for f in files if f.strip("./")))
+            symbols = [s for s in dict.fromkeys(symbols) if s not in files]
+            if files or symbols or tests:
+                out.append((_clip(clean(c), 110), files, symbols, tests))
+    return out[:30]
+
+
+def _epoch(ts):
+    """A turn's timestamp (ISO 8601 string, seconds or milliseconds) as epoch seconds, or None."""
+    if isinstance(ts, (int, float)):
+        return ts / 1000.0 if ts > 1e11 else float(ts)
+    if isinstance(ts, str):
+        try:
+            return dt.datetime.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=dt.timezone.utc).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def session_base(root, head, turns):
+    """The commit HEAD was on when the conversation began, so commits made during it count as its work."""
+    start = next((e for e in (_epoch(t.get("ts")) for t in turns or []) if e), None)
+    if not (root and head and start):
+        return None
+    p = _run_git(["log", "--first-parent", "-n", "300", "--format=%H %ct", head], root, None, None, None, True)
+    for line in (p.stdout or "").splitlines() if p.returncode == 0 else []:
+        sha, _, ct = line.partition(" ")
+        if ct.isdigit() and int(ct) < start - 60:
+            return sha
+    return None
+
+
+def _git_bytes_text(args, root, cap=4 * 1024 * 1024):
+    p = _run_git(args, root, None, None, None, False)
+    return p.stdout[:cap].decode("utf-8", "replace") if p.returncode == 0 else None
+
+
+def claim_evidence(root, meta):
+    """What actually arrived, read from git objects on this machine: the files the handoff changes and its diff,
+    from the commit the conversation started on (if the sender said, and it's really an ancestor) to the
+    uncommitted snapshot. Never from the file lists in meta.json."""
+    code = meta.get("code") or {}
+    head, wip = code.get("head"), code.get("wip") or code.get("head")
+    if not (root and head and SHA_RX.match(head) and SHA_RX.match(wip or "")
+            and git_ok("cat-file", "-e", wip + "^{commit}", cwd=root)):
+        return None
+    base = (meta.get("checks") or {}).get("base")
+    if not (isinstance(base, str) and SHA_RX.match(base) and git_ok("merge-base", "--is-ancestor", base, head, cwd=root)):
+        base = head
+    names = _git_bytes_text(["diff", "--name-only", "-z", "--no-renames", base, wip], root)
+    if names is None:
+        return None
+    diff = _git_bytes_text(["diff", "-W", "--no-color", "--no-ext-diff", "--no-renames", base, wip], root) or ""
+    tree = _git_bytes_text(["ls-tree", "-r", "--name-only", "-z", wip], root) or ""
+    earlier = {}
+    hist = _git_bytes_text(["log", "--first-parent", "-n", "20", "--format=@%h", "--name-only", base], root) or ""
+    sha = None
+    for line in hist.splitlines():
+        if line.startswith("@"):
+            sha = line[1:]
+        elif line.strip() and sha:
+            earlier.setdefault(line.strip(), sha)
+    return {"files": [f for f in names.split("\0") if f], "diff": diff, "tree": set(f for f in tree.split("\0") if f),
+            "earlier": earlier, "base": base, "head": head, "wip": wip, "session": base != head}
+
+
+def _path_hits(token, paths):
+    t = re.sub(r"^\.{1,2}/", "", token.strip()).rstrip("/")
+    if not t:
+        return []
+    return [f for f in paths if f == t or f.endswith("/" + t) or t.endswith("/" + f) or ("/" + t + "/") in ("/" + f)]
+
+
+def claim_checks(brief, ev, test=None, has_conversation=True):
+    """Each claim in the brief, against the evidence: [{"claim", "what", "status", "where"}].
+    status: ok (in this handoff's changes), earlier (in a recent commit before it), untouched (in the code, but
+    nothing in this handoff changes it), missing (nowhere in the code), contradicted (a test claim the
+    conversation disagrees with)."""
+    if not ev:
+        return []
+    out, seen = [], set()
+    diff_body = "\n".join(l for l in ev["diff"].splitlines() if not l.startswith(("diff --git", "index ", "--- ", "+++ ", "@@")))
+    for claim, files, symbols, tests in brief_claims(brief):
+        for f in files:
+            key = ("f", f.strip("./"))
+            if key in seen:
+                continue
+            seen.add(key)
+            if _path_hits(f, ev["files"]):
+                out.append({"claim": claim, "what": f, "status": "ok"})
+                continue
+            hit = _path_hits(f, ev["earlier"])
+            if hit:
+                out.append({"claim": claim, "what": f, "status": "earlier", "where": ev["earlier"][hit[0]]})
+            elif _path_hits(f, ev["tree"]):
+                out.append({"claim": claim, "what": f, "status": "untouched"})
+            elif "." in f.rsplit("/", 1)[-1] or f.startswith(("./", "/")):
+                out.append({"claim": claim, "what": f, "status": "missing"})
+            # a slash word that isn't in the repo at all ("and/or", "client/server") is prose, not a path
+        for s in symbols:
+            key = ("s", s)
+            if key in seen:
+                continue
+            seen.add(key)
+            rx = re.compile(r"(?<![\w$])%s(?![\w$])" % re.escape(s))
+            if rx.search(diff_body):
+                out.append({"claim": claim, "what": s, "status": "ok"})
+            elif ev.get("root") and git_ok("grep", "-q", "-F", "-w", "-I", "-e", s, ev["wip"], cwd=ev["root"]):
+                out.append({"claim": claim, "what": s, "status": "untouched"})
+            else:
+                out.append({"claim": claim, "what": s, "status": "missing"})
+        if tests and ("t", "") not in seen:
+            seen.add(("t", ""))
+            if test and test.get("result") == "passed" and not test.get("edited_after"):
+                out.append({"claim": claim, "what": "tests pass", "status": "ok", "where": test.get("cmd")})
+            elif test and test.get("result") == "failed":
+                out.append({"claim": claim, "what": "tests pass", "status": "contradicted",
+                            "where": "the last test run in the conversation failed: `%s`" % test.get("cmd")})
+            elif test and test.get("result") == "passed":
+                out.append({"claim": claim, "what": "tests pass", "status": "contradicted",
+                            "where": "code was edited after the last passing run (`%s`)" % test.get("cmd")})
+            elif not test and has_conversation:
+                out.append({"claim": claim, "what": "tests pass", "status": "contradicted",
+                            "where": "no test ran in the conversation"})
+    return out[:40]
+
+
+def claim_report(root, meta, brief):
+    """The brief's claims checked against what arrived; [] when there's nothing to check. Never raises."""
+    if not brief:
+        return []
+    try:
+        ev = claim_evidence(root, meta)
+        if ev:
+            ev["root"] = root
+        return claim_checks(brief, ev, (meta.get("checks") or {}).get("test"),
+                            has_conversation=bool(meta.get("session")) and bool(meta.get("checks")))
+    except (BatonError, OSError, ValueError, re.error):
+        return []
+
+
+CLAIM_BAD = ("untouched", "missing", "contradicted")
+
+
+def claims_lines(results):
+    """The claim check as short lines: a count, then every claim that doesn't hold, then what does."""
+    if not results:
+        return []
+    bad = [r for r in results if r["status"] in CLAIM_BAD]
+    lines = ["The brief's claims, checked against the code: %s hold" % (
+        "%d of %d" % (len(results) - len(bad), len(results)) if bad else "all %d" % len(results))]
+    for r in bad[:10]:
+        if r["status"] == "contradicted":
+            lines.append("Brief says tests pass, but %s" % r["where"])
+        elif r["status"] == "untouched":
+            lines.append("Brief says done, but nothing in this handoff changes `%s` (\"%s\")" % (r["what"], r["claim"]))
+        else:
+            lines.append("Brief says done, but `%s` isn't anywhere in the code (\"%s\")" % (r["what"], r["claim"]))
+    good = ["`%s`%s" % (r["what"], " (committed earlier, %s)" % r["where"] if r["status"] == "earlier" else "")
+            for r in results if r["status"] not in CLAIM_BAD and r["what"] != "tests pass"]
+    if good:
+        lines.append("In the code: %s" % ", ".join(good[:10]) + (" and %d more" % (len(good) - 10) if len(good) > 10 else ""))
     return lines
 
 
@@ -4477,7 +4736,7 @@ def pr_state_file():
     return BATON_HOME / "state" / "handoff-prs.json"
 
 
-def pickup_card(cfg, meta, brief):
+def pickup_card(cfg, meta, brief, root=None):
     code = meta.get("code") or {}
     headline = next((l.strip("#*- ").strip() for l in (brief or "").splitlines() if l.strip("#*- ").strip()), "")
     lines = ["**baton handoff from %s** - a draft that's never merged. Its branch always holds %s's latest handoff: "
@@ -4486,8 +4745,9 @@ def pickup_card(cfg, meta, brief):
                                                    code.get("branch") or "detached", short(code.get("head")))]
     if brief:
         lines += ["", "<details><summary>Brief</summary>", "", clean(brief).strip()[:6000], "", "</details>"]
-    if meta.get("checks"):
-        lines += ["", "**Checked by baton**"] + ["- " + clean(l) for l in checks_lines(meta["checks"])]
+    claims = claims_lines(claim_report(root, meta, brief)) if root else []
+    if meta.get("checks") or claims:
+        lines += ["", "**Checked by baton**"] + ["- " + clean(l) for l in checks_lines(meta.get("checks")) + claims]
     lines += ["", "**Pick it up**", "1. Install baton (once): `curl -fsSL %s | bash -s -- --partner %s`" % (INSTALL_URL, meta["from"]),
               "2. In your clone of this repo: `baton pull --from %s`" % meta["from"], "",
               "Closing this PR stops sharing; baton won't reopen it."]
@@ -4512,7 +4772,7 @@ def ensure_handoff_pr(root, cfg, meta, brief, wake=False):
     pr = gh_api("repos/%s/pulls/%s" % (slug_, number)) if number else None
     if pr and pr.get("state") != "open":
         return None, "your handoff PR #%s is closed (that stops sharing); reopen it to share or wake again" % number
-    body = pickup_card(cfg, meta, brief)
+    body = pickup_card(cfg, meta, brief, root)
     if not pr:
         repo = gh_api("repos/%s" % slug_) or {}
         base = repo.get("default_branch") or "main"
@@ -6449,8 +6709,10 @@ def view_html(root, store, ref, meta, who, brief):
                _esc(who), " to " + _esc(meta.get("to")) if meta.get("to") else "", _esc(meta.get("created_at", "")[:16].replace("T", " ")),
                _esc(code.get("branch") or "detached"), _esc(agent_name(agent_key(meta.get("agent") or "claude"))))]
     out += ["<h2>Brief</h2>", "<div class='brief'>%s</div>" % _esc(brief.strip() if brief else "(no brief)")]
-    if meta.get("checks"):
-        out += ["<h2>Checked by baton</h2><ul>"] + ["<li>%s</li>" % _esc(l.replace("`", "")) for l in checks_lines(meta["checks"])] + ["</ul>"]
+    claims = claims_lines(claim_report(root, meta, brief))
+    if meta.get("checks") or claims:
+        out += ["<h2>Checked by baton</h2><ul>"] + ["<li%s>%s</li>" % (" class='del'" if claim_line_bad(l) else "", _esc(clean(l).replace("`", "")))
+                                                    for l in checks_lines(meta.get("checks")) + claims] + ["</ul>"]
     if code.get("changed"):
         out += ["<h2>Uncommitted files (%d)</h2><ul>" % len(code["changed"])]
         out += ["<li><code>%s</code></li>" % _esc(f) for f in code["changed"][:200]] + ["</ul>"]

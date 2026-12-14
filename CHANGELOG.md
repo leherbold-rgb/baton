@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **The brief's claims, checked against the code.** A handoff note can say "done" for work that never
+  landed. baton now reads the claims of finished work in the brief (files, functions, "tests pass")
+  and checks each one against the git objects that actually arrived, on the receiver's machine:
+  changed in this handoff, committed earlier, untouched, or nowhere in the code; and "tests pass"
+  against the conversation's last test run. It's in `baton pull` and `pull --preview`, `baton view`,
+  the briefing for other AIs and cloud agents, and the pickup link; the sender sees it in
+  `baton push --preview` first, so a wrong brief can be fixed before it's sent.
+
 ## 0.10.0
 
 Any AI, Claude optional: work moves between people and between tools.

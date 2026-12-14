@@ -645,6 +645,137 @@ class HandoffChecks(unittest.TestCase):
         self.assertLess(len(s), 2100)
 
 
+class ClaimChecks(unittest.TestCase):
+    """A brief is the sender's AI describing what it believes it did. baton checks each claim of finished work
+    against the code that actually arrived, read from git objects on the receiver's machine."""
+
+    BRIEF = """## Objective
+Retries for the uploader, token refresh in `src/auth.py`.
+
+## Decisions (and why)
+- Exponential backoff in `retry_upload` because the API rate-limits.
+
+## Current state
+- Added `retry_upload()` to src/uploader.py and wired it into `Uploader.send`.
+- Token refresh (`refresh_token`) in `src/auth.py` is done; all tests pass.
+- Fixed the timezone bug in `parse_date`.
+- Created src/users.py with `validate_email`.
+- The signup form in signup.tsx is half done.
+- Works on Node.js, and/or behind a proxy. Ran `pytest`.
+
+## Next steps
+1. Add docs to README.md and `test_refresh` in tests/test_auth.py
+
+## How to verify
+- `pytest -q` should pass
+"""
+
+    def git(self, *a, when=None):
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@x", GIT_COMMITTER_NAME="t",
+                   GIT_COMMITTER_EMAIL="t@x", GIT_CONFIG_NOSYSTEM="1", HOME=self.d)
+        if when:
+            env["GIT_AUTHOR_DATE"] = env["GIT_COMMITTER_DATE"] = "@%d +0000" % when
+        return baton.subprocess.run(["git", *a], cwd=self.d, env=env, capture_output=True, text=True, check=True).stdout.strip()
+
+    def write(self, rel, text):
+        f = Path(self.d, rel)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = os.path.realpath(self.tmp.name)
+        self.start = 1_765_000_000
+        self.git("init", "-q", "-b", "main")
+        self.write("src/auth.py", "def parse_date(s):\n    return s\n\n\ndef login():\n    pass\n")
+        self.write("src/uploader.py", "class Uploader:\n    def send(self):\n        pass\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "before the session", when=self.start - 3600)
+        self.before = self.git("rev-parse", "HEAD")
+        self.write("src/uploader.py", "def retry_upload(f):\n    return f()\n\n\nclass Uploader:\n    def send(self):\n"
+                                      "        return retry_upload(self._send)\n")
+        self.git("commit", "-qam", "retries, committed during the session", when=self.start + 600)
+        self.head = self.git("rev-parse", "HEAD")
+        self.write("src/auth.py", "def parse_date(s):\n    return s\n\n\ndef login():\n    pass\n\n\n"
+                                  "def refresh_token(t):\n    return t\n")
+        self.git("add", "-A")
+        tree = self.git("write-tree")
+        self.wip = self.git("commit-tree", tree, "-p", self.head, "-m", "wip")
+        self.git("reset", "-q", "--hard")
+        self.meta = {"code": {"head": self.head, "wip": self.wip}, "session": {"id": "s"},
+                     "checks": {"test": {"cmd": "pytest -q", "result": "failed", "edited_after": False},
+                                "base": self.before}}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def status(self, results):
+        return {r["what"]: r["status"] for r in results}
+
+    def test_claims_are_only_finished_work(self):
+        claims = baton.brief_claims(self.BRIEF)
+        files = [f for _, fs, _, _ in claims for f in fs]
+        symbols = [s for _, _, ss, _ in claims for s in ss]
+        self.assertEqual(files, ["src/uploader.py", "src/auth.py", "src/users.py"])
+        self.assertEqual(symbols, ["retry_upload", "send", "refresh_token", "parse_date", "validate_email"])
+        self.assertTrue(any(t for _, _, _, t in claims))
+        for not_claimed in ("signup.tsx", "README.md", "tests/test_auth.py", "Node.js", "and/or", "pytest", "test_refresh"):
+            self.assertNotIn(not_claimed, files + symbols)
+
+    def test_each_claim_against_the_code_that_arrived(self):
+        res = baton.claim_report(self.d, self.meta, self.BRIEF)
+        self.assertEqual(self.status(res), {
+            "src/uploader.py": "ok", "retry_upload": "ok", "send": "ok",    # committed during the session
+            "src/auth.py": "ok", "refresh_token": "ok",                     # uncommitted, handed over
+            "parse_date": "untouched",                                      # "fixed", but nothing changed it
+            "src/users.py": "missing", "validate_email": "missing",         # "created", but it isn't there
+            "tests pass": "contradicted"})                                  # the last run failed
+        lines = baton.claims_lines(res)
+        self.assertEqual(lines[0], "The brief's claims, checked against the code: 5 of 9 hold")
+        self.assertTrue(any("`src/users.py` isn't anywhere in the code" in l for l in lines))
+        self.assertTrue(any("nothing in this handoff changes `parse_date`" in l for l in lines))
+        self.assertTrue(any(l == "Brief says tests pass, but the last test run in the conversation failed: `pytest -q`"
+                            for l in lines))
+        self.assertTrue(lines[-1].startswith("In the code: `src/uploader.py`"))
+
+    def test_a_passing_run_holds_and_an_edit_after_it_does_not(self):
+        self.meta["checks"]["test"] = {"cmd": "pytest -q", "result": "passed", "edited_after": False}
+        self.assertEqual(self.status(baton.claim_report(self.d, self.meta, self.BRIEF))["tests pass"], "ok")
+        self.meta["checks"]["test"]["edited_after"] = True
+        res = baton.claim_report(self.d, self.meta, self.BRIEF)
+        self.assertIn("code was edited after the last passing run", [r for r in res if r["what"] == "tests pass"][0]["where"])
+        self.meta["checks"]["test"] = None
+        self.assertEqual(self.status(baton.claim_report(self.d, self.meta, self.BRIEF))["tests pass"], "contradicted")
+
+    def test_the_senders_meta_cant_widen_or_fake_the_evidence(self):
+        # A base that isn't an ancestor of their HEAD is ignored: only the uncommitted snapshot counts, and the
+        # earlier commit is named as a pointer instead of being passed off as this handoff's work.
+        self.meta["checks"]["base"] = "f" * 40
+        self.meta["code"]["changed"] = ["src/users.py"]          # the file list in meta.json is never trusted
+        st = self.status(baton.claim_report(self.d, self.meta, self.BRIEF))
+        self.assertEqual(st["src/uploader.py"], "earlier")
+        self.assertEqual(st["src/users.py"], "missing")
+        self.assertEqual(st["retry_upload"], "untouched")
+        self.assertIn("committed earlier", baton.claims_lines(baton.claim_report(self.d, self.meta, self.BRIEF))[-1])
+        # Objects that never arrived, or nonsense SHAs: no claim check, and no crash.
+        self.assertEqual(baton.claim_report(self.d, {"code": {"head": "0" * 40, "wip": "1" * 40}}, self.BRIEF), [])
+        self.assertEqual(baton.claim_report(self.d, {"code": {"head": "HEAD; rm -rf /", "wip": None}}, self.BRIEF), [])
+        self.assertEqual(baton.claim_report(self.d, self.meta, None), [])
+
+    def test_the_session_base_is_the_commit_before_the_conversation(self):
+        turns = [{"role": "user", "text": "go", "ts": "2025-12-06T05:46:40.000Z"}]    # self.start, as ISO 8601
+        self.assertEqual(baton.session_base(self.d, self.head, turns), self.before)
+        self.assertIsNone(baton.session_base(self.d, self.head, [{"role": "user", "text": "go"}]))
+        self.assertEqual(baton._epoch(1_765_000_000_000), 1_765_000_000.0)
+        clean = baton.safe_checks({"test": None, "base": self.before})
+        self.assertEqual(clean["base"], self.before)
+        self.assertNotIn("base", baton.safe_checks({"test": None, "base": "HEAD~3"}))
+
+    def test_a_brief_with_nothing_checkable_stays_quiet(self):
+        self.assertEqual(baton.claim_report(self.d, self.meta, "## Next steps\n1. Add `retry_upload` to src/x.py\n"), [])
+        self.assertEqual(baton.claims_lines([]), [])
+
+
 if __name__ == "__main__":
     sys.argv = [sys.argv[0], "-v"] + sys.argv[1:]
     unittest.main()

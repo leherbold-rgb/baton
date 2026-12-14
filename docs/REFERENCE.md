@@ -176,6 +176,35 @@ deletes any token baton 0.7 shared and tells you to regenerate it. If you prefer
 routine, the token can still go privately to one teammate (`baton cloud add`). It then lives only
 on their machine.
 
+## The brief's claims, checked against the code
+
+A brief is what the sender's AI believes it did. On `baton pull` (and `pull --preview`, `baton view`,
+the briefing other AIs and cloud agents read, and the pickup link), baton reads the claims of finished
+work in it and checks each one, on your machine, against the code that actually arrived:
+
+- **Which lines are claims:** clauses under a Done / Current state / Status heading, or anywhere that
+  say something was added, fixed, created, done... Next steps, open questions, how-to-verify, and
+  anything hedged ("half done", "still", "should", "TODO", `[ ]`) are not claims.
+- **Files** (`src/auth.py`, `users.py`): changed by this handoff? Changed in a recent commit (named)?
+  In the code but untouched? Not in the code at all?
+- **Functions and identifiers** (`retry_upload`, `Uploader.send`, `--flag`): in this handoff's diff
+  (whole changed functions)? Elsewhere in the code but untouched? Nowhere?
+- **"Tests pass":** against the last test run in the conversation: failed, edited since, or none.
+
+"This handoff" means the commits made during the conversation plus the uncommitted snapshot. The
+sender's baton records the commit the conversation started on; your baton uses it only if it really is
+an ancestor of their HEAD, and reads the changes from git objects, never from the file lists in
+`meta.json`. Nothing from the brief is ever run: it's regexes and fixed git calls. A claim it can't
+recognise is left alone, so the check stays quiet rather than noisy.
+
+```
+  ! checked      The brief's claims, checked against the code: 5 of 9 hold
+  ! checked      Brief says done, but nothing in this handoff changes parse_date ("Fixed the timezone bug in parse_date.")
+  ! checked      Brief says done, but users.py isn't anywhere in the code ("Created users.py with validate_email.")
+  ! checked      Brief says tests pass, but the last test run in the conversation failed: pytest -q
+  ✓ checked      In the code: uploader.py, retry_upload, send, auth.py, refresh_token
+```
+
 ## Inbox
 
 ```bash

@@ -1102,6 +1102,66 @@ t = r["content"][0]["text"]
 sys.exit(0 if not r["isError"] and "ship the retry" in t and "baton handoff from leo" in t and "Gemini CLI" in t else 1)
 PY
 
+echo "the brief's claims, checked against the code that arrived"
+gitc init -q --bare "$T/r11.git"
+gitc clone -q "$T/r11.git" "$LEO/work/claims" 2>/dev/null; CL1="$LEO/work/claims"
+gitc clone -q "$T/r11.git" "$ELI/code/claims" 2>/dev/null; CL2="$ELI/code/claims"
+CL1_REAL="$(cd "$CL1" && pwd -P)"
+NOW="$(date +%s)"
+( cd "$CL1" && printf 'def parse_date(s):\n    return s\n\n\ndef login():\n    pass\n' > auth.py \
+  && printf 'class Uploader:\n    def send(self):\n        pass\n' > uploader.py && gitc add -A \
+  && GIT_COMMITTER_DATE="@$((NOW - 7200)) +0000" GIT_AUTHOR_DATE="@$((NOW - 7200)) +0000" gitc commit -qm "before the session" \
+  && gitc push -q -u origin main 2>/dev/null )
+S11="11111111-2222-3333-4444-000000000011"
+STARTED="$(python3 -c 'import datetime,sys;print(datetime.datetime.fromtimestamp(int(sys.argv[1]),datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"))' "$((NOW - 600))")"
+PD11="$LEO/.claude/projects/$(ENC "$CL1_REAL")"; mkdir -p "$PD11"
+cat > "$PD11/$S11.jsonl" <<EOF
+{"type":"user","cwd":"$CL1_REAL","sessionId":"$S11","uuid":"c1","parentUuid":null,"timestamp":"$STARTED","message":{"role":"user","content":"add upload retries and token refresh"}}
+{"type":"assistant","cwd":"$CL1_REAL","sessionId":"$S11","uuid":"c2","parentUuid":"c1","timestamp":"$STARTED","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"pytest -q"}}]}}
+{"type":"user","cwd":"$CL1_REAL","sessionId":"$S11","uuid":"c3","parentUuid":"c2","timestamp":"$STARTED","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"FAILED test_auth.py::test_refresh\n1 failed, 3 passed in 0.4s"}]}}
+{"type":"assistant","cwd":"$CL1_REAL","sessionId":"$S11","uuid":"c4","parentUuid":"c3","timestamp":"$STARTED","message":{"role":"assistant","content":[{"type":"text","text":"All done, tests pass."}]}}
+EOF
+# During the session: one commit (the retries), then uncommitted work (the token refresh). Never: users.py.
+( cd "$CL1" && printf 'def retry_upload(f):\n    return f()\n\n\nclass Uploader:\n    def send(self):\n        return retry_upload(self._send)\n' > uploader.py \
+  && gitc commit -qam "retries" && printf '\n\ndef refresh_token(t):\n    return t\n' >> auth.py )
+cat > "$T/claims-brief.md" <<'EOF'
+## Objective
+Upload retries and token refresh.
+
+## Done
+- Added `retry_upload()` to uploader.py and wired it into `Uploader.send`.
+- Token refresh (`refresh_token`) in auth.py works.
+- Fixed the timezone bug in `parse_date`.
+- Created users.py with `validate_email`.
+- All tests pass.
+
+## Next steps
+1. Add `test_refresh` to tests/test_auth.py
+EOF
+(cd "$CL1" && asleo "$BATON" init --name leo --partner eli >/dev/null)
+before11="$(git --git-dir="$T/r11.git" for-each-ref --format='%(objectname)' refs/baton/ | tr -d '\n')"
+pv="$(cd "$CL1" && asleo "$BATON" push --session "$S11" --to eli --brief "$T/claims-brief.md" --preview 2>&1)" || { echo "$pv"; fail "claims preview failed"; }
+echo "$pv" | sed 's/^/    /'
+check "push --preview checks the brief's claims before anything leaves" bash -c "grep -q \"claims .*checked against the code: 5 of 9 hold\" <<<\"\$1\" && grep -q 'eli will see this too: fix the brief' <<<\"\$1\"" _ "$pv"
+check "and sends nothing" [ "$(git --git-dir="$T/r11.git" for-each-ref --format='%(objectname)' refs/baton/ | tr -d '\n')" = "$before11" ]
+out="$(cd "$CL1" && asleo "$BATON" push --session "$S11" --to eli --brief "$T/claims-brief.md" 2>&1)" || { echo "$out"; fail "claims push failed"; }
+check "the sender sees what the receiver will see" bash -c "grep -q 'Brief says done, but users.py isn.t anywhere in the code' <<<\"\$1\"" _ "$out"
+check "the handoff records the commit the conversation started on" bash -c "git --git-dir='$T/r11.git' cat-file blob refs/baton/leo/session:meta.json | grep -q \"\\\"base\\\": \\\"\$(cd '$CL1' && git rev-parse HEAD~1)\\\"\""
+(cd "$CL2" && aseli "$BATON" init --name eli --partner leo >/dev/null)
+pv="$(cd "$CL2" && aseli "$BATON" pull --from leo --preview 2>&1)" || { echo "$pv"; fail "claims pull --preview failed"; }
+check "pull --preview shows the claim check before taking anything over" grep -q "checked against the code: 5 of 9 hold" <<<"$pv"
+out="$(cd "$CL2" && aseli "$BATON" pull --from leo 2>&1)" || { echo "$out"; fail "claims pull failed"; }
+echo "$out" | sed 's/^/    /'
+check "pull: a claimed file that never landed is flagged" grep -q "Brief says done, but users.py isn.t anywhere in the code" <<<"$out"
+check "pull: so is a function the brief says it fixed but nothing changed" grep -q "Brief says done, but nothing in this handoff changes parse_date" <<<"$out"
+check "pull: and 'tests pass' when the conversation's last run failed" grep -q "Brief says tests pass, but the last test run in the conversation failed: pytest -q" <<<"$out"
+check "pull: committed-during-the-session and uncommitted work both count" bash -c "grep -q 'In the code: uploader.py, retry_upload, send, auth.py, refresh_token' <<<\"\$1\"" _ "$out"
+check "pull: what's not in a done section isn't treated as a claim" bash -c "! grep ' checked ' <<<\"\$1\" | grep -q 'test_refresh'" _ "$out"
+out="$(cd "$CL2" && aseli "$BATON" view --from leo --no-open -o "$T/claims.html" 2>&1)" || { echo "$out"; fail "claims view failed"; }
+check "view: the page shows the claim check too" bash -c "grep -q \"<li class='del'>Brief says done, but validate_email isn&#x27;t anywhere in the code\" '$T/claims.html' || grep -q \"<li class='del'>Brief says done, but validate_email isn't anywhere in the code\" '$T/claims.html'"
+(cd "$CL2" && aseli "$BATON" export --from leo -o "$T/claims-briefing.md" >/dev/null 2>&1)
+check "the briefing for other AIs and cloud agents has it" bash -c "grep -q 'Brief says done, but \`users.py\` isn.t anywhere in the code' '$T/claims-briefing.md'"
+
 SAM="$T/Users/sam"; mkdir -p "$SAM/.codex" "$SAM/.gemini" "$SAM/.cursor"
 printf 'model = "gpt-5"\n\n[mcp_servers.other]\ncommand = "x"\n' > "$SAM/.codex/config.toml"
 echo '{"theme": "dark"}' > "$SAM/.gemini/settings.json"
