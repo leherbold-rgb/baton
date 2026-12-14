@@ -251,17 +251,32 @@ notice, so CI installs the newest of each every week and checks that they still 
 how to pick up), permissioned by repo access and revoked by closing the PR. To bring someone new
 in: `baton invite --github <their-username>`.
 
+**One line, from nothing to working.** The pickup page, `baton invite`, webhook messages, and the
+receipt when you hand off to someone who has never used baton all give the same line:
+
+```bash
+curl -fsSL .../install.sh | bash -s -- --partner leo --pickup https://github.com/team/app/tree/baton/leo
+```
+
+It installs baton, finds their clone of the repo (in `~/code`, `~/dev`, `~/Projects` and similar) or
+clones it into `~/code/<repo>` (with `gh` for GitHub, so private repos just work), and picks up the
+work. With baton already installed, `baton pull <link>` does the same from any folder. A link can be
+the handoff PR, a `tree/baton/<name>` branch link, a repo page, a git URL or a local path; anything
+else is refused before git runs. A pickup also sets the sender as your partner if you don't have one,
+so `/handoff` goes straight back to them.
+
 ### All commands
 
 | command | what it does |
 |---|---|
 | `baton setup` | one-shot setup (safe to re-run) |
 | `baton push` / `baton pull` | hand off / take over |
+| `baton pull <link>` / `setup --pickup <link>` | pick up from a link, from any folder; clones the repo if needed |
 | `baton list` | handoffs waiting on the remote |
 | `baton doctor [--fix] [--all]` | health check for this repo (`--all`: every repo you use Claude in) |
 | `baton snapshot` | local-only backup |
 | `baton status` | config, hooks, recent backups |
-| `baton invite` | the install line for your teammate |
+| `baton invite` | the one line for your teammate: installs baton, clones the repo, picks up your work |
 | `baton cloud prompt\|announce\|unannounce` | your cloud agent for teammates' handoffs (no token) |
 | `baton inbox [pick N]` | everything waiting for you, running, done or sent |
 | `baton relay` / `push --relay` | hand work through people and agents in stages |

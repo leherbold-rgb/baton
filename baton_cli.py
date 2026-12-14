@@ -2198,6 +2198,10 @@ def cmd_push(args, push=True):
     tick("backup", str(local))
     if pushed:
         tick("next", "%s runs:  baton pull --from %s" % (to or "your teammate", cfg["name"]), mark="→")
+        if to and first_handoff_to(root, to):
+            tick("new here?", "%s has never handed off on this repo. Send them this one line: it installs baton, "
+                 "clones the repo if needed, and picks this up:\n                  %s"
+                 % (to, join_line(cfg, pickup_link(root, cfg))), mark="→")
         targets = wake_targets(cfg, to, auto_only=args.auto and not getattr(args, "wake", False))
         route = meta.get("route")
         if route in ("local", "none"):
@@ -2234,6 +2238,16 @@ def cmd_push(args, push=True):
     if args.auto and pushed:
         notify("baton", "Auto handoff (%s): session pushed%s." % (reason, " for " + to if to else ""))
     return 0
+
+
+def first_handoff_to(root, to):
+    """True if `to` has never handed off or published anything on this repo (as far as the last fetch knows)."""
+    try:
+        refs = sgit(store_for(root), "for-each-ref", "--format=%(refname)", "refs/baton-remote/%s/" % base_name(to),
+                    "refs/baton-branch/%s-session" % base_name(to))
+    except BatonError:
+        return False
+    return not refs.strip() and base_name(to) not in load_known_keys()
 
 
 def preflight_lines(cfg, code, stats, nbytes, transcript, brief, enc_keys, enc_info, to, enc_classic=()):
@@ -2317,10 +2331,13 @@ def post_webhook(cfg, event, meta, brief, root, extra=None):
         return
     code = meta.get("code") or {}
     headline = next((l.strip("#*- ").strip() for l in (brief or "").splitlines() if l.strip("#*- ").strip()), "")
-    text = "baton: %s handed off %s%s%s. Pick it up with `baton pull --from %s` (new to baton? `%s`)" % (
+    link = pickup_link(root, cfg) if root else None
+    join = join_line(cfg, link)
+    text = "baton: %s handed off %s%s%s. Pick it up with `baton pull --from %s` (new to baton? one line installs it " \
+           "and picks this up: `%s`)" % (
         meta["from"], "to %s " % meta["to"] if meta.get("to") else "",
         "(%s) " % code.get("branch") if code.get("branch") else "", "- " + headline[:140] if headline else "",
-        meta["from"], "curl -fsSL %s | bash" % INSTALL_URL)
+        meta["from"], join)
     if extra:
         text += "\n" + extra
     if "hooks.slack.com" in url:
@@ -2330,7 +2347,7 @@ def post_webhook(cfg, event, meta, brief, root, extra=None):
     else:
         body = {"event": event, "text": text, "from": meta["from"], "to": meta.get("to"),
                 "repo": remote_url(root, cfg["remote"]) if root else None, "branch": code.get("branch"),
-                "headline": headline, "pull": "baton pull --from %s" % meta["from"]}
+                "headline": headline, "pull": "baton pull --from %s" % meta["from"], "link": link, "join": join}
     try:
         req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST",
                                      headers={"Content-Type": "application/json", "User-Agent": "baton"})
@@ -2818,13 +2835,27 @@ IMPORT_NOTES = []
 
 def cmd_pull(args):
     cfg = load_config()
+    if getattr(args, "link", None):
+        # A pickup link (the handoff PR, a branch link, the repo URL): find or clone the repo, from anywhere.
+        info = parse_pickup_link(args.link)
+        if not args.frm and not getattr(args, "mine", False):
+            args.frm = link_sender(info)
+        args.cwd = str(clone_for_link(info, cfg))
     cwd = Path(args.cwd or os.getcwd()).resolve()
     root = repo_root(cwd)
     if not root:
-        die("run `baton pull` inside your clone of the project repo.")
+        die("run `baton pull` inside your clone of the project repo, or give it the link your teammate sent:\n"
+            "  baton pull <link>      (it finds your clone, or clones the repo for you)")
     store, handoffs = fetch_handoffs(root, cfg)
     who = pick_handoff(handoffs, cfg, cfg["name"] if getattr(args, "mine", False) else args.frm)
     ref, meta = handoffs[who]
+    back_to = cfg.get("partner")
+    if (not back_to and base_name(who) != base_name(cfg["name"]) and not args.info and not getattr(args, "preview", False)
+            and not args.cloud and not getattr(args, "branch_as", None) and not os.environ.get("BATON_NIGHT")):
+        back_to = base_name(who)        # so /handoff goes back to whoever handed you this, with no setup
+        saved = load_config()
+        saved["partner"] = back_to
+        save_config(saved)
     brief = sgit(store, "cat-file", "blob", ref + ":HANDOFF.md") if meta.get("has_brief") else None
 
     if args.info:
@@ -2927,7 +2958,8 @@ def cmd_pull(args):
     if sid:
         tick("resume", "cd %s && claude --resume %s" % (shlex.quote(str(dest_cwd)), shlex.quote(sid)), mark="→")
         say("                  (VS Code: open the folder, then pick it from Claude's past conversations)")
-    say("  hand back with /handoff in Claude, or:  baton push")
+    tick("hand back", "/handoff in Claude, or baton push%s" % (": it goes back to %s" % back_to if back_to else ""),
+         mark="→")
     if args.resume and sid:
         if not shutil.which("claude"):
             die("`claude` isn't on PATH.")
@@ -4477,7 +4509,7 @@ def pr_state_file():
     return BATON_HOME / "state" / "handoff-prs.json"
 
 
-def pickup_card(cfg, meta, brief):
+def pickup_card(cfg, meta, brief, link=None):
     code = meta.get("code") or {}
     headline = next((l.strip("#*- ").strip() for l in (brief or "").splitlines() if l.strip("#*- ").strip()), "")
     lines = ["**baton handoff from %s** - a draft that's never merged. Its branch always holds %s's latest handoff: "
@@ -4488,8 +4520,16 @@ def pickup_card(cfg, meta, brief):
         lines += ["", "<details><summary>Brief</summary>", "", clean(brief).strip()[:6000], "", "</details>"]
     if meta.get("checks"):
         lines += ["", "**Checked by baton**"] + ["- " + clean(l) for l in checks_lines(meta["checks"])]
-    lines += ["", "**Pick it up**", "1. Install baton (once): `curl -fsSL %s | bash -s -- --partner %s`" % (INSTALL_URL, meta["from"]),
-              "2. In your clone of this repo: `baton pull --from %s`" % meta["from"], "",
+    joiner = dict(cfg, name=meta["from"])
+    if link:
+        lines += ["", "**Pick it up: one line**", "", "```", join_line(joiner, link), "```", "",
+                  "It installs baton (if you don't have it), finds your clone of this repo or clones it, and puts %s's "
+                  "branch, uncommitted changes and conversation in front of you. Already have baton? "
+                  "`baton pull %s`" % (meta["from"], link)]
+    else:
+        lines += ["", "**Pick it up**", "1. Install baton (once): `%s`" % join_line(joiner),
+                  "2. In your clone of this repo: `baton pull --from %s`" % meta["from"]]
+    lines += ["", "When you're done, `/handoff` in Claude (or `baton push`) sends it back to %s." % meta["from"], "",
               "Closing this PR stops sharing; baton won't reopen it."]
     return "\n".join(lines)
 
@@ -4512,7 +4552,7 @@ def ensure_handoff_pr(root, cfg, meta, brief, wake=False):
     pr = gh_api("repos/%s/pulls/%s" % (slug_, number)) if number else None
     if pr and pr.get("state") != "open":
         return None, "your handoff PR #%s is closed (that stops sharing); reopen it to share or wake again" % number
-    body = pickup_card(cfg, meta, brief)
+    body = pickup_card(cfg, meta, brief, "https://github.com/%s/tree/%s" % (slug_, head))
     if not pr:
         repo = gh_api("repos/%s" % slug_) or {}
         base = repo.get("default_branch") or "main"
@@ -5435,6 +5475,9 @@ description: Take over a Claude Code session a teammate handed off with baton. R
 
 Pick up a teammate's handoff with baton. Extra instructions from the user: $ARGUMENTS
 
+If the user gave a pickup link (a handoff PR, a github.com/.../tree/baton/<name> link or a repo URL), run
+`__BATON__ pull <link>` instead of steps 1-2: it finds their clone of that repo, or clones it, and picks up there.
+
 1. Run `__BATON__ pull --info` (add `--from <name>` if the user named someone) and show the user what is waiting.
 2. If `git status --porcelain` shows local changes, say that baton will stash them, then run `__BATON__ pull`
    (same `--from`).
@@ -5504,6 +5547,12 @@ def cmd_setup(args):
         cfg["name"] = detect_name()
     if args.partner:
         cfg["partner"] = slug(args.partner)
+    pick = None
+    if getattr(args, "pickup", None) and not args.cloud:
+        pick = parse_pickup_link(args.pickup)       # a bad link fails here, before anything is written
+        pick["who"] = link_sender(pick)
+        if pick["who"] and not cfg.get("partner"):
+            cfg["partner"] = slug(pick["who"])
     if args.cloud or os.environ.get("CLAUDE_CODE_REMOTE") == "true":
         if not args.name:
             die("setup --cloud needs --name (for example --name sam-cloud)")
@@ -5517,6 +5566,8 @@ def cmd_setup(args):
     with_claude = bool(shutil.which("claude")) or CLAUDE_HOME.exists() or not others
     if with_claude:
         install_claude(cfg)
+    if pick:        # set up inside the project the link points at, cloning it if this machine doesn't have it
+        os.chdir(str(clone_for_link(pick, cfg)))
     here = find_git_root(Path(os.getcwd()))
     if here and remote_url(here, cfg["remote"]) and not private_enough(here, cfg):
         say("baton ▸ ! %s isn't confirmed private, so baton won't hand off through it. Handoffs carry your"
@@ -5575,10 +5626,27 @@ def cmd_setup(args):
                     say("  couldn't fix %s: %s" % (r, e))
     setup_continuation(cfg, args)
     say("")
+    if pick and here:
+        return setup_pickup(cfg, pick, here)
     say("  Your teammate runs this one line (in Claude Code, type ! first):")
-    say("    curl -fsSL %s | bash -s -- --partner %s" % (INSTALL_URL, cfg["name"]))
+    say("    " + join_line(cfg, pickup_link(here, cfg) if here and remote_url(here, cfg["remote"]) else None))
     say("  Restart Claude Code (or reload the VS Code window) so the hooks load. `baton guide` shows what to use.")
     return 0
+
+
+def setup_pickup(cfg, pick, root):
+    """The end of `setup --pickup`: take over the work the link points at, or say clearly that none is waiting yet."""
+    who = pick.get("who")
+    try:
+        _, handoffs = fetch_handoffs(root, cfg)
+    except BatonError as e:
+        die("set up, but couldn't read handoffs in %s: %s" % (root, str(e).splitlines()[0]))
+    others = [k for k in handoffs if base_name(k) != base_name(cfg["name"])]
+    if (who and who not in handoffs) or not others:
+        say("baton ▸ ready in %s. Nothing from %s to pick up yet; when there is, run there:  baton pull"
+            % (root, who or "your teammate"))
+        return 0
+    return main(["pull", "--cwd", str(root)] + (["--from", who] if who else []))
 
 
 def setup_continuation(cfg, args):
@@ -5730,15 +5798,132 @@ def cmd_guide(args):
     return 0
 
 
+# ------------------------------------------------------------------ pickup links: one line from a link to working
+
+LINK_WHO_RX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def pickup_link(root, cfg, name=None):
+    """The link a teammate picks your work up from: your baton branch on GitHub (it names the repo AND you),
+    or the repo's remote URL elsewhere (credentials scrubbed). None without a remote."""
+    name = name or cfg["name"]
+    slug_ = gh_slug(root, cfg) if root else None
+    if slug_:
+        return "https://github.com/%s/tree/%sbaton/%s" % (slug_, cfg.get("ref_prefix") or "", name)
+    url = remote_url(root, cfg["remote"]) if root else None
+    return scrub_url(url) if url else None
+
+
+def join_line(cfg, link=None):
+    """The one line a teammate runs: installs baton, finds or clones the repo, and picks up your work."""
+    line = "curl -fsSL %s | bash -s -- --partner %s" % (INSTALL_URL, cfg["name"])
+    return line + (" --pickup %s" % shlex.quote(link) if link else "")
+
+
+def parse_pickup_link(link):
+    """What a pickup link points at: {"url": what to clone, "slug": owner/repo or None, "who": the sender or None,
+    "pr": a PR number or None}. Takes a handoff PR link, a branch link (github.com/o/r/tree/baton/<who>), a repo
+    page, a git URL or a local path. Anything else (an option, ext:: and friends) is refused."""
+    s = (link or "").strip().strip("<>\"'")
+    if not s or s.startswith("-") or "::" in s:
+        die("that isn't a pickup link: %r. Paste the link your teammate sent (it starts with https://)." % link)
+    m = re.match(r"^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?(?:[/?#](.*))?$", s)
+    if m:
+        owner, repo = m.group(1), m.group(2)
+        rest = re.split(r"[?#]", m.group(3) or "")[0].strip("/")
+        info = {"slug": "%s/%s" % (owner, repo), "url": "https://github.com/%s/%s.git" % (owner, repo),
+                "who": None, "pr": None}
+        pm = re.match(r"^pull/(\d+)(/|$)", rest)
+        tm = re.match(r"^tree/(?:claude/)?baton/([^/]+?)(?:-session)?$", rest)
+        if pm:
+            info["pr"] = int(pm.group(1))
+        elif tm and LINK_WHO_RX.match(tm.group(1)):
+            info["who"] = tm.group(1)
+        return info
+    if re.match(r"^(https?|ssh|git|file)://[^\s]+$", s) or re.match(r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[^\s]+$", s):
+        return {"slug": None, "url": s, "who": None, "pr": None}
+    p = Path(s).expanduser()
+    if p.exists():
+        return {"slug": None, "url": str(p.resolve()), "who": None, "pr": None}
+    die("that isn't a pickup link: %r. Paste the link your teammate sent (it starts with https://)." % link)
+
+
+def link_sender(info):
+    """Who handed off, from the link itself or (for a PR link) the PR's head branch. None if it doesn't say."""
+    if info.get("who") or not info.get("pr") or not info.get("slug"):
+        return info.get("who")
+    pr = gh_api("repos/%s/pulls/%d" % (info["slug"], info["pr"])) or {}
+    m = re.match(r"^(?:claude/)?baton/([^/]+)$", ((pr.get("head") or {}).get("ref") or ""))
+    return m.group(1) if m and LINK_WHO_RX.match(m.group(1)) else None
+
+
+def same_remote(a, b):
+    if not a or not b:
+        return False
+    if norm_url(a) == norm_url(b):
+        return True
+    pa, pb = Path(a).expanduser(), Path(b).expanduser()     # local remotes: /tmp and /private/tmp are one place
+    try:
+        return pa.is_absolute() and pb.is_absolute() and pa.exists() and pa.resolve() == pb.resolve()
+    except OSError:
+        return False
+
+
+def clone_for_link(info, cfg):
+    """Your clone of the link's repo: this one, one you already have, or a fresh one in ~/code. Returns its root."""
+    here = find_git_root(Path(os.getcwd()))
+    if here and same_remote(remote_url(here, cfg["remote"]), info["url"]):
+        return here
+    for sub in CLONE_SEARCH:
+        base = HOME / sub if sub else HOME
+        try:
+            dirs = [d for d in base.iterdir() if d.is_dir() and not d.name.startswith(".")
+                    and d.name not in ("Library", "Documents", "Desktop", "node_modules")] if base.is_dir() else []
+        except OSError:
+            continue
+        for d in sorted(dirs):
+            if (d / ".git").exists() and not icloud_location(d) and same_remote(config_remote_url(d, cfg["remote"]),
+                                                                                info["url"]):
+                say("baton ▸ using your clone at %s" % d)
+                return d.resolve()
+    name = re.sub(r"\.git$", "", Path(info["url"].rstrip("/")).name) or "project"
+    name = re.sub(r"^.*:", "", name) or "project"
+    dest, n = HOME / "code" / name, 2
+    while dest.exists():
+        dest, n = HOME / "code" / ("%s-%d" % (name, n)), n + 1
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    say("baton ▸ you don't have this repo yet: cloning it to %s" % dest)
+    if info.get("slug") and shutil.which("gh"):     # gh knows your login and protocol: private repos just work
+        p = subprocess.run(["gh", "repo", "clone", info["slug"], str(dest), "--", "-q"], capture_output=True,
+                           text=True, timeout=NET_TIMEOUT * 3)
+        if p.returncode != 0:
+            shutil.rmtree(str(dest), ignore_errors=True)
+            die("couldn't clone %s: %s\n  Accept the repo invitation first (https://github.com/%s/invitations), "
+                "and make sure `gh auth status` is logged in." % (info["slug"], scrub(p.stderr.strip()).splitlines()[-1]
+                                                                  if p.stderr.strip() else "gh failed", info["slug"]))
+    else:
+        try:
+            git("clone", "-q", "--", info["url"], str(dest), timeout=NET_TIMEOUT * 3)
+        except BatonError as e:
+            shutil.rmtree(str(dest), ignore_errors=True)
+            die("couldn't clone %s: %s\n  Do you have access to it? Ask your teammate to run `baton invite --github "
+                "<your-username>`." % (scrub_url(info["url"]), str(e).splitlines()[0]))
+    return dest.resolve()
+
+
 def cmd_invite(args):
     """The one line a teammate runs; with --github, also give them access to the shared repo."""
     cfg = load_config()
-    line = "curl -fsSL %s | bash -s -- --partner %s" % (INSTALL_URL, cfg["name"])
+    here = repo_root(Path(os.getcwd())) or (find_git_root(Path(cfg["handoff_repo"]).expanduser())
+                                           if cfg.get("handoff_repo") else None)
+    line = join_line(cfg, pickup_link(here, cfg) if here else None)
     if not args.github:
         say(line)
+        if here:
+            say("  (it installs baton, clones %s if they don't have it, and picks up your latest handoff)" % here.name,
+                err=True)
         return 0
-    root = repo_root(Path(os.getcwd())) or (find_git_root(Path(cfg["handoff_repo"]).expanduser())
-                                           if cfg.get("handoff_repo") else None)
+    root = here
     slug_ = gh_slug(root, cfg) if root else None
     if not slug_:
         die("run this inside the shared GitHub repo.")
@@ -5751,7 +5936,7 @@ def cmd_invite(args):
     say("baton ▸ invited %s to %s" % (user, slug_))
     say("  1. They accept at https://github.com/%s/invitations (check spam, or open that link while signed in as %s)"
         % (slug_, user))
-    say("  2. They install baton:  %s" % line)
+    say("  2. They run one line: it installs baton, clones the repo and picks up your work:\n       %s" % line)
     try:
         states = json.loads(pr_state_file().read_text())
         num = next((v for k, v in states.items() if k.startswith(slug_ + ":")), None)
@@ -6851,6 +7036,8 @@ def main(argv=None):
     p.add_argument("--cloud", action="store_true", help="inside a Claude cloud session: no hooks, push to claude/ branches")
     p.add_argument("--continue", dest="continue_", choices=["local", "cloud", "off"],
                    help="when your partner runs out of usage, keep their work going on this computer / in the cloud")
+    p.add_argument("--pickup", metavar="LINK", help="then pick up the work this link points at (handoff PR, branch or "
+                                                    "repo URL), cloning the repo if this machine doesn't have it")
     p.set_defaults(fn=cmd_setup)
 
     p = sub.add_parser("push", help="snapshot session + code and push them for your teammate")
@@ -6861,6 +7048,8 @@ def main(argv=None):
     p.set_defaults(fn=cmd_snapshot)
 
     p = sub.add_parser("pull", help="take over the latest handoff: restore code + import the conversation")
+    p.add_argument("link", nargs="?", help="a pickup link (handoff PR, branch or repo URL): run from anywhere; baton "
+                                         "finds your clone or clones the repo")
     p.add_argument("--from", dest="frm", help="whose handoff (default: partner, else newest)")
     p.add_argument("--info", action="store_true", help="just show what's waiting")
     p.add_argument("--preview", action="store_true", help="show exactly what would change, without changing anything")

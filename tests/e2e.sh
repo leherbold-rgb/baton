@@ -265,6 +265,7 @@ check "setup moved it to ~/code" [ -f "$NB/.claude/projects/$(ENC "$(cd "$NB" &&
 check "setup prints the invite line" grep -q "bash -s -- --partner newbie" <<<"$out"
 
 
+
 echo "cloud: register a teammate's routine and wake it"
 cat > "$T/mock.py" <<'PY'
 import http.server, json, sys
@@ -354,6 +355,7 @@ asleo "$BATON" init --webhook "http://127.0.0.1:$(cat "$T/port")/hook" >/dev/nul
 out="$(cd "$A" && asleo "$BATON" push --note "deps bumped, feature half done" 2>&1)" || { echo "$out"; fail "v0.5 push failed"; }
 check "receipt verifies the refs on the remote" grep -q "both refs are on origin" <<<"$out"
 check "webhook told about the handoff" bash -c "grep '\"path\": \"/hook\"' '$T/fires.jsonl' | grep -q 'baton pull --from leo'"
+check "and gives a newcomer the one line that installs baton and picks it up" bash -c "grep '\"path\": \"/hook\"' '$T/fires.jsonl' | grep -q -- '--partner leo --pickup'"
 check ".env key names travel, values never do" bash -c "git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:meta.json | grep -q STRIPE_SECRET && ! git --git-dir='$T/r5.git' log --all -p | grep -q sk_test_abc123secret && ! git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:meta.json | grep -q sk_test"
 
 pv="$(cd "$B" && aseli "$BATON" pull --from leo --preview 2>&1)" || { echo "$pv"; fail "preview failed"; }
@@ -785,6 +787,7 @@ rm -f "$LEO/.baton/state/cloud-wakes.json"; f0="$(wc -l < "$T/fires.jsonl")"
 out="$(cd "$A" && G asleo "$BATON" push --session "$S8" --wake --force 2>&1)"
 check "leo's handoff wakes eli's cloud agent through the handoff PR" grep -q "through your handoff PR (no token involved): https://github.com/team/app5/pull/7" <<<"$out"
 check "it opened one draft PR from baton/leo" bash -c '[ "$(grep -c "POST repos/team/app5/pulls " "$1")" = 1 ] && grep -q "head=baton/leo -f base=main" "$1" && grep -q -- "-F draft=true" "$1"' _ "$GH_LOG"
+check "its pickup card is one line: install, clone, pick up" grep -q -- "--partner leo --pickup https://github.com/team/app5/tree/baton/leo" "$GH_LOG"
 check "and labeled it baton-continue" grep -q "POST repos/team/app5/issues/7/labels -f labels\[\]=baton-continue" "$GH_LOG"
 check "no API token was used" [ "$(wc -l < "$T/fires.jsonl")" = "$f0" ]
 check "the handoff carries leo's GitHub login for the trigger filter" bash -c "git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:meta.json | grep -q '\"github\": \"leo-gh\"'"
@@ -1119,5 +1122,38 @@ check "connect --remove undoes it and keeps everything else" bash -c "! grep -q 
 rm -rf "$SAM/.baton"
 out="$(assam "$BATON" setup --name sam --partner leo 2>&1)" || { echo "$out"; fail "setup without claude failed"; }
 check "setup without Claude Code connects the tools you have instead" bash -c "grep -q 'connected Codex, Gemini CLI, Cursor' <<<\"\$1\" && [ ! -e '$SAM/.claude/settings.json' ] && ! grep -q 'Claude Code statusline' <<<\"\$1\"" _ "$out"
+
+echo "team loop: a teammate with no baton and no clone goes from one line to working, and hands back"
+JO="$T/Users/jo"; mkdir -p "$JO"
+asjo() { HOME="$JO" GIT_CONFIG_GLOBAL=/dev/null CLAUDE_CODE_SESSION_ID= "$@"; }
+out="$(cd "$JO" && asjo "$BATON" pull --from leo 2>&1)" && fail "pull outside a clone should fail"
+check "pull outside a clone points to the link form" grep -q "baton pull <link>" <<<"$out"
+out="$(cd "$LR" && asleo "$BATON" push --to jo --force --note "jo: start with the parser" 2>&1)" || { echo "$out"; fail "handoff to jo failed"; }
+check "the receipt hands a first-time recipient the one line" grep -q "new here? .*jo has never handed off" <<<"$out"
+line="$(cd "$LR" && asleo "$BATON" invite 2>/dev/null)"
+check "invite's one line carries a pickup link" grep -q -- "--partner leo --pickup .*remote.git" <<<"$line"
+joinargs="${line#*bash -s -- }"
+if command -v age >/dev/null; then   # the real installer, from this checkout (it would brew-install age otherwise)
+  out="$(cd "$JO" && eval "asjo env SHELL=/bin/zsh BATON_NONINTERACTIVE=1 bash '$(dirname "$BATON")/install.sh' --name jo $joinargs" 2>&1)" \
+    || { echo "$out"; fail "the one-line join failed"; }
+else
+  out="$(cd "$JO" && eval "asjo '$BATON' setup --name jo $joinargs" </dev/null 2>&1)" || { echo "$out"; fail "the one-line join failed"; }
+fi
+echo "$out" | sed 's/^/    /'
+JR="$JO/code/remote"; JR_REAL="$(cd "$JR" 2>/dev/null && pwd -P)"
+check "it cloned the repo jo didn't have" [ -d "$JR/.git" ]
+check "and took over leo's work there" bash -c 'grep -q "took over from leo" <<<"$1" && grep -q "start with the parser" <<<"$1" && grep -q "claude --resume" <<<"$1"' _ "$out"
+check "leo's branch is checked out in jo's clone" [ "$(cd "$JR" && git rev-parse HEAD)" = "$(cd "$LR" && git rev-parse HEAD)" ]
+check "leo's conversation is resumable on jo's machine" bash -c "ls '$JO/.claude/projects/$(ENC "$JR_REAL")/'*.jsonl >/dev/null 2>&1"
+check "it says where a hand-back goes" grep -q "hand back .*it goes back to leo" <<<"$out"
+check "jo's baton hands back to leo by default" grep -q '"partner": "leo"' "$JO/.baton/config.json"
+out="$(cd "$JR" && asjo "$BATON" push --note "jo: done, over to you" 2>&1)" || { echo "$out"; fail "jo's hand-back failed"; }
+check "jo hands back to leo with a plain push" grep -q "handed off to leo" <<<"$out"
+info="$(cd "$LR" && asleo "$BATON" pull --from jo --info 2>&1)"
+check "leo sees jo's hand-back" grep -q "jo: done, over to you" <<<"$info"
+out="$(cd "$JO" && asjo "$BATON" pull "$T/remote.git" --from leo --preview 2>&1)" || { echo "$out"; fail "pull <link> failed"; }
+check "pull <link> from anywhere reuses the clone jo has" bash -c 'grep -q "using your clone at" <<<"$1" && [ ! -e "$2" ]' _ "$out" "$JO/code/remote-2"
+out="$(cd "$JO" && asjo "$BATON" pull 'ext::sh -c touch% /tmp/baton-pwned' 2>&1)" && fail "a hostile link should be refused"
+check "a link that isn't one is refused before anything runs" grep -q "isn't a pickup link" <<<"$out"
 
 printf '\n\033[32mall %d checks passed\033[0m\n' "$pass"

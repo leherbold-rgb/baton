@@ -56,7 +56,16 @@ runs out. Before anything leaves your machine, baton shows exactly what's being 
 
 You get your teammate's branch, their uncommitted changes and their conversation, ready for
 `claude --resume`, with paths fixed for your machine. Changed your mind? `baton undo` puts
-everything back.
+everything back. When you're done, `/handoff` sends it back to them.
+
+**Never used baton?** Your teammate's message has one line for you. It installs baton, clones the
+repo if you don't have it, and picks up their work:
+
+```
+curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh | bash -s -- --partner leo --pickup https://github.com/team/app/tree/baton/leo
+```
+
+Already have baton? `baton pull <link>` from any folder.
 
 Switching computers yourself? Hand off on one, run `baton pull --mine` on the other. Each machine
 keeps its own key; confirm the other one once with `baton keys trust <you>`.
