@@ -3,6 +3,8 @@ import importlib.machinery
 import json
 import importlib.util
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1114,6 +1116,78 @@ class NativeChannels(unittest.TestCase):
                 self.assertIn("install.sh", baton.mcp_handle(init, {})["result"]["instructions"])
                 (Path(d) / "config.json").write_text("{}")
                 self.assertNotIn("install.sh", baton.mcp_handle(init, {})["result"]["instructions"])
+
+
+
+class Try(unittest.TestCase):
+    """`baton try`: the whole loop in a sandbox that never points at the user's own baton, git or AI setup."""
+
+    def test_env_points_only_into_the_sandbox(self):
+        mine = {"HOME": "/Users/me", "BATON_HOME": "/Users/me/.baton", "GIT_DIR": "/Users/me/app/.git",
+                "CLAUDE_CONFIG_DIR": "/Users/me/.claude", "CODEX_HOME": "/Users/me/.codex", "GH_TOKEN": "x",
+                "XDG_CONFIG_HOME": "/Users/me/.config", "SSH_AUTH_SOCK": "/tmp/agent", "PATH": "/usr/bin", "LANG": "C"}
+        with mock.patch.dict(os.environ, mine, clear=True):
+            env = baton.try_env(Path("/sandbox/sam"), encrypt=False)
+        self.assertEqual(env["HOME"], "/sandbox/sam")
+        for k in ("BATON_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "BATON_GEMINI_HOME", "XDG_CONFIG_HOME"):
+            self.assertTrue(env[k].startswith("/sandbox/sam/"), k)
+        for k in ("GIT_DIR", "GH_TOKEN", "SSH_AUTH_SOCK"):
+            self.assertNotIn(k, env)
+        self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
+        self.assertEqual((env["BATON_ENCRYPT"], env["BATON_NO_NOTIFY"], env["PATH"]), ("off", "1", "/usr/bin"))
+
+    def test_agent_is_the_one_you_have(self):
+        with mock.patch.object(baton.shutil, "which", lambda c: "/bin/x" if c == "gemini" else None):
+            self.assertEqual(baton.try_agent(), "gemini")
+            self.assertEqual(baton.try_agent("codex"), "codex")
+        with mock.patch.object(baton.shutil, "which", lambda c: None):
+            self.assertEqual(baton.try_agent(), "claude")
+
+    def test_fixture_reads_back_in_every_format(self):
+        for agent in ("claude", "codex", "gemini"):
+            raw = baton.try_session(agent, baton.TRY_TURNS, "/sandbox/you/app", "1234abcd-0000-0000-0000-000000000000")
+            turns = baton.read_turns(baton.FORMAT_OF[agent], raw)
+            self.assertIn("overdue()", turns[0]["text"], agent)
+            self.assertNotIn(baton.TRY_SECRET, baton.redact(raw)[0], agent)     # the fake key is caught by redaction
+        checks = baton.handoff_checks(baton.TRY_BRIEF, ["todo.py", "test_todo.py"], turns=baton.read_turns(
+            "claude-code-jsonl", baton.try_session("claude", baton.TRY_TURNS, "/x", "1234abcd-0000")))
+        self.assertEqual((checks["test"]["result"], checks["unmentioned"]), ("failed", []))
+
+    def run_try(self, *extra, path=None):
+        with tempfile.TemporaryDirectory() as d:
+            home, tmp = Path(d) / "home", Path(d) / "tmp"
+            home.mkdir()
+            tmp.mkdir()
+            env = dict(os.environ, HOME=str(home), BATON_HOME=str(home / ".baton"), TMPDIR=str(tmp))
+            if path:
+                env["PATH"] = path
+            p = subprocess.run([sys.executable, str(HERE.parent / "baton"), "try", "--fast"] + list(extra), env=env,
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual(list(home.iterdir()), [], "baton try wrote to the real home")
+            self.assertEqual(list(tmp.iterdir()), [], "baton try left its sandbox behind")
+            return p.stdout
+
+    def test_whole_loop_without_age(self):
+        bindir = tempfile.mkdtemp()
+        try:
+            os.symlink(shutil.which("git"), os.path.join(bindir, "git"))
+            out = self.run_try("--agent", "codex", path=bindir)
+        finally:
+            shutil.rmtree(bindir)
+        self.assertIn("age isn't installed", out)
+        self.assertIn("your todo.py has sam's fix: yes", out)
+        self.assertIn("Handing it back.", out)
+        self.assertNotIn(baton.TRY_SECRET, out)
+        self.assertIn("baton setup --partner", out)
+
+    @unittest.skipUnless(shutil.which("age") and shutil.which("age-keygen"), "needs age")
+    def test_whole_loop_encrypted(self):
+        out = self.run_try()
+        self.assertIn("is nowhere in it", out)
+        self.assertIn("pushed encrypted", out)
+        self.assertIn("Last test run in the conversation: python3 -m pytest -q - passed", out)
+
 
 if __name__ == "__main__":
     sys.argv = [sys.argv[0], "-v"] + sys.argv[1:]

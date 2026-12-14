@@ -15,6 +15,19 @@ you ──/handoff──▶ teammate (same conversation + code)  ──▶ back 
 > **Needs a private Git repo you both can push to.** Handoffs carry your conversation and your
 > uncommitted code. baton refuses to use a public repo, or a host it can't confirm is private.
 
+## Try it alone first (a minute, nothing to set up)
+
+```
+uvx --from git+https://github.com/leherbold-rgb/baton baton try
+```
+
+(Nothing gets installed. Or `pipx install git+https://github.com/leherbold-rgb/baton`, then `baton try`.)
+
+You can't try a two-person tool by yourself, so `baton try` brings a pretend teammate. It runs the real
+handoff on your machine in a throwaway folder: you push (with the brief and the encryption receipt), they
+see it in their inbox and pick it up (your uncommitted code, the same conversation), then hand it back.
+No GitHub, no network, nothing of yours is read or changed, and the folder is deleted at the end.
+
 ## Quick start: one command each
 
 In Claude Code, each of you runs:

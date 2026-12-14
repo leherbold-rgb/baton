@@ -3095,7 +3095,10 @@ def hand_to_other_agent(root, store, ref, meta, who, brief, notes, target, launc
     if raw is not None and target in ("codex", "gemini"):
         try:
             native = install_for_agent(target, root, meta, raw, who)
-            src = agent_name(AGENT_OF_FORMAT.get(session_format(meta), "claude"))
+            st = load_state(native[0])      # so handing it back isn't mistaken for a clash with the sender
+            st.update({"pulled_ts": meta.get("created_ts"), "pulled_from": who, "held_by": None})
+            save_state(native[0], st)
+            src =agent_name(AGENT_OF_FORMAT.get(session_format(meta), "claude"))
             tick("conversation", "%s session %s%s" % (agent_name(target), short(native[0]),
                                                      "" if src == agent_name(target) else ", converted from " + src))
         except (OSError, ValueError, BatonError) as e:
@@ -6017,6 +6020,7 @@ EVERYDAY
   baton pull                   take over {partner}'s latest handoff: same branch, same changes, same conversation
   baton pull --preview         see exactly what a pull would change first;  baton undo  reverses the last pull
   baton list / baton team      what's waiting on the repo / who's around (watchers online, busy, usage)
+  baton try                    the whole loop in a minute with a pretend teammate, in a sandbox (rehearse it here)
 
 AUTOMATIC
   At {threshold}% of your context, 5-hour or weekly usage, baton hands off on its own (see the statusline).
@@ -6098,6 +6102,7 @@ SHORT_GUIDE = """baton: the three things you'll actually use
 
 Needs: a PRIVATE repo you both can push to (handoffs carry your conversation and code).
 Everything else happens on its own. Every command:  baton guide --all
+Rehearse it alone first:  baton try  (a pretend teammate, in a sandbox, about a minute)
 """
 
 
@@ -6108,6 +6113,295 @@ def cmd_guide(args):
         return 0
     say(GUIDE.format(version=VERSION, name=cfg["name"], partner=cfg.get("partner") or "your teammate",
                      threshold=cfg["threshold"], remind=cfg.get("brief_reminder_at") or 75).rstrip())
+    return 0
+
+
+# ------------------------------------------------------------------ baton try: the whole loop, alone, in a sandbox
+#
+# You can't try a two-person tool on your own, so `baton try` brings the second person. It runs the real baton (as
+# a subprocess, the way tests/e2e.sh fakes two machines: one HOME and BATON_HOME each, global git config off) in a
+# throwaway folder with a local bare repo as the remote. Your real repos, ~/.baton, keys and AI history are never
+# read or written, nothing goes over the network, and the folder is deleted at the end.
+
+TRY_MATE = "sam"
+TRY_SECRET = "sk-ant-" + "api03-" + "TRYxBATONxDEMOxKEYxNOTxREALx0123456789"   # a fake key, to show redaction
+TRY_PHRASE = "staging password is otter-purple-42"
+TRY_FILES = {
+    "todo.py": ('def add(todos, title):\n    todos.append({"title": title, "done": False})\n    return todos\n'),
+}
+TRY_WIP = {      # your uncommitted work: one changed file, one new one
+    "todo.py": ('def add(todos, title, due=None):\n    todos.append({"title": title, "done": False, "due": due})\n'
+                '    return todos\n\n\ndef overdue(todos, today):\n'
+                '    return [t for t in todos if t["due"] and t["due"] < today]\n'),
+    "test_todo.py": ('from todo import add, overdue\n\n\ndef test_overdue_skips_done():\n'
+                     '    todos = add([], "ship it", due="2026-01-01")\n    todos[0]["done"] = True\n'
+                     '    assert overdue(todos, "2026-02-01") == []\n'),
+}
+TRY_FIX = ('    return [t for t in todos if t["due"] and t["due"] < today]\n',
+           '    return [t for t in todos if t["due"] and not t["done"] and t["due"] < today]\n')
+TRY_BRIEF = """## Goal
+Due dates for todos, plus an overdue() helper.
+
+## Done
+add() takes due=; overdue() is in todo.py; test_todo.py covers it.
+
+## Next
+overdue() still lists todos that are done: test_overdue_skips_done fails. Filter out done ones.
+"""
+TRY_TURNS = [      # (role, text, tool call) - a short session that ran out mid-task
+    ("user", "Add due dates to the todos, and an overdue() helper. (Note to self: the %s, and %s)"
+     % (TRY_PHRASE, TRY_SECRET), None),
+    ("assistant", "Added a `due` field to add() and wrote overdue() in todo.py, with a test. Running it.",
+     ("python3 -m pytest -q", "F\nFAILED test_todo.py::test_overdue_skips_done\n1 failed in 0.02s")),
+    ("assistant", "overdue() still returns todos that are already done. Next: skip done ones.", None),
+]
+TRY_MATE_TURNS = [
+    ("user", "Picking this up from the handoff. Fix overdue().", None),
+    ("assistant", "overdue() now skips done todos.", ("python3 -m pytest -q", ".\n1 passed in 0.01s")),
+    ("assistant", "Fixed and tested. Handing it back.", None),
+]
+
+
+def try_agent(choice=None):
+    """The AI format the sandbox uses: the one asked for, else the first one installed, else Claude Code's."""
+    if choice:
+        return choice
+    for a in ("claude", "codex", "gemini"):
+        if shutil.which(AGENTS[a][1]):
+            return a
+    return "claude"
+
+
+def try_env(home, encrypt=True):
+    """An environment for one pretend machine: its own HOME and baton home, nothing inherited that points at yours."""
+    drop = ("BATON_", "GIT_", "CLAUDE", "CODEX_", "GEMINI", "CURSOR", "COPILOT", "XDG_", "GH_", "GITHUB_", "SSH_")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(drop)}
+    h = str(home)
+    env.update({"HOME": h, "BATON_HOME": os.path.join(h, ".baton"), "CLAUDE_CONFIG_DIR": os.path.join(h, ".claude"),
+                "CODEX_HOME": os.path.join(h, ".codex"), "BATON_GEMINI_HOME": os.path.join(h, ".gemini"),
+                "COPILOT_HOME": os.path.join(h, ".copilot"), "XDG_CONFIG_HOME": os.path.join(h, ".config"),
+                "XDG_STATE_HOME": os.path.join(h, ".local", "state"), "XDG_CACHE_HOME": os.path.join(h, ".cache"),
+                "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
+                "CLAUDE_CODE_SESSION_ID": "", "BATON_NOT_BUSY": "1", "BATON_NO_NOTIFY": "1",
+                "BATON_ENCRYPT": "auto" if encrypt else "off"})
+    return env
+
+
+def try_session(agent, turns, cwd, sid):
+    """A conversation in the agent's own on-disk format (Claude's with its tool calls; the others via baton's writers)."""
+    if agent == "codex":
+        return codex_session_text([{"role": r, "text": t, "tools": [], "ts": None} for r, t, _ in turns], sid, cwd)
+    if agent == "gemini":
+        return gemini_session_text([{"role": r, "text": t, "tools": [], "ts": None} for r, t, _ in turns], sid, cwd)
+    return try_claude_rows(turns, cwd, sid)
+
+
+def try_claude_rows(turns, cwd, sid, parent=None):
+    rows, n, parent_in = [], 0, parent
+    for role, text, tool in turns:
+        n += 1
+        u = "%s-try-%d" % (sid[:8], n) if parent is None else str(uuid.uuid4())
+        content = [{"type": "text", "text": text}] if role == "assistant" else text
+        if tool:
+            content = content + [{"type": "tool_use", "id": "toolu_%s" % u, "name": "Bash", "input": {"command": tool[0]}}]
+        rows.append({"type": role, "cwd": cwd, "sessionId": sid, "uuid": u, "parentUuid": parent,
+                     "timestamp": iso_z(), "message": {"role": role, "content": content}})
+        parent = u
+        if tool:
+            u2 = str(uuid.uuid4())
+            rows.append({"type": "user", "cwd": cwd, "sessionId": sid, "uuid": u2, "parentUuid": parent,
+                         "timestamp": iso_z(), "message": {"role": "user", "content": [
+                             {"type": "tool_result", "tool_use_id": "toolu_%s" % u, "content": tool[1]}]}})
+            parent = u2
+    if parent_in is None:
+        rows.append({"type": "ai-title", "sessionId": sid, "aiTitle": "Due dates for todos"})
+    return "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+
+
+def try_session_file(home, agent):
+    """The newest conversation file of this agent under a pretend HOME (where a pickup put it)."""
+    base, pat = {"codex": (".codex/sessions", "rollout-*.jsonl"), "gemini": (".gemini/tmp", "session-*")}.get(
+        agent, (".claude/projects", "*.jsonl"))
+    files = [p for p in (Path(home) / base).rglob(pat) if "subagents" not in p.parts]
+    return max(files, key=lambda p: p.stat().st_mtime) if files else None
+
+
+def try_continue(agent, path, cwd, sid):
+    """Sam's AI keeps going in the conversation they picked up: append turns in the file's own format."""
+    if agent == "claude":
+        last = None
+        for row in _jsonl_rows(path.read_text()):
+            last = row.get("uuid") or last
+        extra = try_claude_rows(TRY_MATE_TURNS, cwd, sid, parent=last or "")
+    elif agent == "codex":
+        body = codex_session_text([{"role": r, "text": t, "tools": [], "ts": None} for r, t, _ in TRY_MATE_TURNS], sid, cwd)
+        extra = "".join(body.splitlines(True)[1:])         # without a second session_meta
+    else:
+        body = gemini_session_text([{"role": r, "text": t, "tools": [], "ts": None} for r, t, _ in TRY_MATE_TURNS], sid, cwd)
+        extra = "".join(body.splitlines(True)[1:])
+    with open(str(path), "a", encoding="utf-8") as f:
+        f.write(extra)
+
+
+def cmd_try(args):
+    agent = try_agent(args.agent)
+    fmt = FORMAT_OF[agent]
+    has_age = bool(shutil.which("age") and shutil.which("age-keygen"))
+    me = slug(os.environ.get("USER") or "you")
+    me = "you" if me in (TRY_MATE, "me") else me
+    paced = not args.fast and sys.stdout.isatty()
+    t0 = time.monotonic()
+    box = Path(tempfile.mkdtemp(prefix="baton-try-")).resolve()
+    exe = [sys.executable, str(Path(__file__).resolve())]
+
+    def short(text):
+        return text.replace(str(box), "…")
+
+    def step(n, title, how):
+        if paced and n > 1:
+            time.sleep(1.2)
+        say("\n%d/5  %s" % (n, title))
+        say("      %s" % how)
+
+    def run(home, argv, cwd, show=True):
+        p = subprocess.run(exe + argv, cwd=str(cwd), env=try_env(home, has_age), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+        if show:
+            say("      $ baton %s" % short(" ".join(a for a in argv if a not in ("--yes", "--no-launch", "--no-verify"))))
+            for line in p.stdout.rstrip().splitlines():
+                say("      " + short(line))
+        if p.returncode != 0:
+            if not show:
+                say(short(p.stdout))
+            raise BatonError("`baton %s` failed in the sandbox (exit %d); nothing outside %s was touched."
+                             % (" ".join(argv), p.returncode, box))
+        return p.stdout
+
+    def git(home, *a, cwd=None):
+        p = subprocess.run(["git", "-c", "user.name=%s" % home.name, "-c", "user.email=%s@example.com" % home.name,
+                            "-c", "init.defaultBranch=main", "-c", "advice.detachedHead=false"] + list(a),
+                           cwd=str(cwd or box), env=try_env(home), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           errors="replace")
+        if p.returncode != 0:
+            raise BatonError("git %s failed in the sandbox: %s" % (a[0], p.stderr.strip()))
+        return p.stdout
+
+    say("baton try ▸ a whole handoff on this computer, with a pretend teammate (%s), in %s" % (TRY_MATE, AGENTS[agent][0]))
+    say("  sandbox  %s  (shown as …; deleted at the end)" % box)
+    say("  safe     two pretend machines in there; your repos, ~/.baton, keys and %s history aren't touched; "
+        "no network" % AGENTS[agent][0])
+    try:
+        you, mate = box / me, box / TRY_MATE
+        remote = box / "remote.git"
+        git(you, "init", "-q", "--bare", str(remote))
+        mine, theirs = you / "code" / "todo-app", mate / "src" / "todo-app"    # different paths, like two laptops
+        mine.parent.mkdir(parents=True)
+        theirs.parent.mkdir(parents=True)
+        git(you, "clone", "-q", str(remote), str(mine))
+        for name, body in TRY_FILES.items():
+            (mine / name).write_text(body)
+        git(you, "add", "-A", cwd=mine)
+        git(you, "commit", "-qm", "todo app", cwd=mine)
+        git(you, "push", "-q", "origin", "main", cwd=mine)
+        git(you, "checkout", "-qb", "feature/due-dates", cwd=mine)
+        git(mate, "clone", "-q", str(remote), str(theirs))
+        for name, body in TRY_WIP.items():
+            (mine / name).write_text(body)
+        sid = str(uuid.uuid4())
+        convo = try_session(agent, TRY_TURNS, str(mine), sid)
+        if agent == "codex":
+            f = you / ".codex" / "sessions" / time.strftime("%Y/%m/%d") / (
+                "rollout-%s-%s.jsonl" % (time.strftime("%Y-%m-%dT%H-%M-%S"), sid))
+        elif agent == "gemini":
+            d = you / ".gemini" / "tmp" / hashlib.sha256(str(mine).encode("utf-8")).hexdigest()
+            d.mkdir(parents=True)
+            (d / ".project_root").write_text(str(mine))
+            f = d / "chats" / ("session-%s-%s.jsonl" % (time.strftime("%Y-%m-%dT%H-%M"), sid[:8]))
+        else:
+            f = you / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(mine)) / ("%s.jsonl" % sid)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(convo)
+        brief = box / "brief.md"
+        brief.write_text(TRY_BRIEF)
+        run(you, ["init", "--name", me, "--partner", TRY_MATE], box, show=False)
+        run(mate, ["init", "--name", TRY_MATE, "--partner", me], box, show=False)
+        if has_age:     # real setup publishes your key on the repo; `lend --pause` does just that, and lends nothing
+            run(mate, ["lend", "--pause"], theirs, show=False)
+
+        step(1, "You (%s): mid-task in %s, out of usage" % (me, AGENTS[agent][0]),
+             "todo-app on feature/due-dates, 2 uncommitted files; a short conversation whose last test run failed.")
+        say("      You'd type /handoff and your AI writes the brief. Here the brief is ready-made:")
+        agent_flag = [] if agent == "claude" else ["--agent", agent]
+        out = run(you, ["push", "--yes", "--brief", str(brief)] + agent_flag, mine)
+        ref = "refs/baton/%s/session" % me
+        names = git(you, "--git-dir", str(remote), "ls-tree", "-r", "--name-only", ref).split()
+        seen = any(TRY_PHRASE in git(you, "--git-dir", str(remote), "cat-file", "-p", "%s:%s" % (ref, n))
+                   for n in names if n.startswith("session"))
+        convo_file = next((n for n in names if n.startswith("session")), "?")
+        if has_age:
+            say("      checked  the shared repo holds %s; \"%s\" is %s" % (
+                convo_file, TRY_PHRASE, "IN IT (unexpected)" if seen else "nowhere in it"))
+        else:
+            say("      note     age isn't installed, so the conversation sits in your private repo as plain text (%s)."
+                % convo_file)
+            say("               With age (brew install age / apt install age) only you and your teammate could read "
+                "it, not everyone with repo access.")
+        if TRY_SECRET in git(you, "--git-dir", str(remote), "log", "--all", "-p") or TRY_SECRET in out:
+            raise BatonError("the fake API key reached the shared repo")
+
+        step(2, "%s, on their machine: what's waiting?" % TRY_MATE.capitalize(), "(a separate HOME and ~/.baton: "
+             "a second computer as far as baton can tell)")
+        run(mate, ["inbox"], theirs)
+
+        step(3, "%s picks it up" % TRY_MATE.capitalize(), "they'd type /pickup; same thing:")
+        into = [] if agent == "claude" else ["--into", agent]
+        run(mate, ["pull", "--no-launch", "--no-verify"] + into, theirs)
+        got = try_session_file(mate, agent)
+        if not got or (theirs / "todo.py").read_text() != TRY_WIP["todo.py"]:
+            raise BatonError("the pickup didn't restore the code and conversation")
+        turns = read_turns(fmt, got.read_text())
+        raw = got.read_text()
+        say("      checked  %s's todo.py has your uncommitted overdue(); test_todo.py came along" % TRY_MATE)
+        say("      checked  their %s has your conversation (it starts \"%s…\"), with their paths: %s" % (
+            AGENTS[agent][0], turns[0]["text"][:30] if turns else "", "yes" if
+            str(mine) not in raw and (agent == "gemini" or str(theirs) in raw) else "NO"))
+        say("      checked  the fake API key in it arrived as: %s" % (
+            "[redacted]" if TRY_SECRET not in raw else "THE KEY (unexpected)"))
+
+        step(4, "%s finishes it and hands it back" % TRY_MATE.capitalize(),
+             "(pretend: their AI fixes overdue() and runs the test; we write that edit and those messages)")
+        todo = theirs / "todo.py"
+        todo.write_text(todo.read_text().replace(*TRY_FIX))
+        try_continue(agent, got, str(theirs), sid if agent != "claude" else Path(got).stem)
+        run(mate, ["push", "--yes", "--note", "fixed overdue() in todo.py; test_todo.py passes"] + agent_flag, theirs)
+
+        step(5, "You get it back", "(/pickup, or baton pull)")
+        run(you, ["pull", "--no-launch", "--no-verify"] + into, mine)
+        back = try_session_file(you, agent)
+        last = read_turns(fmt, back.read_text())[-1]["text"].splitlines()[-1] if back else ""
+        fixed = TRY_FIX[1] in (mine / "todo.py").read_text()
+        say("      checked  your todo.py has %s's fix: %s; your conversation now ends with: \"%s\"" % (
+            TRY_MATE, "yes" if fixed else "NO", last[:60]))
+        if not fixed or TRY_MATE_TURNS[-1][1] not in last:
+            raise BatonError("the hand-back didn't arrive")
+    except KeyboardInterrupt:
+        say("\nbaton try ▸ stopped.")
+        return 130
+    finally:
+        shutil.rmtree(str(box), ignore_errors=True)
+    took = time.monotonic() - t0
+    say("\nbaton try ▸ done in %.0fs: pushed%s, picked up, handed back. Sandbox deleted." % (
+        took, " encrypted" if has_age else ""))
+    if not has_age:
+        say("  Install age (brew install age / apt install age) and handoffs are end-to-end encrypted, too.")
+    say("\nNow for real (a private repo you both can push to):")
+    if not shutil.which("baton"):        # ran without installing (uvx)
+        say("  0. install:             pipx install git+https://github.com/leherbold-rgb/baton   (Claude Code plugin: "
+            "see the README)")
+    say("  1. you, in that repo:   baton setup --partner <their name>   (prints the one line your teammate runs)")
+    say("  2. you, when you stop:  %s" % ("/handoff in Claude Code   (or: baton push)" if agent == "claude" else
+                                         "baton push --agent %s" % agent))
+    say("  3. your teammate:       /pickup   (or: baton pull)")
     return 0
 
 
@@ -7553,6 +7847,12 @@ def main(argv=None):
     p = sub.add_parser("invite", help="the one line your teammate runs (--github USER: also give them repo access)")
     p.add_argument("--github", metavar="USER", help="add them as a collaborator on the shared repo")
     p.set_defaults(fn=cmd_invite)
+    p = sub.add_parser("try", help="see a whole handoff in a minute, alone: a pretend teammate in a throwaway "
+                                   "sandbox (nothing leaves this computer)")
+    p.add_argument("--fast", action="store_true", help="no pauses between steps (for scripts and recordings)")
+    p.add_argument("--agent", choices=["claude", "codex", "gemini"],
+                   help="the AI whose conversation format to use (default: the first one installed, else Claude Code)")
+    p.set_defaults(fn=cmd_try)
     p = sub.add_parser("guide", help="the three things you'll use (--all: every command)")
     p.add_argument("--all", action="store_true")
     p.set_defaults(fn=cmd_guide)
@@ -7596,14 +7896,18 @@ def main(argv=None):
     p.set_defaults(fn=cmd_hook)
 
     args = ap.parse_args(argv)
-    try:                                        # transcripts, briefs and tokens live here: owner-only
-        BATON_HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(str(BATON_HOME), 0o700)
-    except OSError:
-        pass
     if not getattr(args, "fn", None):
         ap.print_help()
+        if not (BATON_HOME / "config.json").exists():
+            say("\nNew here? Start with:  baton try\n  a whole handoff in about a minute, on this computer, with a "
+                "pretend teammate.\n  Nothing leaves your machine and nothing of yours is touched.")
         return 0
+    if args.fn is not cmd_try:                  # try never touches your real baton home
+        try:                                    # transcripts, briefs and tokens live here: owner-only
+            BATON_HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(str(BATON_HOME), 0o700)
+        except OSError:
+            pass
     try:
         return args.fn(args) or 0
     except BatonError as e:

@@ -5,8 +5,8 @@
 - **Install baton from inside your AI tool.** Each tool's own extension system can now install baton straight from
   this repo:
   - **Claude Code:** the plugin now brings the `baton` command (its `bin/` folder is on Claude's PATH), so
-    `/plugin install baton@baton` alone gives a working baton. `baton setup` from the plugin installs baton to
-    `~/.baton/app` first, so hooks never point at the plugin's versioned cache copy (`baton_command()` now skips
+    `/plugin install baton@baton` alone gives a working baton. If you already have baton installed, the plugin's copy defers to it;
+    otherwise `baton setup` from the plugin installs baton to `~/.baton/app` first, so hooks never point at the plugin's versioned cache copy (`baton_command()` now skips
     any `plugins/cache/` path).
   - **Gemini CLI:** `gemini extensions install https://github.com/leherbold-rgb/baton` (new `gemini-extension.json`:
     baton's MCP server plus a short context file). Adding the `gemini-cli-extension` topic lists it in the gallery.
@@ -15,7 +15,19 @@
   - On a computer where baton isn't set up yet, its MCP server tells the AI how to run the installer.
   - `server.json` moves to the MCP registry's current schema (2025-12-11). A unit test keeps every manifest's version
     in step with baton's.
-
+- **`baton try`: see a whole handoff alone, in about a minute.** You can't try a two-person tool by
+  yourself, so `baton try` brings a pretend teammate. It runs the real push, inbox, pickup and hand-back
+  between two pretend machines in a throwaway folder (a local bare repo as the remote, a separate HOME and
+  baton home for each side), and checks the results as it goes: your uncommitted code arrived, the
+  conversation resumes with the teammate's paths, the fake API key in it was redacted, and with age the
+  shared repo holds only ciphertext. No network, no prompts, nothing of yours read or written, and the
+  folder is deleted at the end. Uses the conversation format of the AI you have installed (Claude Code,
+  Codex or Gemini CLI; `--agent` to pick), works without age (and says what age adds), and ends with the
+  three commands to do it for real. `--fast` drops the pauses. `baton` with no arguments now points
+  first-time users at it, and no longer creates `~/.baton` just to print help.
+- **Fix: picking up in Codex or Gemini CLI, then handing back, no longer reports a false clash.**
+  `baton pull --into codex|gemini` didn't record the pickup, so the hand-back push said the sender "has
+  continued this session since" and asked for `--force`. Found by `baton try --agent codex`.
 - **A push that sends nothing says so.** `baton push` from a folder above the repo (a Claude session
   started in `~/code`, say) used to make a local backup and exit 0, so it looked like the handoff went
   out. It now exits non-zero with "not sent", names the repo the session worked in, and gives the exact

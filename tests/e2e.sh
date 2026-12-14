@@ -1242,4 +1242,15 @@ check "and so does baton status in that repo" grep -q "✓ eli re-ran .sh tests/
 (cd "$PB" && G aseli "$BATON" verify --from leo --yes >"$T/v9.out" 2>&1) && { cat "$T/v9.out"; fail "a failing verify should exit non-zero"; }
 check "a failing re-run is reported as a failure, with its exit code" grep -qE "app9 +leo +sent .*✗ eli re-ran .* failed \(exit 1\)" <<<"$(cd "$PA" && asleo "$BATON" inbox 2>&1)"
 
+echo "baton try: the whole loop alone, in a sandbox that cleans up and touches nothing of yours"
+TRYH="$T/Users/stranger"; TRYTMP="$T/trytmp"; mkdir -p "$TRYH/.baton" "$TRYTMP"
+echo '{"name":"stranger"}' > "$TRYH/.baton/config.json"; tb="$(cd "$TRYH" && find . -type f -exec cksum {} + | sort)"
+out="$(cd "$TRYH" && HOME="$TRYH" BATON_HOME="$TRYH/.baton" TMPDIR="$TRYTMP" "$BATON" try --fast 2>&1)" || { echo "$out"; fail "baton try --fast failed"; }
+echo "$out" | grep -E "checked|done in" | sed 's/^/    /'
+check "baton try --fast runs push, inbox, pickup and hand-back" bash -c 'grep -q "handed off to sam" <<<"$1" && grep -q "waiting for you" <<<"$1" && grep -q "took over from" <<<"$1" && grep -q "your todo.py has sam.s fix: yes" <<<"$1"' _ "$out"
+check "and ends with the commands to do it for real" grep -q "baton setup --partner <their name>" <<<"$out"
+sleep 1
+check "it leaves no temp dirs behind" [ -z "$(ls -A "$TRYTMP")" ]
+check "it doesn't touch the BATON_HOME it ran under" [ "$(cd "$TRYH" && find . -type f -exec cksum {} + | sort)" = "$tb" ]
+
 printf '\n\033[32mall %d checks passed\033[0m\n' "$pass"
