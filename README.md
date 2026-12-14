@@ -96,6 +96,10 @@ handoff as one readable page: the brief, the diff and the whole conversation.
 - **Watch it and talk to it, without spending your own credits:** `baton chat <them>`.
 - **See everything in one place:** `baton inbox` shows what's waiting for you, running, finished,
   or needing you.
+- **Proven pickup, not "tests pass" on trust:** after `baton pull`, baton offers to re-run the sender's
+  last test command on your machine (it shows the exact command and asks; `baton pull --verify` or
+  `baton verify --yes` is your yes). The result, its duration and the commit it ran on go back to the
+  sender's `baton inbox` and `baton status`, and onto their handoff PR. Never in watch, night or cloud runs.
 - **Chain people and agents:** `baton push --relay "agent:eli:write the tests" --relay "human:eli:review"`.
 
 ## Your agent, your usage, your rules
