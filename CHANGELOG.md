@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Proven pickup.** A handoff note can say "tests pass" for work that never landed. After `baton pull`,
+  baton now offers to re-run the sender's last test command on the receiver's machine: it shows the
+  exact command (control characters stripped, only a single-line command that looks like a test run)
+  and asks y/N, defaulting to No. `baton pull --verify` and `baton verify --yes` are explicit consent;
+  with no terminal and no flag, nothing runs. Compound commands (`;`, `&&`, pipes, `$`) always need a
+  person to confirm. Never in watch, night or cloud runs. The result (passed/failed, exit code, duration,
+  the commit and the handoff snapshot it ran on) is pushed to `refs/baton/<you>/verified-<sender>`; the
+  sender sees it in `baton inbox` and `baton status`, and it is commented on their handoff PR if there is one.
 - **One line from a link to working.** Every place baton tells someone about your work (`baton invite`,
   the pickup card on `push --share`, webhook messages, and the receipt when you hand off to someone
   who has never used baton) now gives one line: `curl ... | bash -s -- --partner <you> --pickup <link>`.

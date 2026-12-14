@@ -769,6 +769,7 @@ case "$*" in
   *"-X POST repos/team/app5/pulls "*) echo '{"number":7,"state":"open","html_url":"https://github.com/team/app5/pull/7"}';;
   "api repos/team/app5/pulls/7") echo '{"number":7,"state":"open","html_url":"https://github.com/team/app5/pull/7"}';;
   "api repos/team/app5") echo '{"default_branch":"main","private":true}';;
+  "api repos/team/app5/pulls?state=open&head=team:baton/leo") echo '[{"number":7,"html_url":"https://github.com/team/app5/pull/7"}]';;
   *) echo '{}';;
 esac
 SH
@@ -1167,5 +1168,49 @@ check "a pickup that fails sets no partner" bash -c '! grep -q "\"partner\": \""
 out="$(cd "$KIM" && askim "$BATON" pull "$T/remote.git" --from leo 2>&1)" || { echo "$out"; fail "kim's pull <link> failed"; }
 check "pull <link> with no partner takes over in the clone it made" bash -c 'grep -q "took over from leo" <<<"$1" && [ -d "$2/.git" ] && [ ! -e "$2-2" ]' _ "$out" "$KIM/code/remote"
 check "and makes the sender the partner, so the hand-back goes home" bash -c 'grep -q "it goes back to leo" <<<"$1" && grep -q "\"partner\": \"leo\"" "$2"' _ "$out" "$KIM/.baton/config.json"
+
+echo "proven pickup: re-run the sender's last test command, only with consent, and tell the sender"
+gitc init -q --bare "$T/r9.git"
+PA="$LEO/code/app9"; PB="$ELI/code/app9"
+gitc clone -q "$T/r9.git" "$PA" 2>/dev/null
+( cd "$PA" && mkdir -p tests && printf '#!/bin/sh\necho ran >> "$(dirname "$0")/../.ran"\nexit 0\n' > tests/proof.sh \
+  && echo .ran > .gitignore && gitc add -A && gitc commit -qm init && gitc push -q origin HEAD:main 2>/dev/null )
+gitc clone -q "$T/r9.git" "$PB" 2>/dev/null
+PA_REAL="$(cd "$PA" && pwd -P)"; S9="11111111-0000-0000-0000-000000000099"
+P9D="$LEO/.claude/projects/$(ENC "$PA_REAL")"; mkdir -p "$P9D"
+cat > "$P9D/$S9.jsonl" <<EOF
+{"type":"user","cwd":"$PA_REAL","sessionId":"$S9","uuid":"p1","message":{"role":"user","content":"make the proof test pass"}}
+{"type":"assistant","cwd":"$PA_REAL","sessionId":"$S9","uuid":"p2","parentUuid":"p1","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu9","name":"Bash","input":{"command":"sh tests/proof.sh"}}]}}
+{"type":"user","cwd":"$PA_REAL","sessionId":"$S9","uuid":"p3","parentUuid":"p2","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu9","content":"1 passed"}]}}
+EOF
+( cd "$PA" && echo wip > wip.txt )
+(cd "$PA" && asleo "$BATON" push --session "$S9" --to eli --note "tests pass" --force >"$T/p9.out" 2>&1) || { cat "$T/p9.out"; fail "leo push (proof) failed"; }
+: > "$GH_LOG"
+out="$(cd "$PB" && G aseli "$BATON" pull --from leo --force 2>&1)" || { echo "$out"; fail "eli pull (proof) failed"; }
+echo "$out" | grep -E "prove it|checked" | sed 's/^/    /'
+check "a pull offers the sender's test command but never runs it without consent" bash -c \
+  'grep -q "baton verify .*sh tests/proof.sh" <<<"$1" && [ ! -e "$2/.ran" ] && ! git --git-dir="$3" show-ref --quiet refs/baton/eli/verified-leo' \
+  _ "$out" "$PB" "$T/r9.git"
+out="$(cd "$PB" && G aseli "$BATON" verify --from leo 2>&1)"
+check "baton verify with nobody at a terminal shows the command and waits for --yes" bash -c \
+  'grep -q "sh tests/proof.sh" <<<"$1" && grep -q "baton verify --yes" <<<"$1" && [ ! -e "$2/.ran" ]' _ "$out" "$PB"
+out="$(cd "$PB" && CLAUDE_CODE_REMOTE=true G aseli "$BATON" verify --from leo --yes 2>&1)" && fail "verify in a cloud run should refuse"
+check "and a cloud run never runs a teammate's command, even with --yes" bash -c '[ ! -e "$1/.ran" ]' _ "$PB"
+out="$(cd "$PB" && G aseli "$BATON" pull --from leo --force --verify 2>&1)" || { echo "$out"; fail "pull --verify failed"; }
+echo "$out" | grep -E "proven|told|on the PR" | sed 's/^/    /'
+check "pull --verify re-runs it here and says it passed" bash -c 'grep -q "proven .*passed in" <<<"$1" && [ "$(cat "$2/.ran")" = ran ]' _ "$out" "$PB"
+check "the result is pushed, tied to the exact commit it ran on" python3 - "$T/r9.git" "$PB" <<'PY'
+import json, subprocess, sys
+p = json.loads(subprocess.check_output(["git", "--git-dir=" + sys.argv[1], "cat-file", "blob", "refs/baton/eli/verified-leo:verified.json"]))
+head = subprocess.check_output(["git", "-C", sys.argv[2], "rev-parse", "HEAD"], text=True).strip()
+sys.exit(0 if p["result"] == "passed" and p["commit"] == head and p["dirty"] and p["cmd"] == "sh tests/proof.sh" and p["exit"] == 0 else 1)
+PY
+check "and it's added to the sender's handoff PR" bash -c 'grep -q "issues/7/comments .*proven pickup" "$1" && grep -q "^eli re-ran .sh tests/proof.sh. on their machine: passed" "$1"' _ "$GH_LOG"
+ib="$(cd "$PA" && asleo "$BATON" inbox 2>&1)"; echo "$ib" | grep app9 | sed 's/^/    /'
+check "leo's inbox shows eli re-ran his tests and they passed" grep -qE "app9 +leo +sent .*✓ eli re-ran .sh tests/proof.sh. on their machine: passed" <<<"$ib"
+check "and so does baton status in that repo" grep -q "✓ eli re-ran .sh tests/proof.sh. on their machine: passed" <<<"$(cd "$PA" && asleo "$BATON" status 2>&1)"
+( cd "$PB" && printf '#!/bin/sh\nexit 1\n' > tests/proof.sh )
+(cd "$PB" && G aseli "$BATON" verify --from leo --yes >"$T/v9.out" 2>&1) && { cat "$T/v9.out"; fail "a failing verify should exit non-zero"; }
+check "a failing re-run is reported as a failure, with its exit code" grep -qE "app9 +leo +sent .*✗ eli re-ran .* failed \(exit 1\)" <<<"$(cd "$PA" && asleo "$BATON" inbox 2>&1)"
 
 printf '\n\033[32mall %d checks passed\033[0m\n' "$pass"

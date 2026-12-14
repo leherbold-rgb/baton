@@ -3002,6 +3002,10 @@ def cmd_pull(args):
         say("                  (VS Code: open the folder, then pick it from Claude's past conversations)")
     tick("hand back", "/handoff in Claude, or baton push%s" % (": it goes back to %s" % back_to if back_to else ""),
          mark="→")
+    if not getattr(args, "branch_as", None) and not os.environ.get("BATON_NIGHT") and os.environ.get("CLAUDE_CODE_REMOTE") != "true":
+        # never in watch, night or cloud runs: a teammate's command only runs when a person here says yes
+        offer_proof(root, cfg, who, meta, dest_cwd or session_dest(root, meta),
+                    "no" if getattr(args, "no_verify", False) else "yes" if getattr(args, "verify", False) else "ask")
     if args.resume and sid:
         if not shutil.which("claude"):
             die("`claude` isn't on PATH.")
@@ -3286,6 +3290,203 @@ def checks_lines(checks):
     elif un is not None:
         lines.append("Every changed file is mentioned in the brief.")
     return lines
+
+
+# --------------------------------------------------------------------------- proven pickup
+# A handoff note can say "tests pass" for work that never landed. After a pickup, baton can re-run the sender's
+# last test command on the receiver's machine - only with the receiver's explicit consent - and tell the sender
+# what happened, tied to the exact commit it ran on.
+
+SHELL_META_RX = re.compile(r"[;&|`$<>(){}\\]")
+PROOF_TIMEOUT = 1800
+
+
+def rerun_command(checks):
+    """The sender's last test command if baton may offer it: (cmd, compound), or (None, why not)."""
+    t = (checks or {}).get("test") or {}
+    cmd = clean(t.get("cmd") or "").strip() if isinstance(t.get("cmd"), str) else ""
+    if not cmd:
+        return None, "the handoff recorded no test run"
+    if "\n" in cmd or "\t" in cmd:
+        return None, "the recorded command spans several lines"
+    if cmd.endswith("[truncated]"):
+        return None, "the recorded command was cut short"
+    if not TEST_CMD_RX.search(cmd):
+        return None, "the recorded command doesn't look like a test run"
+    return cmd, bool(SHELL_META_RX.search(cmd))
+
+
+def proof_consent(cmd, compound, who, mode):
+    """mode: yes (--verify), no (--no-verify) or ask. Never runs anything without a yes from a human."""
+    if mode == "no":
+        return False
+    if mode != "yes" and not (tty() and sys.stdout.isatty()):
+        return False
+    if compound:
+        say("  ! this command does more than run one program (pipes, ;, &&, $, redirects): read it first.")
+        if mode == "yes" and not (tty() and sys.stdout.isatty()):
+            say("  ! not running a compound command without a person to confirm it; run `baton verify` in a terminal.")
+            return False
+        mode = "ask"
+    if mode == "yes":
+        return True
+    say("  %s's last test command:\n      %s" % (who, cmd))
+    try:
+        return confirm("  Run it here, now, and send %s the result?" % who, default=False)
+    except EOFError:
+        return False
+
+
+def worktree_commit(root):
+    head = _run_git(["rev-parse", "-q", "--verify", "HEAD"], root, None, None, None, True).stdout.strip() or None
+    dirty = bool(_run_git(["status", "--porcelain"], root, None, None, None, True).stdout.strip())
+    return head, dirty
+
+
+def run_proof(cmd, cwd, timeout=None):
+    """Run the command as a shell line (that's how the sender ran it), output straight to the terminal."""
+    t0, timed_out, code = time.time(), False, None
+    try:
+        code = subprocess.run(cmd, shell=True, cwd=str(cwd), stdin=subprocess.DEVNULL,
+                              timeout=timeout or PROOF_TIMEOUT).returncode
+    except subprocess.TimeoutExpired:
+        timed_out = True
+    except OSError:
+        pass
+    return {"result": "passed" if code == 0 else "failed", "exit": code, "timed_out": timed_out,
+            "secs": round(time.time() - t0, 1)}
+
+
+def safe_proof(p, by):
+    """A proof comes from the receiver's push: validate it like any meta."""
+    if not isinstance(p, dict) or p.get("result") not in ("passed", "failed") or not isinstance(p.get("cmd"), str):
+        return None
+    commit = p.get("commit") if isinstance(p.get("commit"), str) and SHA_RX.match(p["commit"]) else None
+    snap = p.get("snapshot") if isinstance(p.get("snapshot"), str) and SHA_RX.match(p["snapshot"]) else None
+    return {"by": by, "cmd": clean(p["cmd"])[:160], "result": p["result"],
+            "secs": float(p["secs"]) if finite(p.get("secs")) else 0.0,
+            "exit": p["exit"] if isinstance(p.get("exit"), int) and not isinstance(p.get("exit"), bool) else None,
+            "timed_out": p.get("timed_out") is True, "commit": commit, "snapshot": snap, "dirty": p.get("dirty") is True,
+            "handoff_ts": float(p["handoff_ts"]) if finite(p.get("handoff_ts")) else 0.0,
+            "ts": float(p["ts"]) if finite(p.get("ts")) else 0.0}
+
+
+def proof_outcome(p):
+    how = "timed out" if p["timed_out"] else p["result"] + (" (exit %s)" % p["exit"] if p["result"] == "failed"
+                                                             and p["exit"] is not None else "")
+    at = "commit %s" % short(p["commit"]) if p["commit"] else "an unknown commit"
+    if p["dirty"]:
+        at += " + the handed-off uncommitted changes" + (" (snapshot %s)" % short(p["snapshot"]) if p["snapshot"] else "")
+    return "%s in %.1fs, on %s" % (how, p["secs"], at)
+
+
+def proof_line(p):
+    return "%s re-ran `%s` on their machine: %s" % (p["by"], p["cmd"].replace("`", "'"), proof_outcome(p))
+
+
+def proof_ref(cfg, sender):
+    return "refs/baton/%s/verified-%s" % (cfg["name"], base_name(sender))
+
+
+def publish_proof(root, cfg, sender, proof):
+    """Push the result where the sender's `baton inbox` and `baton status` read it. True if it got there."""
+    try:
+        store = store_for(root)
+        commit = write_bundle_commit(store, root, {"verified.json": json.dumps(proof).encode()}, "baton verified")
+        sgit(store, "push", "-q", "--no-verify", store_remote(store, root, cfg),
+             "+%s:%s" % (commit, proof_ref(cfg, sender)), timeout=NET_TIMEOUT, env=net_env(root))
+        return True
+    except BatonError:
+        return False
+
+
+def comment_proof_on_pr(root, cfg, sender, proof):
+    """Best effort: add the result to the sender's draft handoff PR (from `baton push --share`). Its URL, or None."""
+    slug_ = gh_slug(root, cfg)
+    if not slug_ or not shutil.which("gh"):
+        return None
+    head = "%sbaton/%s" % (cfg.get("ref_prefix") or "", base_name(sender))
+    prs = gh_api("repos/%s/pulls?state=open&head=%s:%s" % (slug_, slug_.split("/")[0], head))
+    pr = prs[0] if isinstance(prs, list) and prs and isinstance(prs[0], dict) else None
+    if not pr or not isinstance(pr.get("number"), int):
+        return None
+    p = safe_proof(proof, cfg["name"])
+    body = "**baton: proven pickup** %s %s\n\n%s\n\n_The receiver chose to run this; baton never runs a teammate's " \
+           "command on its own._" % ("✅" if p["result"] == "passed" else "❌", p["result"], proof_line(p))
+    if gh_api("-X", "POST", "repos/%s/issues/%d/comments" % (slug_, pr["number"]), "-f", "body=%s" % body) is None:
+        return None
+    return pr.get("html_url")
+
+
+def offer_proof(root, cfg, who, meta, cwd, mode):
+    """After a pickup: offer to re-run the sender's last test command here, and tell them the result."""
+    cmd, why = rerun_command(meta.get("checks"))
+    if not cmd:
+        if mode == "yes":
+            tick("verify", "nothing re-run: %s" % why, mark="!")
+        return None
+    if not proof_consent(cmd, why, who, mode):
+        tick("prove it", "baton verify  (re-runs `%s` here and tells %s the result; asks first)" % (cmd, who), mark="→")
+        return None
+    code = meta.get("code") or {}
+    head, dirty = worktree_commit(root)          # before the run: tests can leave files behind
+    say("baton ▸ running %s's test command in %s\n      $ %s" % (who, cwd, cmd))
+    r = run_proof(cmd, cwd)
+    proof = dict(r, cmd=cmd, commit=head, dirty=dirty, snapshot=code.get("wip") or code.get("head"),
+                 handoff_ts=meta.get("created_ts"), ts=time.time(), by=cfg["name"], to=base_name(who))
+    tick("proven" if r["result"] == "passed" else "disproven", proof_outcome(safe_proof(proof, cfg["name"])),
+         mark="✓" if r["result"] == "passed" else "✗")
+    sent = publish_proof(root, cfg, who, proof)
+    tick("told %s" % base_name(who) if sent else "not sent",
+         "they see it in `baton inbox` and `baton status`" if sent else "couldn't push the result to the remote",
+         mark="✓" if sent else "!")
+    url = comment_proof_on_pr(root, cfg, who, proof) if sent else None
+    if url:
+        tick("on the PR", url)
+    return proof
+
+
+def proofs_for(store, me, created_ts=None):
+    """Proofs teammates sent you (fetched into refs/baton-remote), newest first; only those for one handoff if given."""
+    out = []
+    try:
+        refs = sgit(store, "for-each-ref", "--format=%(refname)", "refs/baton-remote/").splitlines()
+    except BatonError:
+        return out
+    for ref in refs:
+        m = re.match(r"refs/baton-remote/([^/]+)/verified-([^/]+)$", ref)
+        if not m or m.group(2) != base_name(me):
+            continue
+        try:
+            p = safe_proof(json.loads(sgit(store, "cat-file", "blob", ref + ":verified.json")), m.group(1))
+        except (BatonError, ValueError):
+            continue
+        if p and (created_ts is None or abs(p["handoff_ts"] - float(created_ts)) < 1):
+            out.append(p)
+    return sorted(out, key=lambda p: -p["ts"])
+
+
+def cmd_verify(args):
+    """Re-run the last test command from the handoff you picked up, and tell the sender (asks first)."""
+    cfg = load_config()
+    root = repo_root(Path(args.cwd or os.getcwd()).resolve())
+    if not root:
+        die("run `baton verify` inside the repo you picked the handoff up in.")
+    if os.environ.get("CLAUDE_CODE_REMOTE") == "true" or os.environ.get("BATON_NIGHT"):
+        die("baton verify runs a teammate's command, so it's for a person at a terminal, not a cloud or night run.")
+    store, handoffs = fetch_handoffs(root, cfg)
+    who = pick_handoff(handoffs, cfg, args.frm)
+    meta = handoffs[who][1]
+    cmd, why = rerun_command(meta.get("checks"))
+    if not cmd:
+        say("baton ▸ nothing to re-run: %s." % why)
+        return 0
+    if not args.yes and not (tty() and sys.stdout.isatty()):
+        say("baton ▸ %s's last test command:\n      %s\n  It's their command, so baton only runs it when you say so:"
+            "  baton verify --yes" % (who, cmd))
+        return 0
+    proof = offer_proof(root, cfg, who, meta, session_dest(root, meta), "yes" if args.yes else "ask")
+    return 0 if proof is None or proof["result"] == "passed" else 1
 
 
 BRIEF_SECTIONS = (("objective", ("objective", "goal")), ("decisions", ("decision",)), ("unresolved", ("unresolved", "open question", "needs a human")),
@@ -5105,6 +5306,9 @@ def inbox_rows(cfg):
             if base_name(who) == me and not who.endswith(("-night", "-cloud")):
                 status = "blocked" if meta.get("route") == "none" else "sent"
                 what = meta.get("route_why") if status == "blocked" else headline_of(store, ref, meta)
+                proofs = proofs_for(store, me, meta["created_ts"]) if status == "sent" else []
+                if proofs:                                    # the receiver re-ran your tests: say how it went
+                    what = "%s %s" % ("✓" if proofs[0]["result"] == "passed" else "✗", proof_line(proofs[0]))
             elif to and base_name(to) != me and not (step and step.get("who") == me):
                 continue                                      # someone else's business
             elif step and step.get("who") == me and step.get("kind") == "human":
@@ -6047,6 +6251,15 @@ def cmd_status(args):
     settings = CLAUDE_HOME / "settings.json"
     hooked = settings.exists() and str(SELF) in settings.read_text()
     say("claude hooks: %s   (%s)" % ("installed" if hooked else "NOT installed - run `baton setup`", settings))
+    try:
+        root = repo_root(Path(os.getcwd()).resolve())
+        proofs = proofs_for(store_for(root), cfg["name"]) if root else []
+    except (BatonError, OSError):
+        proofs = []
+    if proofs:
+        say("proven pickups of your handoffs here (as of the last fetch; `baton inbox` refreshes):")
+        for p in proofs[:3]:
+            say("  %s %s  (%s)" % ("✓" if p["result"] == "passed" else "✗", proof_line(p), ago(p["ts"])))
     b = BATON_HOME / "backups"
     if b.exists():
         snaps = sorted(b.glob("*/[0-9]*"), key=lambda p: p.stat().st_mtime, reverse=True)[:5]
@@ -7117,8 +7330,18 @@ def main(argv=None):
     p.add_argument("--briefing", action="store_true", help="also write the briefing to .git/info/BATON_HANDOFF.md")
     p.add_argument("--cloud", action="store_true", help="for a cloud agent: restore code and print a briefing "
                                                           "(brief + end of the conversation) instead of importing it")
+    p.add_argument("--verify", action="store_true", help="re-run the sender's last test command here after the pickup "
+                                                         "and send them the result (you consent by passing this)")
+    p.add_argument("--no-verify", action="store_true", help="don't offer to re-run the sender's last test command")
     p.add_argument("--cwd", help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_pull)
+
+    p = sub.add_parser("verify", help="re-run the last test command from the handoff you picked up, and tell the "
+                                      "sender the result (asks first)")
+    p.add_argument("--from", dest="frm", help="whose handoff (default: partner, else newest)")
+    p.add_argument("--yes", action="store_true", help="run it without asking (you've read the command)")
+    p.add_argument("--cwd", help=argparse.SUPPRESS)
+    p.set_defaults(fn=cmd_verify)
 
     p = sub.add_parser("view", help="open a handoff as one readable page (brief, diff, conversation): no AI needed")
     p.add_argument("--from", dest="frm", help="whose handoff (default: partner, else newest)")
