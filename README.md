@@ -26,9 +26,21 @@ In Claude Code, each of you runs:
 ```
 
 Setup asks one question: *when your teammate runs out of usage, should your Claude keep their work
-going?* That's it.
+going?* That's it. The plugin brings the `baton` command with it; no separate install.
 
-**Using Codex, Gemini CLI or Cursor instead?** From any terminal:
+**In Gemini CLI**, install the extension, then ask Gemini to "set up baton with <teammate>":
+
+```
+gemini extensions install https://github.com/leherbold-rgb/baton
+```
+
+**In Codex**, add the marketplace, then open `/plugins` in Codex and install **baton**:
+
+```
+codex plugin marketplace add leherbold-rgb/baton
+```
+
+**Using Cursor or something else?** From any terminal:
 
 ```
 curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh | bash -s -- --partner <name>
@@ -139,7 +151,8 @@ you're using Claude yourself, or while your computer is busy.
 
 ## Install details
 
-- **In Claude Code:** the three plugin lines above.
+- **In Claude Code, Gemini CLI or Codex:** the plugin or extension lines above. They run baton from their own copy
+  and need git and Python 3.8+; the first setup installs it to `~/.baton/app` for hooks and other tools.
 - **From any terminal:** `curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh | bash`
 - **With pipx or uv:** `pipx install git+https://github.com/leherbold-rgb/baton`, then `baton setup`.
   Update with `pipx upgrade baton-ai`.

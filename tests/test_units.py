@@ -1017,6 +1017,70 @@ class ProvenPickup(unittest.TestCase):
         self.assertIn("failed (exit 2)", baton.proof_line(baton.safe_proof(dict(good, result="failed", exit=2), "eli")))
 
 
+
+class NativeChannels(unittest.TestCase):
+    """The manifests that let Claude Code, Gemini CLI, Codex and the MCP registry install baton from this repo."""
+    ROOT = HERE.parent
+
+    def load(self, rel):
+        with open(str(self.ROOT / rel), encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_every_manifest_carries_batons_version(self):
+        for rel in (".claude-plugin/plugin.json", "gemini-extension.json", "plugin.json", "server.json"):
+            self.assertEqual(self.load(rel)["version"], baton.VERSION, rel)
+        self.assertEqual(self.load("server.json")["packages"][0]["version"], baton.VERSION)
+
+    def test_gemini_extension_points_at_files_that_exist(self):
+        ext = self.load("gemini-extension.json")
+        self.assertEqual(ext["name"], "baton")
+        self.assertTrue((self.ROOT / ext["contextFileName"]).is_file())
+        server = ext["mcpServers"]["baton"]
+        self.assertEqual(server["args"], ["${extensionPath}${/}baton", "mcp"])
+        self.assertTrue((self.ROOT / "baton").is_file())
+
+    def test_codex_plugin_follows_agent_plugins_rules(self):
+        man = self.load("plugin.json")
+        self.assertEqual(man["$schema"], "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json")
+        self.assertRegex(man["name"], r"^(?!.*(?:--|\.\.))[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
+        mcp = self.load("mcp.json")
+        self.assertEqual(set(mcp), {"$schema", "mcpServers"})
+        server = mcp["mcpServers"]["baton"]
+        self.assertEqual(server["type"], "stdio")
+        self.assertNotIn("/", server["command"])          # a bare executable: placeholders don't expand in command
+        self.assertEqual(server["args"][0], "${PLUGIN_ROOT}/baton")
+        market = self.load(".agents/plugins/marketplace.json")
+        entry = market["plugins"][0]
+        self.assertEqual((entry["name"], entry["source"]), ("baton", {"source": "local", "path": "./"}))
+        self.assertIn(entry["policy"]["installation"], ("AVAILABLE", "INSTALLED_BY_DEFAULT"))
+        self.assertTrue(entry["category"])
+
+    def test_claude_plugin_ships_a_working_baton_command(self):
+        exe = self.ROOT / "bin" / "baton"
+        self.assertTrue(os.access(str(exe), os.X_OK))
+        with tempfile.TemporaryDirectory() as d:
+            env = dict(os.environ, HOME=d, BATON_HOME=os.path.join(d, ".baton"), BATON_APP=os.path.join(d, "none"))
+            import subprocess
+            out = subprocess.run([sys.executable, str(exe), "--version"], env=env, stdout=subprocess.PIPE, timeout=60)
+            self.assertEqual(out.stdout.decode().strip(), "baton " + baton.VERSION)
+
+    def test_hooks_are_never_wired_to_a_plugin_cache_copy(self):
+        cached = "/home/u/.claude/plugins/cache/baton/baton/0.10.0/bin/baton"
+        self.assertTrue(baton.in_plugin_cache(cached))
+        self.assertTrue(baton.in_plugin_cache("/home/u/.codex/plugins/cache/baton/baton/local/baton"))
+        self.assertFalse(baton.in_plugin_cache("/home/u/.baton/app/baton"))
+        with mock.patch.object(baton.shutil, "which", return_value=cached), \
+                mock.patch.object(baton.Path, "resolve", lambda self: self):
+            self.assertEqual(baton.baton_command(), str(baton.SELF))
+
+    def test_mcp_tells_an_unset_computer_how_to_set_up(self):
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(baton, "BATON_HOME", Path(d)):
+                init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+                self.assertIn("install.sh", baton.mcp_handle(init, {})["result"]["instructions"])
+                (Path(d) / "config.json").write_text("{}")
+                self.assertNotIn("install.sh", baton.mcp_handle(init, {})["result"]["instructions"])
+
 if __name__ == "__main__":
     sys.argv = [sys.argv[0], "-v"] + sys.argv[1:]
     unittest.main()

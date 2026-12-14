@@ -7039,6 +7039,10 @@ MCP_INSTRUCTIONS = ("baton hands work (the conversation, the uncommitted code an
                     "AI tools through the team's private git repo, and back. Always pass your current working directory as "
                     "cwd. Before sending a handoff, call baton_handoff with preview true, show the user what would be "
                     "sent, and send only after they agree.")
+# Installed as a Gemini CLI extension or a Codex plugin, baton runs before anyone set it up on this computer.
+MCP_NOT_SET_UP = (" baton isn't set up on this computer yet (no name, partner or encryption key). Before the first handoff "
+                  "or pickup, offer to run its installer for the user (needs git and Python 3.8+; it connects every AI "
+                  "tool it finds): curl -fsSL %s | BATON_NONINTERACTIVE=1 bash -s -- --partner <their teammate>" % INSTALL_URL)
 _CWD = {"type": "string", "description": "Absolute path of the project you're working in (your current working directory)."}
 MCP_TOOLS = [
     {"name": "baton_handoff",
@@ -7157,7 +7161,8 @@ def mcp_handle(msg, client):
         want = params.get("protocolVersion")
         result = {"protocolVersion": want if want in MCP_VERSIONS else MCP_VERSIONS[-2],
                   "capabilities": {"tools": {"listChanged": False}},
-                  "serverInfo": {"name": "baton", "version": VERSION}, "instructions": MCP_INSTRUCTIONS}
+                  "serverInfo": {"name": "baton", "version": VERSION},
+                  "instructions": MCP_INSTRUCTIONS + ("" if (BATON_HOME / "config.json").exists() else MCP_NOT_SET_UP)}
     elif method == "ping":
         result = {}
     elif method == "tools/list":
@@ -7237,10 +7242,17 @@ baton_inbox, or `__BATON__ inbox`.
 """
 
 
+def in_plugin_cache(path):
+    """A plugin manager's versioned copy (Claude Code's or Codex's plugins/cache/...): replaced on every plugin update."""
+    return "/plugins/cache/" in str(path).replace("\\", "/")
+
+
 def baton_command():
-    """An absolute path to baton, so tools that don't inherit your shell's PATH (desktop apps) can still start it."""
+    """An absolute path to baton, so tools that don't inherit your shell's PATH (desktop apps) can still start it.
+    Never a plugin's cache copy (the Claude Code plugin puts one on PATH): hooks wired to it would break on update."""
     found = shutil.which("baton")
-    return str(Path(found).resolve()) if found and Path(found).resolve().name == "baton" else str(SELF)
+    found = Path(found).resolve() if found else None
+    return str(found) if found and found.name == "baton" and not in_plugin_cache(found) else str(SELF)
 
 
 def connect_targets():
