@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed: a changed key no longer means plaintext.** `baton push` with no `--to` refused nothing when
+  a teammate's trusted key had CHANGED (or only a NEW machine had a key): with no one else to encrypt to
+  it sent the conversation unencrypted. It now stops, as `--to` already did. The same goes for a
+  teammate you trust who suddenly publishes no key at all; `baton keys trust <them>` forgets their keys
+  if they really turned encryption off.
+- **Fixed: what teammates write can't crash baton or your terminal.** Machine labels and ids in a
+  policy are stripped of terminal escapes; a policy whose `machines` isn't an object, and a handoff's
+  meta with a non-list `encrypted.to`, a NaN/Infinity timestamp, odd `usage`, `agent`, `route_why` or
+  session format, are handled instead of crashing `push`, `pull` or `baton keys`.
+- **Fixed: package installs run their own `baton`.** When a hook started baton without its install
+  folder on PATH, background handoffs ran a file that doesn't exist; baton now uses the script it was
+  started from.
+
 ## 0.10.0
 
 Any AI, Claude optional: work moves between people and between tools.
