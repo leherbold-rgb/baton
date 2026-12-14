@@ -1019,6 +1019,106 @@ class ProvenPickup(unittest.TestCase):
         self.assertIn("failed (exit 2)", baton.proof_line(baton.safe_proof(dict(good, result="failed", exit=2), "eli")))
 
 
+
+class NativeChannels(unittest.TestCase):
+    """The manifests that let Claude Code, Gemini CLI, Codex and the MCP registry install baton from this repo."""
+    ROOT = HERE.parent
+
+    def load(self, rel):
+        with open(str(self.ROOT / rel), encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_every_manifest_carries_batons_version(self):
+        for rel in (".claude-plugin/plugin.json", "gemini-extension.json", "plugin.json", "server.json"):
+            self.assertEqual(self.load(rel)["version"], baton.VERSION, rel)
+        self.assertEqual(self.load("server.json")["packages"][0]["version"], baton.VERSION)
+
+    def test_gemini_extension_points_at_files_that_exist(self):
+        ext = self.load("gemini-extension.json")
+        self.assertEqual(ext["name"], "baton")
+        self.assertTrue((self.ROOT / ext["contextFileName"]).is_file())
+        server = ext["mcpServers"]["baton"]
+        self.assertEqual(server["args"], ["${extensionPath}${/}baton", "mcp"])
+        self.assertTrue((self.ROOT / "baton").is_file())
+
+    def test_codex_plugin_follows_agent_plugins_rules(self):
+        man = self.load("plugin.json")
+        self.assertEqual(man["$schema"], "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json")
+        self.assertRegex(man["name"], r"^(?!.*(?:--|\.\.))[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$")
+        mcp = self.load("mcp.json")
+        self.assertEqual(set(mcp), {"$schema", "mcpServers"})
+        server = mcp["mcpServers"]["baton"]
+        self.assertEqual(server["type"], "stdio")
+        self.assertNotIn("/", server["command"])          # a bare executable: placeholders don't expand in command
+        self.assertEqual(server["args"][0], "${PLUGIN_ROOT}/baton")
+        market = self.load(".agents/plugins/marketplace.json")
+        entry = market["plugins"][0]
+        self.assertEqual((entry["name"], entry["source"]), ("baton", {"source": "local", "path": "./"}))
+        self.assertIn(entry["policy"]["installation"], ("AVAILABLE", "INSTALLED_BY_DEFAULT"))
+        self.assertTrue(entry["category"])
+
+    def test_claude_plugin_ships_a_working_baton_command(self):
+        exe = self.ROOT / "bin" / "baton"
+        self.assertTrue(os.access(str(exe), os.X_OK))
+        with tempfile.TemporaryDirectory() as d:
+            env = dict(os.environ, HOME=d, BATON_HOME=os.path.join(d, ".baton"), BATON_APP=os.path.join(d, "none"),
+                       PATH=os.pathsep.join([str(exe.parent), "/usr/bin", "/bin"]))    # no other baton to defer to
+            import subprocess
+            out = subprocess.run([sys.executable, str(exe), "--version"], env=env, stdout=subprocess.PIPE, timeout=60)
+            self.assertEqual(out.stdout.decode().strip(), "baton " + baton.VERSION)
+
+    def test_claude_plugin_defers_to_a_baton_you_already_have(self):
+        """pipx, uv or a git-checkout install must not be shadowed by the plugin's cache copy on Claude's PATH."""
+        import subprocess
+        exe = self.ROOT / "bin" / "baton"
+        with tempfile.TemporaryDirectory() as d:
+            mine, cache = Path(d) / "pipx-bin", Path(d) / "plugins" / "cache" / "baton" / "baton" / "0.9.0" / "bin"
+            for folder, said in ((mine, "the baton you have"), (cache, "an old plugin copy")):
+                folder.mkdir(parents=True)
+                (folder / "baton").write_text("#!/bin/sh\necho %s\n" % said)
+                os.chmod(str(folder / "baton"), 0o755)
+            env = dict(os.environ, HOME=d, BATON_HOME=os.path.join(d, ".baton"), BATON_APP=os.path.join(d, "none"))
+            for path, want in (([exe.parent, cache, mine], "the baton you have"),
+                               ([exe.parent, cache], "baton " + baton.VERSION)):
+                env["PATH"] = os.pathsep.join([str(p) for p in path] + ["/usr/bin", "/bin"])
+                out = subprocess.run([sys.executable, str(exe), "--version"], env=env, stdout=subprocess.PIPE, timeout=60)
+                self.assertEqual(out.stdout.decode().strip(), want)
+            env["PATH"] = os.pathsep.join([str(exe.parent), str(mine), "/usr/bin", "/bin"])
+            out = subprocess.run([sys.executable, str(exe), "setup", "--partner", "x"], env=env, stdout=subprocess.PIPE,
+                                 timeout=60)
+            self.assertEqual(out.stdout.decode().strip(), "the baton you have")     # not install.sh
+            self.assertFalse((Path(d) / ".baton" / "app").exists())
+
+    def test_nothing_is_wired_to_a_plugin_cache_copy(self):
+        cached = Path("/home/u/.claude/plugins/cache/baton/baton/0.10.0/baton")
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(baton, "SELF", cached), \
+                mock.patch.object(baton, "CLAUDE_HOME", Path(d)), \
+                mock.patch.object(baton.shutil, "which", return_value=None):
+            for wire in (lambda: baton.install_claude({}), baton.baton_command):
+                with self.assertRaises(baton.BatonError) as e:
+                    wire()
+                self.assertIn("baton setup", str(e.exception))
+            self.assertEqual(os.listdir(d), [])                                  # settings.json untouched
+
+    def test_hooks_are_never_wired_to_a_plugin_cache_copy(self):
+        cached = "/home/u/.claude/plugins/cache/baton/baton/0.10.0/bin/baton"
+        self.assertTrue(baton.in_plugin_cache(cached))
+        self.assertTrue(baton.in_plugin_cache("/home/u/.codex/plugins/cache/baton/baton/local/baton"))
+        self.assertFalse(baton.in_plugin_cache("/home/u/.baton/app/baton"))
+        with mock.patch.object(baton.shutil, "which", return_value=cached), \
+                mock.patch.object(baton.Path, "resolve", lambda self: self):
+            self.assertEqual(baton.baton_command(), str(baton.SELF))
+
+    def test_mcp_tells_an_unset_computer_how_to_set_up(self):
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(baton, "BATON_HOME", Path(d)):
+                init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+                self.assertIn("install.sh", baton.mcp_handle(init, {})["result"]["instructions"])
+                (Path(d) / "config.json").write_text("{}")
+                self.assertNotIn("install.sh", baton.mcp_handle(init, {})["result"]["instructions"])
+
+
+
 class Try(unittest.TestCase):
     """`baton try`: the whole loop in a sandbox that never points at the user's own baton, git or AI setup."""
 

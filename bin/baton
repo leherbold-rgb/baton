@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""`baton` for the Claude Code plugin. Claude Code puts a plugin's bin/ folder on the Bash tool's PATH, so `baton`
+works the moment the plugin is installed, with no separate install.
+
+The plugin's own folder is a versioned cache copy that Claude Code replaces on every update, so hooks and other AI
+tools must never be wired to it. So this defers to a baton you already have: the stable install in ~/.baton/app, else
+any other `baton` on PATH (pipx, uv, a git checkout). Only without either does it run its own copy, and then
+`baton setup` runs the bundled install.sh, which clones baton to ~/.baton/app and sets up from there."""
+import os
+import subprocess
+import sys
+
+me = os.path.realpath(__file__)
+root = os.path.dirname(os.path.dirname(me))
+
+
+def other_baton():
+    """A `baton` on PATH that isn't this launcher or any plugin's cache copy of it."""
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        exe = os.path.join(d, "baton") if d else ""
+        real = os.path.realpath(exe) if exe else ""
+        if (exe and os.path.isfile(exe) and os.access(exe, os.X_OK) and real != me
+                and "/plugins/cache/" not in real.replace("\\", "/")):
+            return exe
+    return None
+
+
+stable = os.path.join(os.environ.get("BATON_APP") or os.path.join(os.path.expanduser("~"), ".baton", "app"), "baton")
+if os.path.isfile(stable) and os.path.realpath(stable) != os.path.join(root, "baton"):
+    os.execv(sys.executable, [sys.executable, stable] + sys.argv[1:])
+found = other_baton()
+if found:
+    os.execv(found, [found] + sys.argv[1:])
+if sys.argv[1:2] == ["setup"]:
+    with open(os.path.join(root, "install.sh")) as f:
+        script = f.read()
+    # `bash -c`, not `bash install.sh`: run from a file next to `baton`, install.sh would set up from this cache copy.
+    sys.exit(subprocess.call(["bash", "-c", script, "install.sh"] + sys.argv[2:]))
+os.execv(sys.executable, [sys.executable, os.path.join(root, "baton")] + sys.argv[1:])

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Install baton from inside your AI tool.** Each tool's own extension system can now install baton straight from
+  this repo:
+  - **Claude Code:** the plugin now brings the `baton` command (its `bin/` folder is on Claude's PATH), so
+    `/plugin install baton@baton` alone gives a working baton. If you already have baton installed, the plugin's copy defers to it;
+    otherwise `baton setup` from the plugin installs baton to `~/.baton/app` first, so hooks never point at the plugin's versioned cache copy (`baton_command()` now skips
+    any `plugins/cache/` path).
+  - **Gemini CLI:** `gemini extensions install https://github.com/leherbold-rgb/baton` (new `gemini-extension.json`:
+    baton's MCP server plus a short context file). Adding the `gemini-cli-extension` topic lists it in the gallery.
+  - **Codex:** `codex plugin marketplace add leherbold-rgb/baton`, then install from `/plugins` (new portable
+    Agent Plugins `plugin.json` and `mcp.json`, and `.agents/plugins/marketplace.json`).
+  - On a computer where baton isn't set up yet, its MCP server tells the AI how to run the installer.
+  - `server.json` moves to the MCP registry's current schema (2025-12-11). A unit test keeps every manifest's version
+    in step with baton's.
 - **`baton try`: see a whole handoff alone, in about a minute.** You can't try a two-person tool by
   yourself, so `baton try` brings a pretend teammate. It runs the real push, inbox, pickup and hand-back
   between two pretend machines in a throwaway folder (a local bare repo as the remote, a separate HOME and
