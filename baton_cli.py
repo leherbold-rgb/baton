@@ -1403,8 +1403,14 @@ def keys_upgrade(cfg):
     if not shutil.which("age-keygen"):
         die("age isn't installed (brew install age / apt install age).")
     old = my_age_key()
+    root = repo_root(Path(os.getcwd()))
+    shared = bool(root and remote_url(root, cfg["remote"]))
     if old and is_pq_key(old):
-        say("baton ▸ your key is already post-quantum (ML-KEM-768 + X25519). Nothing to do.")
+        if shared:      # run again in another repo to publish the key there
+            say("baton ▸ your key is already post-quantum (ML-KEM-768 + X25519). Publishing it on %s:" % root.name)
+            publish_policy(root, cfg)
+        else:
+            say("baton ▸ your key is already post-quantum (ML-KEM-768 + X25519). Nothing to do.")
         return 0
     BATON_HOME.mkdir(parents=True, exist_ok=True)
     new = BATON_HOME / "age-key.new.txt"
@@ -1427,15 +1433,15 @@ def keys_upgrade(cfg):
     say("baton ▸ new post-quantum key (ML-KEM-768 + X25519): %s…%s" % (pub[:14], pub[-6:]))
     if old:
         say("  · your old key is kept, so handoffs already sent to you still open")
-    root = repo_root(Path(os.getcwd()))
-    if root and remote_url(root, cfg["remote"]):
+    if shared:
         publish_policy(root, cfg)
         say("  · teammates will see your key as CHANGED until each of them runs: baton keys trust %s\n"
             "    (tell them yourself, out of band - that's what stops someone else faking an upgrade)"
             % base_name(cfg["name"]))
-        say("  · in your other repos, run `baton init` once to publish the new key there too")
+        say("  · in your other shared repos, run `baton keys upgrade` there too: it publishes the same key")
     else:
-        say("  · run `baton init` in each shared repo to publish it, then ask teammates to run: baton keys trust %s"
+        say("  · run `baton keys upgrade` inside each shared repo to publish it, then ask teammates to run: "
+            "baton keys trust %s"
             % base_name(cfg["name"]))
     return 0
 

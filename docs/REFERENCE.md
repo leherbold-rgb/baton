@@ -365,7 +365,7 @@ age makes classic X25519 keys.
   classic copy is only as strong as X25519.
 - **`baton keys upgrade`** swaps your classic key for a post-quantum one. The old key is kept
   (`~/.baton/age-key-retired-*.txt`), so handoffs already sent to you still open. Inside a repo it
-  publishes the new key straight away. Your teammates' baton then sees your key as CHANGED and
+  publishes the new key straight away; run it again inside each other shared repo to publish it there. Your teammates' baton then sees your key as CHANGED and
   won't send to it until each of them runs `baton keys trust <you>`. Tell them yourself, out of
   band: that's what stops someone with repo access from faking an "upgrade".
 - **`baton init --encrypt pq-only`** (or `BATON_ENCRYPT=pq-only`) never makes a classic copy.
