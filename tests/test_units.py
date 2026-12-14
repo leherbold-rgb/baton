@@ -1,5 +1,6 @@
 """Unit tests for baton's pure helpers. Run: python3 tests/test_units.py"""
 import importlib.machinery
+import json
 import importlib.util
 import os
 import sys
@@ -643,6 +644,144 @@ class HandoffChecks(unittest.TestCase):
         s = baton._clip_ends("x" * 5000 + " 3 failed", 2000)
         self.assertTrue(s.endswith("3 failed"))
         self.assertLess(len(s), 2100)
+
+
+class PickupLinks(unittest.TestCase):
+    """The team loop: one link takes a teammate from nothing to working, and the hand-back goes home."""
+
+    def test_branch_link_names_repo_and_sender(self):
+        for link, who in (("https://github.com/team/app/tree/baton/leo", "leo"),
+                          ("https://github.com/team/app/tree/claude/baton/eli-cloud", "eli-cloud"),
+                          ("https://github.com/team/app/tree/baton/leo-session", "leo"),
+                          ("<https://github.com/team/app/tree/baton/leo/>", "leo")):
+            info = baton.parse_pickup_link(link)
+            self.assertEqual(info["slug"], "team/app", link)
+            self.assertEqual(info["url"], "https://github.com/team/app.git", link)
+            self.assertEqual(info["who"], who, link)
+
+    def test_pr_and_repo_links(self):
+        pr = baton.parse_pickup_link("https://github.com/team/app/pull/7/files?x=1")
+        self.assertEqual((pr["slug"], pr["pr"], pr["who"]), ("team/app", 7, None))
+        repo = baton.parse_pickup_link("https://github.com/team/app.git")
+        self.assertEqual((repo["slug"], repo["pr"], repo["who"]), ("team/app", None, None))
+        for url in ("git@gitlab.com:team/app.git", "ssh://git@host/team/app.git", "https://gitlab.com/team/app"):
+            self.assertEqual(baton.parse_pickup_link(url)["url"], url)
+
+    def test_local_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(baton.parse_pickup_link(d)["url"], str(Path(d).resolve()))
+
+    def test_refuses_what_isnt_a_link(self):
+        for bad in ("", "-uhttps://x", "--upload-pack=touch /tmp/x", "ext::sh -c touch% /tmp/x",
+                    "fd::17", "please pick up", "/no/such/path/anywhere"):
+            with self.assertRaises(baton.BatonError, msg=bad):
+                baton.parse_pickup_link(bad)
+
+    def test_hostile_sender_in_branch_link_is_ignored(self):
+        info = baton.parse_pickup_link("https://github.com/team/app/tree/baton/..")
+        self.assertIsNone(info["who"])
+
+    def test_pr_link_sender_comes_from_the_pr_head(self):
+        info = baton.parse_pickup_link("https://github.com/team/app/pull/7")
+        with mock.patch.object(baton, "gh_api", return_value={"head": {"ref": "baton/leo"}}) as api:
+            self.assertEqual(baton.link_sender(info), "leo")
+            api.assert_called_with("repos/team/app/pulls/7")
+        with mock.patch.object(baton, "gh_api", return_value={"head": {"ref": "feature/x"}}):
+            self.assertIsNone(baton.link_sender(info))
+        with mock.patch.object(baton, "gh_api", return_value=None):
+            self.assertIsNone(baton.link_sender(info))
+
+    def test_join_line_installs_and_picks_up(self):
+        cfg = {"name": "leo", "remote": "origin"}
+        self.assertTrue(baton.join_line(cfg).endswith("| bash -s -- --partner leo"))
+        line = baton.join_line(cfg, "/tmp/my repo.git")
+        self.assertIn("--partner leo --pickup '/tmp/my repo.git'", line)
+        self.assertIn(baton.INSTALL_URL, line)
+
+    def test_pickup_link_prefers_the_github_branch(self):
+        cfg = {"name": "leo", "remote": "origin"}
+        with mock.patch.dict(os.environ, {"BATON_GH_SLUG": "team/app"}):
+            self.assertEqual(baton.pickup_link(Path("/x"), cfg), "https://github.com/team/app/tree/baton/leo")
+            self.assertEqual(baton.pickup_link(Path("/x"), dict(cfg, ref_prefix="claude/")),
+                             "https://github.com/team/app/tree/claude/baton/leo")
+        with mock.patch.dict(os.environ, {"BATON_GH_SLUG": ""}), \
+                mock.patch.object(baton, "remote_url", return_value="https://user:tok@git.example.com/t/app.git"):
+            link = baton.pickup_link(Path("/x"), cfg)
+            self.assertNotIn("tok", link)
+            self.assertIn("git.example.com/t/app.git", link)
+
+    def test_pickup_card_is_one_line_and_says_how_to_hand_back(self):
+        meta = {"from": "leo", "created_at": "now", "code": {"branch": "main", "head": "a" * 40}}
+        card = baton.pickup_card({"name": "leo"}, meta, "# Fix the parser",
+                                 "https://github.com/team/app/tree/baton/leo")
+        self.assertIn("--partner leo --pickup https://github.com/team/app/tree/baton/leo", card)
+        self.assertIn("baton pull https://github.com/team/app/tree/baton/leo", card)
+        self.assertIn("sends it back to leo", card)
+        self.assertNotIn("In your clone of this repo", card)
+        old = baton.pickup_card({"name": "leo"}, meta, None)
+        self.assertIn("baton pull --from leo", old)
+
+    def test_same_remote_sees_through_symlinks(self):
+        with tempfile.TemporaryDirectory() as d:
+            real = Path(d) / "remote.git"
+            real.mkdir()
+            link = Path(d) / "alias.git"
+            link.symlink_to(real)
+            self.assertTrue(baton.same_remote(str(link), str(real)))
+            self.assertTrue(baton.same_remote("git@github.com:Team/App.git", "https://github.com/team/app"))
+            self.assertFalse(baton.same_remote(str(real), "https://github.com/team/app"))
+            self.assertFalse(baton.same_remote(None, str(real)))
+
+    def _clone_with(self, effect):
+        with tempfile.TemporaryDirectory() as home:
+            info = {"slug": None, "url": "https://git.example.com/team/app.git", "who": None, "pr": None}
+            calls = []
+
+            def run(cmd, **kw):
+                if "clone" not in cmd:                       # e.g. reading this checkout's remote
+                    return mock.Mock(returncode=1, stdout="", stderr="")
+                calls.append(kw)
+                Path(cmd[-1]).mkdir(parents=True)            # git had started writing the clone
+                return effect(cmd)
+            with mock.patch.object(baton, "HOME", Path(home)), mock.patch.object(baton.subprocess, "run", run):
+                with self.assertRaises(baton.BatonError) as e:
+                    baton.clone_for_link(info, {"remote": "origin"})
+            self.assertFalse((Path(home) / "code" / "app").exists(), "the half-made clone is removed")
+            self.assertEqual(calls[0]["env"].get("GIT_TERMINAL_PROMPT"), "0", "git never waits for a password")
+            return str(e.exception)
+
+    def test_clone_timeout_cleans_up(self):
+        def boom(cmd):
+            raise baton.subprocess.TimeoutExpired(cmd, 1)
+        self.assertIn("timed out", self._clone_with(boom))
+
+    def test_clone_failure_points_to_invite(self):
+        def fail(cmd):
+            return mock.Mock(returncode=128, stderr="fatal: repository not found\n")
+        msg = self._clone_with(fail)
+        self.assertIn("repository not found", msg)
+        self.assertIn("baton invite --github", msg)
+
+    def test_webhook_carries_the_join_line(self):
+        sent = []
+
+        class Resp:
+            def close(self):
+                pass
+
+        def fake_open(req, timeout=None):
+            sent.append(json.loads(req.data.decode()))
+            return Resp()
+
+        cfg = {"name": "leo", "remote": "origin", "notify_webhook": "https://example.invalid/hook"}
+        meta = {"from": "leo", "to": "eli", "code": {"branch": "main"}}
+        with mock.patch.dict(os.environ, {"BATON_GH_SLUG": "team/app"}), \
+                mock.patch.object(baton, "remote_url", return_value="git@github.com:team/app.git"), \
+                mock.patch("urllib.request.urlopen", fake_open):
+            baton.post_webhook(cfg, "handoff", meta, "# Fix it", Path("/x"))
+        self.assertEqual(sent[0]["link"], "https://github.com/team/app/tree/baton/leo")
+        self.assertIn("--partner leo --pickup https://github.com/team/app/tree/baton/leo", sent[0]["text"])
+        self.assertIn("baton pull --from leo", sent[0]["text"])
 
 
 class Hardening(unittest.TestCase):

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **One line from a link to working.** Every place baton tells someone about your work (`baton invite`,
+  the pickup card on `push --share`, webhook messages, and the receipt when you hand off to someone
+  who has never used baton) now gives one line: `curl ... | bash -s -- --partner <you> --pickup <link>`.
+  It installs baton, finds their clone of the repo or clones it into `~/code`, and picks up your work.
+  Before, a teammate without a clone hit "run `baton pull` inside your clone" with no repo named.
+- **`baton pull <link>`** works from any folder: a handoff PR, a `github.com/<o>/<r>/tree/baton/<you>`
+  link, a repo page or a git URL. Links that aren't one (options, `ext::`) are refused.
+- **The hand-back goes home.** A pickup sets the sender as your partner if you don't have one, so
+  `/handoff` (or `baton push`) goes straight back to them; the pickup says so.
 - **Fixed: a changed key no longer means plaintext.** `baton push` with no `--to` refused nothing when
   a teammate's trusted key had CHANGED (or only a NEW machine had a key): with no one else to encrypt to
   it sent the conversation unencrypted. It now stops, as `--to` already did. The same goes for a
