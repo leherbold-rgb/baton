@@ -892,6 +892,81 @@ class Hardening(unittest.TestCase):
                 self.assertEqual(baton._launcher(), exe)
 
 
+class SealedHandoff(unittest.TestCase):
+    """Sealed handoffs: the code and brief are encrypted too; the plaintext meta keeps only routing."""
+
+    def test_plaintext_meta_is_routing_only(self):
+        meta = {"baton": "1", "from": "leo", "to": "eli", "created_at": "now", "created_ts": 1.0, "reason": "manual",
+                "machine": "m1", "agent": "claude-code", "age": "age1abc", "continue": False,
+                "session": {"id": "s1", "title": "rotate the stripe key", "last_prompt": "secret plan", "messages": 9},
+                "code": {"head": "a" * 40, "wip": "b" * 40, "changed": ["billing/secret.py"]},
+                "src": {"root": "/Users/leo/app"}, "env_keys": {".env": ["STRIPE_KEY"]}, "checks": {"x": 1},
+                "has_brief": True, "github": "leo-gh", "relay": [{"task": "ship it"}], "encrypted": {"to": ["leo", "eli"]}}
+        out = baton.sealed_meta(meta, ["leo", "eli"])
+        text = json.dumps(out)
+        for leak in ("stripe", "secret", "billing", "/Users/leo", "STRIPE_KEY", "ship it", "leo-gh"):
+            self.assertNotIn(leak, text)
+        self.assertEqual(out["session"], {"id": "s1", "messages": 0})
+        self.assertIsNone(out["code"])
+        self.assertFalse(out["has_brief"])
+        self.assertEqual(out["sealed"]["to"], ["leo", "eli"])
+        self.assertEqual(baton.sealed_meta(dict(meta, reason="fix the payroll leak at Acme"), [])["reason"], "handoff")
+
+    def test_tar_round_trip(self):
+        files = {"meta.json": b"{}", "HANDOFF.md": b"brief", "code.bundle": b"\x00\x01"}
+        self.assertEqual(baton.read_tar(baton.pack_tar(files)), files)
+
+    @unittest.skipUnless(baton.shutil.which("age-keygen") and baton.shutil.which("age"), "needs age")
+    def test_sealed_round_trip_and_outsider(self):
+        env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_GLOBAL": os.devnull}
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env):
+            d = Path(d)
+            keys = {}
+            for who in ("eli", "mallory"):
+                baton.subprocess.run(["age-keygen", "-o", str(d / who)], capture_output=True, check=True)
+                keys[who] = next(l.split(": ")[1] for l in (d / who).read_text().splitlines() if "public key" in l)
+            src, dst = d / "src", d / "dst"
+            for r in (src, dst):
+                baton.git("init", "-q", str(r))
+            (src / "a.txt").write_text("committed\n")
+            baton.git("add", "a.txt", cwd=src)
+            baton.git("commit", "-qm", "base", cwd=src)
+            (src / "a.txt").write_text("zebra-77 uncommitted\n")
+            baton.git("add", "a.txt", cwd=src)
+            tree = baton.git("write-tree", cwd=src)
+            wip = baton.git("commit-tree", tree, "-p", "HEAD", "-m", "wip", cwd=src)
+            cfg = {"remote": "origin"}
+            bundle = baton.code_bundle(src, cfg, wip)
+            self.assertTrue(bundle.startswith(b"# v2 git bundle"))
+            self.assertFalse(baton.git_ok("rev-parse", "-q", "--verify", "refs/baton-seal/wip", cwd=src))
+            inside = {"meta.json": json.dumps({"code": {"wip": wip}}).encode(), "HANDOFF.md": b"heron brief",
+                      "code.bundle": bundle}
+            blobs = baton.age_encrypt_blobs("sealed.tar", baton.pack_tar(inside), [keys["eli"]])
+            blobs["meta.json"] = b"{}"
+            store = d / "store.git"
+            baton.git("init", "-q", "--bare", str(store))
+            ref = baton.write_bundle_commit(store, src, blobs, "baton: sealed")
+            for blob in blobs.values():
+                self.assertNotIn(b"zebra-77", blob)
+                self.assertNotIn(b"heron", blob)
+            with mock.patch.object(baton, "age_key_file", return_value=d / "mallory"):
+                baton.SEALED.clear()
+                self.assertIsNone(baton.unseal(store, ref))
+                with self.assertRaises(baton.BatonError):
+                    baton.handoff_brief(store, ref)
+            with mock.patch.object(baton, "age_key_file", return_value=d / "eli"):
+                baton.SEALED.clear()
+                opened = baton.unseal(store, ref)
+                self.assertEqual(opened["meta"]["code"]["wip"], wip)
+                self.assertEqual(baton.handoff_brief(store, ref), "heron brief")
+                self.assertTrue(baton.unseal_code(dst, cfg, wip, opened["bundle"], fetch=False))
+                self.assertIn("zebra-77", baton.git("show", wip + ":a.txt", cwd=dst))
+            plain = baton.write_bundle_commit(store, src, {"HANDOFF.md": b"plain brief"}, "baton: plain")
+            self.assertEqual(baton.handoff_brief(store, plain), "plain brief")
+            baton.SEALED.clear()
+
+
 if __name__ == "__main__":
     sys.argv = [sys.argv[0], "-v"] + sys.argv[1:]
     unittest.main()

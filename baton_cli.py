@@ -103,6 +103,7 @@ DEFAULTS = {
     "redact_patterns": [],
     "redact_high_entropy": True,
     "encrypt": "auto",             # auto: encrypt conversations to their recipients when possible | required | pq-only | off
+    "seal": False,                 # sealed handoffs: also encrypt the code snapshot, brief and details (needs encryption)
     "env_hints": True,             # share .env *key names* (never values) so the receiver sees what's missing
     "notify_webhook": None,        # Slack / Discord / generic JSON webhook told about handoffs
     "brief_reminder_at": 75,       # context % at which Claude is asked to refresh the brief (0 = off)
@@ -522,6 +523,8 @@ def load_config():
         cfg["name"] = slug(os.environ.get("USER") or "me")
     if os.environ.get("BATON_ENCRYPT") in ENCRYPT_MODES:
         cfg["encrypt"] = os.environ["BATON_ENCRYPT"]
+    if os.environ.get("BATON_SEAL") in ("0", "1"):
+        cfg["seal"] = os.environ["BATON_SEAL"] == "1"
     if os.environ.get("CLAUDE_CODE_REMOTE") == "true":
         # Claude cloud session: its git proxy only accepts branch pushes, and nobody watches a statusline.
         cfg.update({"ref_prefix": cfg.get("ref_prefix") or "claude/", "session_ref_mode": "branch", "auto_action": "off"})
@@ -1281,6 +1284,134 @@ def session_text(store, ref):
     return None
 
 
+# --------------------------------------------------------------------------- sealed handoffs
+#
+# A sealed handoff encrypts everything readable, not just the conversation: the code snapshot (a git bundle of
+# the WIP commit), the brief and the full meta.json go into one age file, sealed.tar.age, for the same recipients.
+# What stays in plaintext is only what routing needs before anyone can decrypt (see SEALED_KEEP): who it's from
+# and for, when, the session id (so a teammate's push can be told apart from a fork) and the sender's public key.
+# The code ref then points at the bundle commit, so the WIP tree never sits on the remote readable.
+
+SEALED_KEEP = ("baton", "from", "to", "created_at", "created_ts", "reason", "machine", "agent", "age", "continue")
+SEALED = {}             # bundle commit -> what it opened to (None: not for us), so each is decrypted once
+
+
+def sealed_meta(meta, sealed_to):
+    """The plaintext meta.json of a sealed handoff: routing only."""
+    out = {k: meta.get(k) for k in SEALED_KEEP}
+    s = meta.get("session")
+    out.update({"session": {"id": s["id"], "messages": 0} if s else None, "code": None, "has_brief": False,
+                "sealed": {"format": "age/v1", "to": sealed_to}, "encrypted": meta.get("encrypted")})
+    if out["reason"] and not re.match(r"^[a-z0-9 _:-]{0,40}$", out["reason"]):
+        out["reason"] = "handoff"           # a free-text reason could say what the work is about
+    return out
+
+
+def pack_tar(files):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, data in sorted(files.items()):
+            info = tarfile.TarInfo(name)
+            info.size, info.mtime, info.mode = len(data), 0, 0o600
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def code_bundle(root, cfg, wip):
+    """A git bundle with the WIP commit and whatever the remote doesn't have yet; b"" if the remote has it all."""
+    tmp_ref = "refs/baton-seal/wip"
+    fd, path = tempfile.mkstemp(prefix="baton-seal-", suffix=".bundle")
+    os.close(fd)
+    try:
+        git("update-ref", tmp_ref, wip, cwd=root)
+        try:
+            git("bundle", "create", path, tmp_ref, "--not", "--remotes=%s" % cfg["remote"], cwd=root)
+        except BatonError as e:
+            if not re.search(r"empty bundle", str(e), re.I):
+                raise
+            return b""
+        return Path(path).read_bytes()
+    finally:
+        _run_git(["update-ref", "-d", tmp_ref], root, None, None, None, True)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def unseal(store, ref):
+    """Open a sealed handoff: {"meta", "brief", "bundle"}, or None if it isn't sealed to your key."""
+    gd = "--git-dir=%s" % store
+    try:
+        sha = git(gd, "rev-parse", ref + "^{commit}")
+    except BatonError:
+        return None
+    if sha not in SEALED:
+        found, d = age_blob(store, sha, "sealed.tar")
+        opened = None
+        if found and d:
+            try:
+                files = read_tar(d)
+                opened = {"meta": json.loads(files["meta.json"].decode("utf-8")),
+                          "brief": files["HANDOFF.md"].decode("utf-8", "replace") if "HANDOFF.md" in files else None,
+                          "bundle": files.get("code.bundle") or b""}
+            except (OSError, KeyError, ValueError, tarfile.TarError, EOFError):
+                opened = None
+        SEALED[sha] = opened
+    return SEALED[sha]
+
+
+def handoff_brief(store, ref):
+    """A handoff's brief, plain or sealed. Raises BatonError if it has none you can read."""
+    gd = "--git-dir=%s" % store
+    if git_ok(gd, "cat-file", "-e", ref + ":HANDOFF.md"):
+        return sgit(store, "cat-file", "blob", ref + ":HANDOFF.md")
+    opened = unseal(store, ref) if git_ok(gd, "cat-file", "-e", ref + ":sealed.tar.age") or \
+        git_ok(gd, "cat-file", "-e", ref + ":sealed.tar.pq.age") else None
+    if opened and opened.get("brief"):
+        return opened["brief"]
+    raise BatonError("no brief in %s" % ref)
+
+
+def unseal_code(root, cfg, wip, bundle, fetch=True):
+    """Put a sealed handoff's code into the project repo (objects only, no refs). True if the WIP commit is there."""
+    have = (lambda: git_ok("cat-file", "-e", wip + "^{commit}", cwd=root))  # noqa: E731
+    if have():
+        return True
+    for attempt in (0, 1):
+        if bundle:
+            fd, path = tempfile.mkstemp(prefix="baton-unseal-", suffix=".bundle")
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(bundle)
+                _run_git(["bundle", "unbundle", path], root, None, None, None, True)
+            finally:
+                os.unlink(path)
+        if have() or attempt or not fetch:
+            break
+        try:                    # the bundle leaves out what the remote already had: fetch that, then try again
+            git("fetch", "-q", "--no-tags", cfg["remote"], cwd=root, timeout=NET_TIMEOUT)
+        except BatonError:
+            break
+    return have()
+
+
+def open_sealed(store, root, cfg, ref, meta, who):
+    """Swap a sealed handoff's routing meta for the full one inside, if it's sealed to you. Untrusted, like any meta."""
+    opened = unseal(store, ref)
+    if not opened:
+        return meta
+    try:
+        inner = check_meta(opened["meta"], who, root)
+    except BatonError:
+        return meta
+    inner.update({"sealed": meta["sealed"], "unsealed": True, "created_ts": meta["created_ts"],
+                  "has_brief": bool(opened.get("brief"))})
+    if inner.get("code"):           # objects only, no network here: cmd_pull fetches what the bundle left out
+        unseal_code(root, cfg, inner["code"]["wip"], opened.get("bundle"), fetch=False)
+    return inner
+
+
 def session_extras(store, ref):
     gd = "--git-dir=%s" % store
     if git_ok(gd, "cat-file", "-e", ref + ":extra"):
@@ -1916,6 +2047,8 @@ def spawn_detached(argv):
 
 def cmd_push(args, push=True):
     cfg = load_config()
+    if getattr(args, "seal", False):
+        cfg["seal"] = True
     if args.hook and os.environ.get("BATON_NIGHT"):
         return 0                                # inside a night run: the watcher hands back, not the hooks
     if args.hook:
@@ -1999,7 +2132,9 @@ def cmd_push(args, push=True):
         try:
             parent = chain_parent(store_for(root), sid)[0]
             if parent:
-                prev = sgit(store_for(root), "cat-file", "blob", parent + ":HANDOFF.md")
+                # a sealed brief is only carried into another sealed handoff, never into a readable one
+                prev = (handoff_brief(store_for(root), parent) if cfg.get("seal")
+                        else sgit(store_for(root), "cat-file", "blob", parent + ":HANDOFF.md"))
                 marker = "\n\n_(carried over from an earlier handoff; nothing newer was written)_\n"
                 brief = prev if prev.rstrip().endswith(marker.strip()) else prev.rstrip() + marker
         except BatonError:
@@ -2129,8 +2264,12 @@ def cmd_push(args, push=True):
         if push and not root:
             say("baton: %s isn't a git repo, so this is a local backup only." % cwd, err=True)
         enc_keys, enc_info, enc_classic = (None, None, [])
-        if push and root and transcript:
+        seal = bool(cfg.get("seal") and push and root and code)
+        if push and root and (transcript or seal):
             enc_keys, enc_info, enc_classic = plan_encryption(root, cfg, to)
+            if seal and not enc_keys:
+                die("not sent: this is a sealed handoff (code and brief encrypted too), and %s.\n"
+                    "  The conversation is backed up: %s" % (enc_info, local))
             if not enc_keys and (cfg.get("encrypt") in ("required", "pq-only") or "CHANGED" in (enc_info or "")
                                  or "NEW machine" in (enc_info or "")):
                 die("not sent: encryption is required and %s.\n  The conversation is backed up: %s" % (enc_info, local))
@@ -2156,6 +2295,8 @@ def cmd_push(args, push=True):
             try:
                 check_visibility(root, cfg)
                 msg = "baton: %s -> %s | %s | %s" % (cfg["name"], to or "?", (meta["session"] or {}).get("title") or sid, reason)
+                if seal:                                # the title says what the work is: keep it inside the seal
+                    msg = "baton: %s -> %s | %s | sealed" % (cfg["name"], to or "?", sid)
                 store = store_for(root)
                 parent, length, prev_bytes = chain_parent(store, sid)
                 blobs = {"meta.json": meta_bytes}
@@ -2167,16 +2308,23 @@ def cmd_push(args, push=True):
                     blobs["session.jsonl"] = raw.encode("utf-8")
                     for rel, data in extras.items():
                         blobs["extra/" + rel] = data
-                if brief:
+                if brief and not seal:
                     blobs["HANDOFF.md"] = brief.encode("utf-8")
+                if seal:                                # code, brief and details: only the recipients can read them
+                    inside = {"meta.json": meta_bytes, "code.bundle": code_bundle(root, cfg, code["wip"])}
+                    if brief:
+                        inside["HANDOFF.md"] = brief.encode("utf-8")
+                    blobs.update(age_encrypt_blobs("sealed.tar", pack_tar(inside), enc_keys))
+                    blobs["meta.json"] = (json.dumps(sealed_meta(meta, enc_info), indent=2) + "\n").encode("utf-8")
                 with Lock("store-" + Path(store).name, wait=120):
                     parent, length, prev_bytes = chain_parent(store, sid)
                     bundle = write_bundle_commit(store, root, blobs, msg, parent)
                     crash_point("push:after-bundle")
-                    pushed = push_handoff(store, root, cfg, code["wip"], bundle, also_branch=bool(cfg.get("wake")))
+                    code_tip = bundle if seal else code["wip"]  # sealed: the code ref holds only ciphertext
+                    pushed = push_handoff(store, root, cfg, code_tip, bundle, also_branch=bool(cfg.get("wake")))
                     crash_point("push:after-push")
                     record_chain(store, sid, bundle, length + 1, nbytes)
-                verified = verify_remote(store, root, cfg, pushed, code["wip"], bundle)
+                verified = verify_remote(store, root, cfg, pushed, code_tip, bundle)
                 sent = max(nbytes - prev_bytes, 0) if parent else nbytes
                 maybe_gc(store)
             except BatonError as e:
@@ -2230,6 +2378,10 @@ def cmd_push(args, push=True):
                  % (to, join_line(cfg, pickup_link(root, cfg))), mark="→")
         targets = wake_targets(cfg, to, auto_only=args.auto and not getattr(args, "wake", False))
         route = meta.get("route")
+        if seal:        # a PR body, a cloud agent's prompt or a webhook would carry the brief in the clear
+            tick("sealed", "code, brief and details are encrypted for %s; the repo shows only who and when"
+                 % " and ".join(enc_info), mark="✓")
+            pr_wake, targets = False, []
         if route in ("local", "none"):
             tick("woke", meta.get("route_why") or route, mark="✓" if route == "local" else "!")
             targets = []
@@ -2242,10 +2394,10 @@ def cmd_push(args, push=True):
             else:
                 tick("woke", "didn't wake %s's cloud agent: %s" % (to, note), mark="!")
             targets = []
-        elif getattr(args, "share", False):
+        elif getattr(args, "share", False) and not seal:
             url, note = ensure_handoff_pr(root, cfg, meta, brief)
             tick("share", url or note, mark="→" if url else "!")
-        if getattr(args, "wake", False) or (args.auto and CONTINUE_FLAG):
+        if (getattr(args, "wake", False) or (args.auto and CONTINUE_FLAG)) and not seal:
             for name in targets:
                 why_not = cloud_wake_refusal(root, cfg, name)
                 if why_not:
@@ -2260,7 +2412,7 @@ def cmd_push(args, push=True):
                     tick("woke", "couldn't wake %s's cloud agent: %s" % (name, e), mark="!")
             if getattr(args, "wake", False) and not targets and route not in ("local", "none"):
                 tick("woke", "no cloud agent registered%s - see `baton cloud add`" % (" for " + to if to else ""), mark="!")
-        post_webhook(cfg, "handoff", meta, brief, root)
+        post_webhook(cfg, "handoff", sealed_meta(meta, enc_info) if seal else meta, None if seal else brief, root)
     if args.auto and pushed:
         notify("baton", "Auto handoff (%s): session pushed%s." % (reason, " for " + to if to else ""))
     return 0
@@ -2294,7 +2446,11 @@ def preflight_lines(cfg, code, stats, nbytes, transcript, brief, enc_keys, enc_i
                                        if total else "nothing matched a secret pattern"))
     if brief:
         first = next((l.strip("#*- ").strip() for l in brief.splitlines() if l.strip("#*- ").strip()), "")
-        out.append("  brief         %s (readable by anyone who can read the repo)" % first[:80])
+        out.append("  brief         %s (%s)" % (first[:80], "sealed with the code" if cfg.get("seal") and enc_keys
+                                                   else "readable by anyone who can read the repo"))
+    if cfg.get("seal") and enc_keys:
+        out.append("  sealed        code, brief and details encrypted for %s; the repo shows only who, when and to whom"
+                   % " and ".join(enc_info))
     return out
 
 
@@ -2602,6 +2758,8 @@ def fetch_sessions(root, cfg):
         who = m.group(1)
         try:
             meta = check_meta(json.loads(sgit(store, "cat-file", "blob", ref + ":meta.json")), who, root)
+            if isinstance(meta.get("sealed"), dict):
+                meta = open_sealed(store, root, cfg, ref, meta, who)
         except (BatonError, ValueError) as e:
             say("baton: ignoring the handoff at %s: %s" % (ref.split("/", 2)[-1], str(e).splitlines()[0]), err=True)
             continue
@@ -2896,7 +3054,17 @@ def cmd_pull(args):
     if (not back_to and base_name(who) != base_name(cfg["name"]) and not args.info and not getattr(args, "preview", False)
             and not args.cloud and not getattr(args, "branch_as", None) and not os.environ.get("BATON_NIGHT")):
         back_to = new_partner = base_name(who)   # so /handoff goes back to whoever handed you this, with no setup
-    brief = sgit(store, "cat-file", "blob", ref + ":HANDOFF.md") if meta.get("has_brief") else None
+    if meta.get("sealed") and not meta.get("unsealed"):
+        to = meta["sealed"].get("to") if isinstance(meta["sealed"].get("to"), list) else []
+        die("%s's handoff is sealed: its code, brief and conversation are encrypted for %s, and none of your keys "
+            "open it.\n  Nothing was changed here. If it was meant for you, ask %s to trust your key and hand off "
+            "again (`baton keys trust <you>`, then `baton push`)." % (
+                who, " and ".join(clean(str(x)) for x in to[:5]) or "someone else", who))
+    if meta.get("unsealed") and meta.get("code") and not args.no_code and not unseal_code(
+            root, cfg, meta["code"]["wip"], (unseal(store, ref) or {}).get("bundle")):
+        die("%s's sealed handoff opened, but its code snapshot couldn't be restored here. Check `git fetch %s` "
+            "works, then try again." % (who, cfg["remote"]))
+    brief = handoff_brief(store, ref) if meta.get("has_brief") else None
 
     if args.info:
         say("baton ▸ waiting on %s's remote\n%s" % (cfg["remote"], describe(meta, brief)))
@@ -3345,7 +3513,7 @@ def cmd_export(args):
     store, handoffs = fetch_handoffs(root, cfg)
     who = pick_handoff(handoffs, cfg, cfg["name"] if args.mine else args.frm)
     ref, meta = handoffs[who]
-    brief = sgit(store, "cat-file", "blob", ref + ":HANDOFF.md") if meta.get("has_brief") else None
+    brief = handoff_brief(store, ref) if meta.get("has_brief") else None
     if args.package:
         out = write_package(root, store, ref, meta, who, brief, args.package)
         say("baton ▸ wrote %s's handoff as a baton package to %s (handoff.json describes it; see FORMAT.md)" % (who, out))
@@ -3538,7 +3706,7 @@ def cmd_gate(args):
     message = None
     if newest.endswith("-ask"):
         try:
-            message = sgit(store, "cat-file", "blob", metas[newest][0] + ":HANDOFF.md")
+            message = handoff_brief(store, metas[newest][0])
         except BatonError:
             message = None
     pol = read_policy(store, owner) or {}
@@ -3680,7 +3848,7 @@ def cmd_wake(args):
     meta = last_meta(root)
     brief = None
     try:
-        brief = sgit(store_for(root), "cat-file", "blob", "refs/mine/session:HANDOFF.md")
+        brief = handoff_brief(store_for(root), "refs/mine/session")
     except BatonError:
         pass
     targets = wake_targets(cfg, args.name)
@@ -4281,7 +4449,7 @@ def run_night_shift(root, cfg, who, meta, claude_bin, message=None, resume=None,
             store = store_for(root)
             ref = ref or next(r for r in sgit(store, "for-each-ref", "--format=%(refname)").splitlines()
                               if re.search(r"/%s(/session|-session)$" % re.escape(who), r))
-            brief = sgit(store, "cat-file", "blob", ref + ":HANDOFF.md") if meta.get("has_brief") else ""
+            brief = handoff_brief(store, ref) if meta.get("has_brief") else ""
         except (BatonError, StopIteration):
             pass
         prompt = NIGHT_PROMPT.format(me=cfg_me, cwd=wt, branch=branch, policy=policy_text(cfg), brief=clean(brief or "(none)").replace(
@@ -5058,7 +5226,7 @@ def headline_of(store, ref, meta):
     if not meta.get("has_brief"):
         return ""
     try:
-        brief = sgit(store, "cat-file", "blob", ref + ":HANDOFF.md")
+        brief = handoff_brief(store, ref)
     except BatonError:
         return ""
     for line in brief.splitlines():
@@ -5073,7 +5241,7 @@ def needs_human(store, ref, meta):
     if not meta.get("has_brief"):
         return False
     try:
-        brief = sgit(store, "cat-file", "blob", ref + ":HANDOFF.md").lower()
+        brief = handoff_brief(store, ref).lower()
     except BatonError:
         return False
     m = re.search(r"(?ms)^#+\s*(unresolved|needs? (a )?human)[^\n]*\n(.*?)(?=^#+\s|\Z)", brief)
@@ -5379,7 +5547,7 @@ def _watch_loop(args, cfg, roots, names, claude_bin):
                 ask = None
                 if who.endswith("-ask"):
                     try:
-                        ask = sgit(store, "cat-file", "blob", metas[who][0] + ":HANDOFF.md")
+                        ask = handoff_brief(store, metas[who][0])
                     except BatonError:
                         ask = "(empty message)"
                 if args.dry_run:
@@ -6088,6 +6256,8 @@ def cmd_init(args):
         cfg["notify_webhook"] = None if args.webhook == "off" else args.webhook
     if args.encrypt:
         cfg["encrypt"] = args.encrypt
+    if getattr(args, "seal", None):
+        cfg["seal"] = args.seal == "on"
     save_config(cfg)
     say("saved %s" % (BATON_HOME / "config.json"))
     say(json.dumps({k: cfg[k] for k in ("name", "partner", "threshold", "watch", "auto_action", "remote")}, indent=2))
@@ -6730,7 +6900,7 @@ def cmd_view(args):
     store, handoffs = fetch_handoffs(root, cfg)
     who = pick_handoff(handoffs, cfg, cfg["name"] if args.mine else args.frm)
     ref, meta = handoffs[who]
-    brief = sgit(store, "cat-file", "blob", ref + ":HANDOFF.md") if meta.get("has_brief") else None
+    brief = handoff_brief(store, ref) if meta.get("has_brief") else None
     out = Path(args.output) if args.output else BATON_HOME / "view" / ("%s-%s.html" % (who, int(meta.get("created_ts") or 0)))
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(view_html(root, store, ref, meta, who, brief), encoding="utf-8")
@@ -7061,6 +7231,8 @@ def main(argv=None):
         p.add_argument("--note", help="one-line note for your teammate")
         p.add_argument("--to", help="who it's for (default: partner from config)")
         p.add_argument("--session", help="session id (default: this Claude session, else newest for this repo)")
+        p.add_argument("--seal", action="store_true", help="sealed handoff: encrypt the code and brief too, not just "
+                       "the conversation (only routing details stay readable)")
         p.add_argument("--wake", action="store_true", help="also wake your teammate's cloud agent (see `baton cloud`)")
         p.add_argument("--wake-note", help="extra note for the cloud agent")
         p.add_argument("--share", action="store_true", help="also update your draft handoff PR (a private pickup link) and print it")
@@ -7261,6 +7433,8 @@ def main(argv=None):
                    "(pq-only: only to post-quantum keys, never a classic copy)")
     p.add_argument("--repo", help="repo to hand off through when a Claude session isn't inside one ('off' to clear)")
     p.add_argument("--auto-continue", choices=["on", "off"], help="automatic handoffs ask your partner's agent to keep going")
+    p.add_argument("--seal", choices=["on", "off"], help="sealed handoffs: encrypt the code and brief too (on), "
+                   "or only the conversation (off)")
     p.set_defaults(fn=cmd_init)
 
     sub.add_parser("install", help="(re)wire baton into Claude Code").set_defaults(fn=cmd_install)

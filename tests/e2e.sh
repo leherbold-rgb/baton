@@ -909,6 +909,19 @@ check "leo's laptop says how to let his desktop read his handoffs" grep -q "your
 (cd "$C" && asdesk "$BATON" pull --mine --force >/dev/null 2>&1) || fail "desktop pull --mine (encrypted) failed"
 check "leo's desktop reads his encrypted conversation" grep -q "purple-otter-42" "$LEO2/.claude/projects/$(ENC "$(cd "$C" && pwd -P)")/$S13.jsonl"
 
+# sealed handoff: the code and the brief are encrypted too, not just the conversation
+echo "zebra-sealed-77 uncommitted work" > "$A/sealed_wip.txt"
+out="$(cd "$A" && asleo "$BATON" push --session "$S13" --to eli --seal --note "heron-brief-31 rotate the key" --force 2>&1)" || { echo "$out"; fail "sealed push failed"; }
+check "sealed: the remote has neither the code nor the brief in plaintext, in any object" bash -c "! git --git-dir='$T/r5.git' cat-file --batch-all-objects --batch 2>/dev/null | grep -aqE 'zebra-sealed-77|heron-brief-31'"
+check "sealed: the code ref holds only ciphertext and routing meta" bash -c "t=\$(git --git-dir='$T/r5.git' ls-tree -r --name-only refs/heads/baton/leo); ! grep -q sealed_wip <<<\"\$t\" && grep -q '^sealed\.tar\.\(pq\.\)\?age$' <<<\"\$t\" && ! grep -q HANDOFF.md <<<\"\$t\""
+check "sealed: the readable meta.json says who and when, not what" bash -c "m=\$(git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:meta.json); grep -q '\"sealed\"' <<<\"\$m\" && ! grep -qE 'sealed_wip|heron|changed|title|last_prompt|\"src\"' <<<\"\$m\""
+out="$(cd "$MAL/app5" && HOME="$MAL" GIT_CONFIG_GLOBAL=/dev/null CLAUDE_CODE_SESSION_ID= "$BATON" pull --from leo --force 2>&1)" && fail "mallory should not be able to pull a sealed handoff" || ok "mallory's pull of a sealed handoff is refused"
+check "and mallory is told it's sealed for leo and eli, and gets no code" bash -c 'grep -q "handoff is sealed: its code, brief and conversation are encrypted for leo and eli" <<<"$1" && [ ! -e "$2/app5/sealed_wip.txt" ]' _ "$out" "$MAL"
+(cd "$B" && aseli "$BATON" pull --from leo --force >/dev/null 2>&1) || fail "eli pull (sealed) failed"
+check "eli restores the sealed code exactly" grep -qx "zebra-sealed-77 uncommitted work" "$B/sealed_wip.txt"
+check "and gets the sealed brief" grep -rq "heron-brief-31" "$ELI/.baton/pending"
+rm -f "$A/sealed_wip.txt"
+
 # post-quantum: an honest receipt, pq-only never sends a classic copy, and baton keys upgrade
 out="$(cd "$A" && asleo "$BATON" push --session "$S13" --to eli --force 2>&1)" || { echo "$out"; fail "push failed"; }
 check "the receipt says how strong the encryption is" grep -Eq "can read the conversation \((post-quantum|classic, not post-quantum)" <<<"$out"

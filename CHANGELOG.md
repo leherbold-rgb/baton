@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Sealed handoffs: nothing readable leaves your machine.** `baton push --seal` (or `baton init
+  --seal on`, or `BATON_SEAL=1`) encrypts the WIP code (as a git bundle), the brief and the full
+  meta.json to the conversation's recipients, in one `sealed.tar.age`. The remote keeps only routing
+  details: from, to, when, the session id and public keys. The code ref points at the ciphertext
+  commit, not your working tree. `baton pull` decrypts and restores exactly as before. Anyone else
+  gets "this handoff is sealed ... encrypted for leo and eli" and nothing changes on their machine.
 - **One line from a link to working.** Every place baton tells someone about your work (`baton invite`,
   the pickup card on `push --share`, webhook messages, and the receipt when you hand off to someone
   who has never used baton) now gives one line: `curl ... | bash -s -- --partner <you> --pickup <link>`.

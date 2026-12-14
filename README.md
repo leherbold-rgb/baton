@@ -124,8 +124,13 @@ you're using Claude yourself, or while your computer is busy.
   baton sees it, and baton refuses to send if it ever changes unexpectedly. This needs
   [age](https://age-encryption.org) (`brew install age`). Without it, baton tells you clearly that
   the conversation is readable by anyone with repo access.
-- **The code and the short brief are not encrypted.** Anyone who can read the repo can read your
-  uncommitted code (just like a pushed branch) and the brief.
+- **By default the code and the short brief are not encrypted.** Anyone who can read the repo can
+  read your uncommitted code (just like a pushed branch) and the brief. **Sealed handoffs** close
+  that: `baton push --seal` (or `baton init --seal on` for every handoff) encrypts the code snapshot,
+  the brief and the handoff details to the same people as the conversation. The repo then shows only
+  who handed off to whom, and when. Someone else with repo access gets a clear "sealed for leo and
+  eli" and nothing to restore. A sealed handoff won't send without keys, and it skips the handoff
+  PR, cloud wake and webhook text, since those would carry the brief in the clear.
 - **Secrets are redacted before anything leaves your machine,** tested against 38 kinds of keys,
   tokens and passwords plus a detector for random-looking strings. It's pattern-based, so it
   **can't guarantee** it catches everything. Look over the preview (`baton push --preview`), and
