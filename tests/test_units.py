@@ -1175,7 +1175,8 @@ class Windows(unittest.TestCase):
             try:
                 baton.rmtree(locked)
             finally:
-                os.chmod(str(locked), 0o755)
+                if locked.exists():                     # as root the 0555 doesn't stop the delete
+                    os.chmod(str(locked), 0o755)
             self.assertEqual(outside.stat().st_mode & 0o777, 0o755)
             self.assertEqual((outside / "keep.txt").stat().st_mode & 0o777, 0o644)
             self.assertEqual((outside / "keep.txt").read_text(), "x")
