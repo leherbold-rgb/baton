@@ -4,6 +4,20 @@
 
 - **`baton log --forget`** deletes the record of past handoffs that `baton why` keeps on this computer (up to
   500, under `refs/baton-log/`). Without age those include readable conversations, so you can clear them.
+- **Fix: handoffs between Windows and macOS/Linux.** A new CI run hands off between real Windows, Linux and macOS
+  machines (one runner each: Windows → Linux, Linux → Windows, macOS → Windows, each with a hand-back) and found:
+  - Paths in the conversation kept the sender's separators past the repo folder: `C:\Users\ana\app\src\a.py`
+    arrived as `/home/ben/app\src\a.py`, and a Mac path arrived on Windows as `C:\...\app/src/a.py`. The rest
+    of each path now gets the receiver's separator too. A Windows path written with forward slashes (`C:/Users/...`,
+    as Claude Code's Git Bash commands write it) or with a lower-case drive letter (`c:\`, from VS Code) is now
+    rewritten as well.
+  - A conversation started in a subfolder on Windows (`pkg\web`) landed in a folder named `pkg\web` on a Mac or
+    Linux machine instead of `pkg/web`. Sent with `/` now, and read either way.
+  - Ubuntu's apt age (1.1) can't encrypt for the post-quantum key a Windows teammate's age 1.4 makes, and the push
+    failed with age's "couldn't start plugin: age-plugin-pq". It now says to update age, and where to get it.
+- **The Codex plugin is checked in a real Codex.** CI (weekly, with the newest Codex) adds this repo as a Codex
+  marketplace, runs `codex plugin add baton@baton`, checks Codex registered baton's MCP server, and starts that
+  server the way Codex does and lists its tools (`tests/codex-plugin.sh`). No login needed, so it stops there.
 - **Native Windows.** baton now runs on Windows (PowerShell or cmd, with Git for Windows), not just macOS and
   Linux. A new `windows-latest` CI job installs it with pip, runs the unit tests, `baton try` for Claude Code, Codex
   and Gemini CLI sessions, and a PowerShell script (`tests/windows-smoke.ps1`) where two Windows machines set up,

@@ -57,8 +57,9 @@ going?* That's it. The plugin brings the `baton` command with it; no separate in
 gemini extensions install https://github.com/leherbold-rgb/baton
 ```
 
-**In Codex** (new and not yet tried in a real Codex: if it fails, use the terminal line below), add the
-marketplace, then open `/plugins` in Codex and install **baton**:
+**In Codex**, add the marketplace, then open `/plugins` in Codex and install **baton** (or run
+`codex plugin add baton@baton`). CI installs it in the newest Codex every week and starts its MCP server; if it
+fails for you, use the terminal line below:
 
 ```
 codex plugin marketplace add leherbold-rgb/baton
@@ -184,14 +185,16 @@ you're using Claude yourself, or while your computer is busy.
 - **With pipx or uv:** `pipx install git+https://github.com/leherbold-rgb/baton`, then `baton setup`.
   Update with `pipx upgrade baton-ai`.
 - **Requirements:** git and Python 3.8+ (both come with macOS's command line tools).
-  [age](https://age-encryption.org) is recommended (encryption); the GitHub CLI `gh` is optional
+  [age](https://age-encryption.org) is recommended (encryption; 1.3 or newer, which apt doesn't have yet, to send to a
+  teammate whose age made a post-quantum key); the GitHub CLI `gh` is optional
   (privacy checks, pickup links, cloud wake). macOS, Linux and Windows.
 - **On Windows** (PowerShell or cmd, no WSL needed): install [Git for Windows](https://git-scm.com/downloads/win)
   and Python 3.8+, then `pipx install git+https://github.com/leherbold-rgb/baton`
   and `baton setup`. For encryption: `winget install --id FiloSottile.age`; for GitHub: `winget install --id GitHub.cli`.
   Setup, send, inbox, pick up, view and `baton try` work for Claude Code, Codex and Gemini CLI sessions (CI runs them
-  on Windows). Not yet tested on Windows: a live Claude Code running baton's hooks there (they're written for the
-  Git Bash it runs hooks in), and handoffs between a Windows and a Mac or Linux machine. Not on Windows: the
+  on Windows), and CI hands off between real Windows, Linux and macOS machines both ways, encrypted, checking the
+  code, the conversation's place and its paths. Not yet tested on Windows: a live Claude Code running baton's hooks
+  there (they're written for the Git Bash it runs hooks in). Not on Windows: the
   `curl | bash` installer and the background watcher (`baton watch`); run those in
   [WSL](https://learn.microsoft.com/windows/wsl/), where baton is the Linux version. A Windows teammate joins with
   pipx, `baton setup --partner <you>` and `baton pull`, not the `curl | bash` line baton prints.

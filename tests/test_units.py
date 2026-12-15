@@ -348,6 +348,33 @@ class DataSafety(unittest.TestCase):
         self.assertEqual(out["cwd"], '/Users/eli/my"app \u00fc')
         self.assertEqual(out["t"], 'see /Users/eli/my"app \u00fc/a.txt')
 
+    def test_rewriter_between_windows_and_unix(self):
+        import json as j
+        win, nix = "D:\\a\\ana\\code\\app", "/home/ben/src/app"
+        to_nix = baton.path_rewriter([(win, nix), ("D:\\a\\ana", "/home/ben")])
+        row = j.dumps({"cwd": win, "t": "fix %s\\src\\app.py, then D:\\a\\ana\\.bashrc\nnext" % win,
+                       "cmd": "cd D:/a/ana/code/app/src && python app.py", "low": "d:\\a\\ana\\code\\app\\x.py"})
+        out = j.loads(to_nix(row))
+        self.assertEqual(out["cwd"], nix)
+        self.assertEqual(out["t"], "fix /home/ben/src/app/src/app.py, then /home/ben/.bashrc\nnext")  # \n stays a newline
+        self.assertEqual(out["cmd"], "cd /home/ben/src/app/src && python app.py")
+        self.assertEqual(out["low"], "/home/ben/src/app/x.py")          # VS Code on Windows says d:\
+        to_win = baton.path_rewriter([(nix, win)])
+        out = j.loads(to_win(j.dumps({"cwd": nix, "t": "see %s/src/app.py:12, and %s/a b.txt" % (nix, nix)})))
+        self.assertEqual(out["cwd"], win)
+        self.assertEqual(out["t"], "see %s\\src\\app.py:12, and %s\\a b.txt" % (win, win))
+        same = baton.path_rewriter([("C:\\Users\\ana\\app", "C:\\Users\\ben\\app")])
+        out = j.loads(same(j.dumps({"a": "C:\\Users\\ana\\app\\x.py", "b": "C:/Users/ana/app/x.py"})))
+        self.assertEqual(out, {"a": "C:\\Users\\ben\\app\\x.py", "b": "C:/Users/ben/app/x.py"})
+
+    def test_session_dest_takes_a_windows_rel_cwd(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            (root / "pkg" / "web").mkdir(parents=True)
+            meta = {"session": {"rel_cwd": "pkg\\web"}}
+            self.assertEqual(baton.session_dest(root, meta), root / "pkg" / "web")
+            self.assertEqual(baton.session_dest(root, {"session": {"rel_cwd": "..\\..\\etc"}}), root)
+
     def test_half_written_line_dropped(self):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "s.jsonl"
@@ -528,6 +555,22 @@ class PostQuantumKeys(unittest.TestCase):
             with mock.patch.object(baton, "age_key_file", return_value=Path(d) / "mine.txt"), \
                     mock.patch.object(baton, "BATON_HOME", Path(d)):
                 self.assertTrue(baton.my_age_key().startswith("age1pq1"))
+
+
+class OldAge(unittest.TestCase):
+    def test_old_age_and_a_post_quantum_key_says_to_update_age(self):
+        """Found in CI: Ubuntu's apt age (1.1) can't encrypt to a Windows teammate's age 1.4 key, and said only
+        that a plugin was missing."""
+        def fake_run(args, **kw):
+            if args[:2] == ["age", "--version"]:
+                return mock.Mock(returncode=0, stdout="1.1.1")
+            return mock.Mock(returncode=1, stdout=b"", stderr=b'age: error: failed to wrap key for recipient #0: pq '
+                             b'plugin: couldn\'t start plugin: exec: "age-plugin-pq": executable file not found in $PATH')
+        with mock.patch.object(baton.subprocess, "run", side_effect=fake_run):
+            with self.assertRaises(baton.BatonError) as e:
+                baton.age_encrypt(b"x", ["age1pq1" + "q" * 1200])
+        self.assertIn("needs age 1.3 or newer", str(e.exception))
+        self.assertIn("(1.1.1)", str(e.exception))
 
 
 class PostQuantumUpgrade(unittest.TestCase):

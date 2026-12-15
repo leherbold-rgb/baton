@@ -550,22 +550,52 @@ def redact(text, cfg=None, jsonl=False, stats=None):
     return text, total
 
 
+def is_windows_path(p):
+    return bool(re.match(r"[A-Za-z]:[\\/]|\\\\", p or ""))
+
+
+_PATH_SEGMENT = r"[^\s\"'`\\/<>|:*?,;\[\]{}]+"
+
+
 def path_rewriter(pairs):
     """Replace absolute path prefixes, only at path boundaries, in one pass (text written for one pair is never
     rewritten again by another). Paths are matched and written in their JSON-escaped form, so a path with a quote,
-    backslash or non-ASCII character keeps the transcript valid JSON."""
+    backslash or non-ASCII character keeps the transcript valid JSON.
+
+    Between Windows and macOS/Linux the rest of each path gets the receiver's separator too (C:\\app\\src\\a.py
+    becomes /home/eli/app/src/a.py, not /home/eli/app\\src\\a.py), a Windows path is also found written with
+    forward slashes (C:/app/..., as Git Bash writes it), and Windows paths match whatever their letter case."""
     def esc(x):
         return json.dumps(x, ensure_ascii=False)[1:-1]
-    table = {}
+    table = {}      # text to find -> (its replacement, the separator after it, the separator to write, ignore case)
     for a, b in pairs:
-        if a and b and a != b:
-            table.setdefault(esc(a), esc(b))
-            table.setdefault(a, b)
+        if not (a and b and a != b):
+            continue
+        wa, wb = is_windows_path(a), is_windows_path(b)
+        forms = [(a, b, "\\" if wa else "/", "\\" if wb else "/")]
+        if wa:
+            forms.append((a.replace("\\", "/"), b.replace("\\", "/") if wb else b, "/", "/"))
+        for x, y, s, t in forms:
+            table.setdefault(esc(x), (esc(y), esc(s), esc(t), wa))
+            table.setdefault(x, (y, s, t, wa))
     if not table:
         return lambda text: text
     keys = sorted(table, key=len, reverse=True)
-    rx = re.compile("(?:%s)(?![A-Za-z0-9._\\-])" % "|".join(re.escape(k) for k in keys))
-    return lambda text: rx.sub(lambda m: table[m.group(0)], text)
+    alts = []
+    for i, k in enumerate(keys):
+        _, s, t, nocase = table[k]
+        alts.append("(?P<k%d>%s)(?![A-Za-z0-9._\\-])(?P<t%d>%s)" % (
+            i, ("(?i:%s)" if nocase else "%s") % re.escape(k), i,
+            "(?:%s%s)*" % (re.escape(s), _PATH_SEGMENT) if s != t else ""))
+    rx = re.compile("|".join(alts))
+
+    def sub(m):
+        for i, k in enumerate(keys):
+            if m.group("k%d" % i) is not None:
+                y, s, t, _ = table[k]
+                return y + m.group("t%d" % i).replace(s, t)
+        return m.group(0)
+    return lambda text: rx.sub(sub, text)
 
 
 def within(child, parent):
@@ -1347,7 +1377,15 @@ def age_encrypt(data, recipients):
         args += ["-r", r]
     p = subprocess.run(args, input=data, capture_output=True, timeout=120)
     if p.returncode != 0:
-        die("encryption failed: %s" % p.stderr.decode(errors="replace").strip()[:200])
+        err = p.stderr.decode(errors="replace").strip()
+        if any(r.startswith("age1pq1") for r in recipients) and "plugin" in err:
+            # age before 1.3 (still what apt installs) treats a post-quantum key as one for a plugin it doesn't have
+            v = subprocess.run(["age", "--version"], capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=20).stdout.strip()
+            die("can't encrypt for a post-quantum key with your age (%s): that needs age 1.3 or newer.\n"
+                "  Update age and push again: brew upgrade age, winget upgrade FiloSottile.age, or on Linux the\n"
+                "  release from https://github.com/FiloSottile/age/releases (apt's age is older)." % (v or "unknown version"))
+        die("encryption failed: %s" % err[:200])
     return p.stdout
 
 
@@ -1639,7 +1677,7 @@ def make_meta(root, transcript, cfg, code, brief, reason, usage, to, redactions,
         sagent = SESSION_AGENT[0] if SESSION_AGENT else "claude"
         info = agent_session_info(sagent, transcript)
         cwd = info["cwd"] or str(root)
-        rel = os.path.relpath(cwd, str(root)) if root and within(cwd, root) else None
+        rel = os.path.relpath(cwd, str(root)).replace(os.sep, "/") if root and within(cwd, root) else None
         scrub_txt = (lambda t: redact(t, cfg)[0] if t and cfg["redact"] else t)  # noqa: E731
         session = {"id": session_id_of(sagent, transcript), "rel_cwd": rel, "title": scrub_txt(info["title"]),
                    "messages": info["user"] + info["assistant"], "last_prompt": scrub_txt(info["last_prompt"]),
@@ -3238,6 +3276,8 @@ def hand_to_other_agent(root, store, ref, meta, who, brief, notes, target, launc
 
 def session_dest(root, meta):
     rel = (meta.get("session") or {}).get("rel_cwd")
+    if isinstance(rel, str):
+        rel = rel.replace("\\", "/")         # sent from Windows by baton 0.10 or older
     if rel in (None, ".") or not isinstance(rel, str) or os.path.isabs(rel):
         return Path(root)
     dest = (Path(root) / rel).resolve()

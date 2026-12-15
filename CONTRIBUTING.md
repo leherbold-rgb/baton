@@ -10,6 +10,10 @@ BATON_NO_NOTIFY=1 bash tests/e2e.sh            # fake machines, fake cloud routi
 claude plugin validate --strict .              # plugin + marketplace manifests
 ```
 
+`tests/xos.py` hands off between real machines on different OSes; CI runs it across jobs (Windows ↔ Linux,
+macOS → Windows and each hand-back). Locally it runs the same steps on one machine:
+`python3 tests/xos.py /tmp/st init ben ana`, then `send ana ben`, `receive ben ana --reply`, `receive ana ben`.
+
 The end-to-end suite never touches your real `~/.claude`, `~/.baton` or any remote: every machine
 is a temp HOME, and every remote is a local bare repo. Linux and Python 3.8:
 
