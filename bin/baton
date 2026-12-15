@@ -12,28 +12,44 @@ import sys
 
 me = os.path.realpath(__file__)
 root = os.path.dirname(os.path.dirname(me))
+WINDOWS = os.name == "nt"
+# Windows finds commands by extension (pip and pipx make baton.exe); a bare `baton` there is a Python script.
+NAMES = ("baton.exe", "baton.cmd", "baton.bat", "baton") if WINDOWS else ("baton",)
+
+
+def run(argv):
+    """Become argv. Windows has no exec (os.execv starts a new process and returns at once), so wait for it there."""
+    if WINDOWS:
+        if not os.path.splitext(argv[0])[1]:
+            argv = [sys.executable] + argv
+        sys.exit(subprocess.call(argv))
+    os.execv(argv[0], argv)
 
 
 def other_baton():
     """A `baton` on PATH that isn't this launcher or any plugin's cache copy of it."""
     for d in os.environ.get("PATH", "").split(os.pathsep):
-        exe = os.path.join(d, "baton") if d else ""
-        real = os.path.realpath(exe) if exe else ""
-        if (exe and os.path.isfile(exe) and os.access(exe, os.X_OK) and real != me
-                and "/plugins/cache/" not in real.replace("\\", "/")):
-            return exe
+        for name in NAMES if d else ():
+            exe = os.path.join(d, name)
+            real = os.path.realpath(exe)
+            if (os.path.isfile(exe) and os.access(exe, os.X_OK) and real != me
+                    and "/plugins/cache/" not in real.replace("\\", "/")):
+                return exe
     return None
 
 
 stable = os.path.join(os.environ.get("BATON_APP") or os.path.join(os.path.expanduser("~"), ".baton", "app"), "baton")
 if os.path.isfile(stable) and os.path.realpath(stable) != os.path.join(root, "baton"):
-    os.execv(sys.executable, [sys.executable, stable] + sys.argv[1:])
+    run([sys.executable, stable] + sys.argv[1:])
 found = other_baton()
 if found:
-    os.execv(found, [found] + sys.argv[1:])
+    run([found] + sys.argv[1:])
+if sys.argv[1:2] == ["setup"] and WINDOWS:     # install.sh is bash and sets up a POSIX home: not on Windows
+    sys.exit("baton: on Windows, install baton itself first, then set up from it:\n"
+             "  pipx install git+https://github.com/leherbold-rgb/baton\n  baton setup " + " ".join(sys.argv[2:]))
 if sys.argv[1:2] == ["setup"]:
     with open(os.path.join(root, "install.sh")) as f:
         script = f.read()
     # `bash -c`, not `bash install.sh`: run from a file next to `baton`, install.sh would set up from this cache copy.
     sys.exit(subprocess.call(["bash", "-c", script, "install.sh"] + sys.argv[2:]))
-os.execv(sys.executable, [sys.executable, os.path.join(root, "baton")] + sys.argv[1:])
+run([sys.executable, os.path.join(root, "baton")] + sys.argv[1:])

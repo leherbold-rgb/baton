@@ -226,7 +226,7 @@ class ParentFolder(unittest.TestCase):
                 (d / name / ".git").mkdir(parents=True)
             (d / "notes").mkdir()
             t = d / "s.jsonl"
-            t.write_text('{"cwd":"%s","message":"edit %s/beta/x.py"}\n' % (d, d))
+            t.write_text(json.dumps({"cwd": str(d), "message": "edit %s" % (d / "beta" / "x.py")}) + "\n")
             self.assertEqual(baton.child_repos(d, t), [d / "beta"])
             self.assertEqual(baton.child_repos(d, None), [d / "alpha", d / "beta"])
             self.assertEqual(baton.child_repos(d / "notes", None), [])
@@ -446,13 +446,14 @@ class AnyAgent(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             toml = Path(d) / "config.toml"
             toml.write_text('model = "x"\n\n[mcp_servers.baton]\ncommand = "old"\nargs = ["mcp"]\n\n[mcp_servers.other]\ncommand = "y"\n')
-            baton.write_mcp_config(toml, "toml", "codex", "/bin/baton")
+            exe = "/bin/baton.exe" if os.name == "nt" else "/bin/baton"     # Windows starts only a real .exe
+            baton.write_mcp_config(toml, "toml", "codex", exe)
             text = toml.read_text()
             self.assertEqual(text.count("[mcp_servers.baton]"), 1)
-            self.assertIn('command = "/bin/baton"', text)
+            self.assertIn('command = "%s"' % exe, text)
             self.assertIn("[mcp_servers.other]", text)
-            self.assertFalse(baton.write_mcp_config(toml, "toml", "codex", "/bin/baton"))
-            baton.write_mcp_config(toml, "toml", "codex", "/bin/baton", remove=True)
+            self.assertFalse(baton.write_mcp_config(toml, "toml", "codex", exe))
+            baton.write_mcp_config(toml, "toml", "codex", exe, remove=True)
             self.assertNotIn("baton", toml.read_text())
             self.assertIn('model = "x"', toml.read_text())
             bad = Path(d) / "settings.json"
@@ -1075,8 +1076,11 @@ class NativeChannels(unittest.TestCase):
             mine, cache = Path(d) / "pipx-bin", Path(d) / "plugins" / "cache" / "baton" / "baton" / "0.9.0" / "bin"
             for folder, said in ((mine, "the baton you have"), (cache, "an old plugin copy")):
                 folder.mkdir(parents=True)
-                (folder / "baton").write_text("#!/bin/sh\necho %s\n" % said)
-                os.chmod(str(folder / "baton"), 0o755)
+                if os.name == "nt":     # what pip/pipx put on PATH there is an .exe; a .cmd stands in for it
+                    (folder / "baton.cmd").write_text("@echo %s\n" % said)
+                else:
+                    (folder / "baton").write_text("#!/bin/sh\necho %s\n" % said)
+                    os.chmod(str(folder / "baton"), 0o755)
             env = dict(os.environ, HOME=d, BATON_HOME=os.path.join(d, ".baton"), BATON_APP=os.path.join(d, "none"))
             for path, want in (([exe.parent, cache, mine], "the baton you have"),
                                ([exe.parent, cache], "baton " + baton.VERSION)):
@@ -1119,6 +1123,103 @@ class NativeChannels(unittest.TestCase):
 
 
 
+class Windows(unittest.TestCase):
+    """What native Windows needs, checked on every OS (the windows-latest CI job runs the real thing)."""
+
+    def test_hook_commands_are_git_bash_words(self):
+        with mock.patch.object(baton, "ON_WINDOWS", True):
+            self.assertEqual(baton.shell_cmd(r"C:\Users\a b\Scripts\baton.exe"), '"C:/Users/a b/Scripts/baton.exe"')
+            self.assertTrue(baton.shell_cmd(r"C:\Users\ab\baton").endswith(" C:/Users/ab/baton"))   # via Python
+            self.assertEqual(baton.shell_quote(r"C:\Users\a b\app"), r'"C:\Users\a b\app"')     # cmd has no '...'
+            self.assertEqual(baton.shell_quote(r"C:\Users\ab\app"), r"C:\Users\ab\app")
+        with mock.patch.object(baton, "ON_WINDOWS", False):
+            self.assertEqual(baton.shell_cmd("/opt/my apps/baton"), "'/opt/my apps/baton'")
+            self.assertEqual(baton.shell_quote("/opt/my apps"), "'/opt/my apps'")
+
+    def test_session_files_are_written_with_lf(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "s.jsonl"
+            baton.write_lf(f, '{"a": "caf\u00e9"}\n{"b": 1}\n')
+            self.assertEqual(f.read_bytes(), '{"a": "caf\u00e9"}\n{"b": 1}\n'.encode("utf-8"))
+
+    def test_git_stdin_is_bytes(self):
+        """Text-mode stdin on Windows writes \\r\\n, and `git mktree` keeps the \\r in the file name."""
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(["git", "init", "-q", "--bare", d], check=True)
+            blob = baton.git("hash-object", "-w", "--stdin", cwd=d, input="x\n")
+            tree = baton.git("mktree", cwd=d, input="100644 blob %s\ta.txt\n100644 blob %s\tb.txt\n" % (blob, blob))
+            self.assertEqual(baton.git("ls-tree", "--name-only", tree, cwd=d).splitlines(), ["a.txt", "b.txt"])
+
+    def test_within_stays_exact_elsewhere(self):
+        with mock.patch.object(baton, "ON_WINDOWS", False):
+            self.assertFalse(baton.within("/srv/App/src", "/srv/app"))
+            self.assertFalse(baton.within("/srv/app2", "/srv/app"))
+            self.assertTrue(baton.within("/srv/app/src", "/srv/app"))
+
+    @unittest.skipIf(os.name == "nt", "POSIX file modes")
+    def test_rmtree_never_chmods_through_a_symlink(self):
+        """Deleting a folder that is (or holds) a symlink must not touch the files it points to."""
+        with tempfile.TemporaryDirectory() as d:
+            outside = Path(d) / "outside"
+            outside.mkdir()
+            (outside / "keep.txt").write_text("x")
+            os.chmod(str(outside), 0o755)
+            os.chmod(str(outside / "keep.txt"), 0o644)
+            link = Path(d) / "link"
+            link.symlink_to(outside)
+            baton.rmtree(link)                          # a symlinked root: rmtree refuses, nothing changes
+            locked = Path(d) / "locked"
+            locked.mkdir()
+            (locked / "inner").symlink_to(outside / "keep.txt")
+            os.chmod(str(locked), 0o555)                # unlink fails here: the retry must not chmod the target
+            try:
+                baton.rmtree(locked)
+            finally:
+                if locked.exists():                     # as root the 0555 doesn't stop the delete
+                    os.chmod(str(locked), 0o755)
+            self.assertEqual(outside.stat().st_mode & 0o777, 0o755)
+            self.assertEqual((outside / "keep.txt").stat().st_mode & 0o777, 0o644)
+            self.assertEqual((outside / "keep.txt").read_text(), "x")
+
+    def test_rmtree_deletes_read_only_git_objects(self):
+        with tempfile.TemporaryDirectory() as d:
+            box = Path(d) / "box"
+            subprocess.run(["git", "init", "-q", str(box)], check=True)
+            (box / "f.txt").write_text("x")
+            subprocess.run(["git", "-C", str(box), "add", "f.txt"], check=True)
+            baton.rmtree(box)
+            self.assertFalse(box.exists())
+
+    def test_text_io_names_its_encoding(self):
+        """Without encoding= Python uses the locale's (cp1252 on Windows) while the reader expects UTF-8: e.g. the
+        MCP tool's brief file, written in cp1252 and read back as UTF-8, crashed on an em dash."""
+        import ast
+        src = Path(baton.__file__).read_text(encoding="utf-8")
+        bad = []
+        for n in ast.walk(ast.parse(src)):
+            if not isinstance(n, ast.Call):
+                continue
+            f = n.func
+            name = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", None)
+            kws = {k.arg for k in n.keywords}
+            if "encoding" in kws:
+                continue
+            if name in ("read_text", "write_text"):
+                bad.append(n.lineno)
+            if name == "fdopen" or (name == "open" and isinstance(f, ast.Name)):
+                mode = n.args[1] if len(n.args) > 1 else None
+                if not (isinstance(mode, ast.Constant) and "b" in str(mode.value)):
+                    bad.append(n.lineno)
+        allowed = {n for n in bad if "plist" in src.splitlines()[n - 1]}     # macOS-only launchd plist
+        self.assertEqual(sorted(set(bad) - allowed), [])
+
+    def test_within_ignores_case_and_slashes_on_windows(self):
+        if os.name != "nt":
+            self.skipTest("Windows paths only mean something on Windows (os.path.normcase)")
+        self.assertTrue(baton.within("c:/users/a/app/src", r"C:\Users\A\app"))
+        self.assertFalse(baton.within(r"C:\Users\A\app2", r"C:\Users\A\app"))
+
+
 class Try(unittest.TestCase):
     """`baton try`: the whole loop in a sandbox that never points at the user's own baton, git or AI setup."""
 
@@ -1128,9 +1229,10 @@ class Try(unittest.TestCase):
                 "XDG_CONFIG_HOME": "/Users/me/.config", "SSH_AUTH_SOCK": "/tmp/agent", "PATH": "/usr/bin", "LANG": "C"}
         with mock.patch.dict(os.environ, mine, clear=True):
             env = baton.try_env(Path("/sandbox/sam"), encrypt=False)
-        self.assertEqual(env["HOME"], "/sandbox/sam")
+        sam = str(Path("/sandbox/sam"))
+        self.assertEqual(env["HOME"], sam)
         for k in ("BATON_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "BATON_GEMINI_HOME", "XDG_CONFIG_HOME"):
-            self.assertTrue(env[k].startswith("/sandbox/sam/"), k)
+            self.assertTrue(env[k].startswith(sam + os.sep), k)
         for k in ("GIT_DIR", "GH_TOKEN", "SSH_AUTH_SOCK"):
             self.assertNotIn(k, env)
         self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
@@ -1164,19 +1266,23 @@ class Try(unittest.TestCase):
             if user:
                 env["USER"] = user
             p = subprocess.run([sys.executable, str(HERE.parent / "baton"), "try", "--fast"] + list(extra), env=env,
-                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                               timeout=180)
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertEqual(list(home.iterdir()), [], "baton try wrote to the real home")
             self.assertEqual(list(tmp.iterdir()), [], "baton try left its sandbox behind")
             return p.stdout
 
     def test_whole_loop_without_age(self):
-        bindir = tempfile.mkdtemp()
-        try:
-            os.symlink(shutil.which("git"), os.path.join(bindir, "git"))
-            out = self.run_try("--agent", "codex", path=bindir)
-        finally:
-            shutil.rmtree(bindir)
+        if os.name == "nt":     # Git for Windows' cmd\ folder: git and nothing else baton looks for (no age)
+            out = self.run_try("--agent", "codex", path=os.path.dirname(shutil.which("git")))
+        else:
+            bindir = tempfile.mkdtemp()
+            try:
+                os.symlink(shutil.which("git"), os.path.join(bindir, "git"))
+                out = self.run_try("--agent", "codex", path=bindir)
+            finally:
+                shutil.rmtree(bindir)
         self.assertIn("age isn't installed", out)
         self.assertIn("your todo.py has sam's fix: yes", out)
         self.assertIn("Handing it back.", out)
@@ -1209,10 +1315,14 @@ class Try(unittest.TestCase):
         recorded = "\n".join(line for _, line in render.read_cast(demo / "try.cast")[1])
         bindir = tempfile.mkdtemp()                      # like record.py: git and age only, no AI tool on PATH
         try:
-            for tool in ("git", "age", "age-keygen"):
-                if shutil.which(tool):
-                    os.symlink(shutil.which(tool), os.path.join(bindir, tool))
-            out = self.run_try(path=bindir, user="me")
+            tools = [shutil.which(t) for t in ("git", "age", "age-keygen") if shutil.which(t)]
+            if os.name == "nt":     # symlinks need extra rights there: use the tools' own folders instead
+                path = os.pathsep.join(dict.fromkeys(os.path.dirname(t) for t in tools))
+            else:
+                for t in tools:
+                    os.symlink(t, os.path.join(bindir, os.path.basename(t)))
+                path = bindir
+            out = self.run_try(path=path, user="me")
         finally:
             shutil.rmtree(bindir)
         headings = [line for line in out.splitlines() if line[:1].isdigit() and line[1:4] == "/5 "]
@@ -1227,8 +1337,8 @@ class WhyRecord(unittest.TestCase):
 
     def git_repo(self):
         d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, d)
-        env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null")
+        self.addCleanup(baton.rmtree, d)                 # git's objects are read-only: Windows needs baton's rmtree
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull)
         for args in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]):
             subprocess.run(["git"] + args, cwd=d, env=env, check=True, capture_output=True)
         return d

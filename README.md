@@ -185,7 +185,16 @@ you're using Claude yourself, or while your computer is busy.
   Update with `pipx upgrade baton-ai`.
 - **Requirements:** git and Python 3.8+ (both come with macOS's command line tools).
   [age](https://age-encryption.org) is recommended (encryption); the GitHub CLI `gh` is optional
-  (privacy checks, pickup links, cloud wake). macOS and Linux.
+  (privacy checks, pickup links, cloud wake). macOS, Linux and Windows.
+- **On Windows** (PowerShell or cmd, no WSL needed): install [Git for Windows](https://git-scm.com/downloads/win)
+  and Python 3.8+, then `pipx install git+https://github.com/leherbold-rgb/baton`
+  and `baton setup`. For encryption: `winget install --id FiloSottile.age`; for GitHub: `winget install --id GitHub.cli`.
+  Setup, send, inbox, pick up, view and `baton try` work for Claude Code, Codex and Gemini CLI sessions (CI runs them
+  on Windows). Not yet tested on Windows: a live Claude Code running baton's hooks there (they're written for the
+  Git Bash it runs hooks in), and handoffs between a Windows and a Mac or Linux machine. Not on Windows: the
+  `curl | bash` installer and the background watcher (`baton watch`); run those in
+  [WSL](https://learn.microsoft.com/windows/wsl/), where baton is the Linux version. A Windows teammate joins with
+  pipx, `baton setup --partner <you>` and `baton pull`, not the `curl | bash` line baton prints.
 
 ## Learn more
 
