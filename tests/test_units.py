@@ -1153,7 +1153,7 @@ class Try(unittest.TestCase):
             "claude-code-jsonl", baton.try_session("claude", baton.TRY_TURNS, "/x", "1234abcd-0000")))
         self.assertEqual((checks["test"]["result"], checks["unmentioned"]), ("failed", []))
 
-    def run_try(self, *extra, path=None):
+    def run_try(self, *extra, path=None, user=None):
         with tempfile.TemporaryDirectory() as d:
             home, tmp = Path(d) / "home", Path(d) / "tmp"
             home.mkdir()
@@ -1161,6 +1161,8 @@ class Try(unittest.TestCase):
             env = dict(os.environ, HOME=str(home), BATON_HOME=str(home / ".baton"), TMPDIR=str(tmp))
             if path:
                 env["PATH"] = path
+            if user:
+                env["USER"] = user
             p = subprocess.run([sys.executable, str(HERE.parent / "baton"), "try", "--fast"] + list(extra), env=env,
                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -1187,6 +1189,36 @@ class Try(unittest.TestCase):
         self.assertIn("is nowhere in it", out)
         self.assertIn("pushed encrypted", out)
         self.assertIn("Last test run in the conversation: python3 -m pytest -q - passed", out)
+
+    def test_readme_demo_matches_todays_output(self):
+        """The README's demo (docs/demo/try.svg) is rendered from a recording of `baton try --fast`. When what
+        `baton try` prints changes, re-record it: python3 docs/demo/record.py && python3 docs/demo/render.py"""
+        import xml.etree.ElementTree as ET
+        demo = HERE.parent / "docs" / "demo"
+        svg = (demo / "try.svg").read_text(encoding="utf-8")
+        self.assertTrue("docs/demo/try.svg" in (HERE.parent / "README.md").read_text(encoding="utf-8"), "README lost the demo")
+        root = ET.fromstring(svg)
+        self.assertEqual(root.tag, "{http://www.w3.org/2000/svg}svg")
+        self.assertIn("@keyframes", svg)
+        self.assertNotIn("<script", svg)                 # GitHub drops scripts in README images
+        self.assertLess(len(svg.encode("utf-8")), 300 * 1024)
+        spec_ = importlib.util.spec_from_file_location("demo_render", str(demo / "render.py"))
+        render = importlib.util.module_from_spec(spec_)
+        spec_.loader.exec_module(render)
+        self.assertEqual(render.render(demo / "try.cast")[0], svg, "try.svg is stale: run docs/demo/render.py")
+        recorded = "\n".join(line for _, line in render.read_cast(demo / "try.cast")[1])
+        bindir = tempfile.mkdtemp()                      # like record.py: git and age only, no AI tool on PATH
+        try:
+            for tool in ("git", "age", "age-keygen"):
+                if shutil.which(tool):
+                    os.symlink(shutil.which(tool), os.path.join(bindir, tool))
+            out = self.run_try(path=bindir, user="me")
+        finally:
+            shutil.rmtree(bindir)
+        headings = [line for line in out.splitlines() if line[:1].isdigit() and line[1:4] == "/5 "]
+        self.assertEqual(len(headings), 5, out)
+        for line in headings + [line for line in out.splitlines() if line.startswith(("  1. ", "  2. ", "  3. "))]:
+            self.assertIn(line, recorded, "baton try's output changed; re-record docs/demo (see this test's docstring)")
 
 
 if __name__ == "__main__":

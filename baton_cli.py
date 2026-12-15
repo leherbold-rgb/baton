@@ -6328,7 +6328,7 @@ def cmd_try(args):
         if has_age:     # real setup publishes your key on the repo; `lend --pause` does just that, and lends nothing
             run(mate, ["lend", "--pause"], theirs, show=False)
 
-        step(1, "You (%s): mid-task in %s, out of usage" % (me, AGENTS[agent][0]),
+        step(1, "You (%s): mid-task in %s, and you have to leave" % (me, AGENTS[agent][0]),
              "todo-app on feature/due-dates, 2 uncommitted files; a short conversation whose last test run failed.")
         say("      You'd type /handoff and your AI writes the brief. Here the brief is ready-made:")
         agent_flag = [] if agent == "claude" else ["--agent", agent]

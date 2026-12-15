@@ -1,0 +1,447 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="875" height="518" viewBox="0 0 875 518" role="img" aria-label="Recording of baton try: a handoff to a pretend teammate and back, in a sandbox">
+<title>baton try --fast: push, inbox, pickup, hand-back, all in a throwaway sandbox</title>
+<style>
+.bg{fill:#ffffff}.bar{fill:#f6f8fa}.edge{stroke:#d0d7de}.t{fill:#1f2328}.d{fill:#656d76}.g{fill:#1a7f37}
+.y{fill:#9a6700}.b{fill:#0969da}.r{fill:#cf222e}.h{fill:#1f2328;font-weight:700}
+@media (prefers-color-scheme:dark){
+.bg{fill:#0d1117}.bar{fill:#161b22}.edge{stroke:#30363d}.t{fill:#e6edf3}.d{fill:#8b949e}.g{fill:#3fb950}
+.y{fill:#d29922}.b{fill:#58a6ff}.r{fill:#ff7b72}.h{fill:#f0f6fc}}
+
+text{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',monospace;font-size:14px;white-space:pre}
+@keyframes a0{0%,1.15%{opacity:0}1.61%,97%{opacity:1}99%,100%{opacity:0}}.a0{animation:a0 26.09s linear infinite}
+@keyframes a1{0%,9.20%{opacity:0}9.66%,97%{opacity:1}99%,100%{opacity:0}}.a1{animation:a1 26.09s linear infinite}
+@keyframes a2{0%,9.62%{opacity:0}10.08%,97%{opacity:1}99%,100%{opacity:0}}.a2{animation:a2 26.09s linear infinite}
+@keyframes a3{0%,10.04%{opacity:0}10.50%,97%{opacity:1}99%,100%{opacity:0}}.a3{animation:a3 26.09s linear infinite}
+@keyframes a4{0%,12.99%{opacity:0}13.45%,97%{opacity:1}99%,100%{opacity:0}}.a4{animation:a4 26.09s linear infinite}
+@keyframes a5{0%,13.42%{opacity:0}13.88%,97%{opacity:1}99%,100%{opacity:0}}.a5{animation:a5 26.09s linear infinite}
+@keyframes a6{0%,13.84%{opacity:0}14.30%,97%{opacity:1}99%,100%{opacity:0}}.a6{animation:a6 26.09s linear infinite}
+@keyframes a7{0%,14.26%{opacity:0}14.72%,97%{opacity:1}99%,100%{opacity:0}}.a7{animation:a7 26.09s linear infinite}
+@keyframes a8{0%,17.59%{opacity:0}18.05%,97%{opacity:1}99%,100%{opacity:0}}.a8{animation:a8 26.09s linear infinite}
+@keyframes a9{0%,18.01%{opacity:0}18.47%,97%{opacity:1}99%,100%{opacity:0}}.a9{animation:a9 26.09s linear infinite}
+@keyframes a10{0%,18.44%{opacity:0}18.90%,97%{opacity:1}99%,100%{opacity:0}}.a10{animation:a10 26.09s linear infinite}
+@keyframes a11{0%,18.86%{opacity:0}19.32%,97%{opacity:1}99%,100%{opacity:0}}.a11{animation:a11 26.09s linear infinite}
+@keyframes a12{0%,19.28%{opacity:0}19.74%,97%{opacity:1}99%,100%{opacity:0}}.a12{animation:a12 26.09s linear infinite}
+@keyframes a13{0%,19.70%{opacity:0}20.16%,97%{opacity:1}99%,100%{opacity:0}}.a13{animation:a13 26.09s linear infinite}
+@keyframes a14{0%,20.12%{opacity:0}20.58%,97%{opacity:1}99%,100%{opacity:0}}.a14{animation:a14 26.09s linear infinite}
+@keyframes a15{0%,20.54%{opacity:0}21.00%,97%{opacity:1}99%,100%{opacity:0}}.a15{animation:a15 26.09s linear infinite}
+@keyframes a16{0%,20.97%{opacity:0}21.43%,97%{opacity:1}99%,100%{opacity:0}}.a16{animation:a16 26.09s linear infinite}
+@keyframes a17{0%,21.39%{opacity:0}21.85%,97%{opacity:1}99%,100%{opacity:0}}.a17{animation:a17 26.09s linear infinite}
+@keyframes a18{0%,21.81%{opacity:0}22.27%,97%{opacity:1}99%,100%{opacity:0}}.a18{animation:a18 26.09s linear infinite}
+@keyframes a19{0%,22.23%{opacity:0}22.69%,97%{opacity:1}99%,100%{opacity:0}}.a19{animation:a19 26.09s linear infinite}
+@keyframes a20{0%,22.65%{opacity:0}23.11%,97%{opacity:1}99%,100%{opacity:0}}.a20{animation:a20 26.09s linear infinite}
+@keyframes a21{0%,28.17%{opacity:0}28.63%,97%{opacity:1}99%,100%{opacity:0}}.a21{animation:a21 26.09s linear infinite}
+@keyframes a22{0%,28.59%{opacity:0}29.05%,97%{opacity:1}99%,100%{opacity:0}}.a22{animation:a22 26.09s linear infinite}
+@keyframes a23{0%,29.01%{opacity:0}29.47%,97%{opacity:1}99%,100%{opacity:0}}.a23{animation:a23 26.09s linear infinite}
+@keyframes a24{0%,29.44%{opacity:0}29.90%,97%{opacity:1}99%,100%{opacity:0}}.a24{animation:a24 26.09s linear infinite}
+@keyframes a25{0%,29.86%{opacity:0}30.32%,97%{opacity:1}99%,100%{opacity:0}}.a25{animation:a25 26.09s linear infinite}
+@keyframes a26{0%,30.28%{opacity:0}30.74%,97%{opacity:1}99%,100%{opacity:0}}.a26{animation:a26 26.09s linear infinite}
+@keyframes a27{0%,30.70%{opacity:0}31.16%,97%{opacity:1}99%,100%{opacity:0}}.a27{animation:a27 26.09s linear infinite}
+@keyframes a28{0%,31.12%{opacity:0}31.58%,97%{opacity:1}99%,100%{opacity:0}}.a28{animation:a28 26.09s linear infinite}
+@keyframes a29{0%,35.30%{opacity:0}35.76%,97%{opacity:1}99%,100%{opacity:0}}.a29{animation:a29 26.09s linear infinite}
+@keyframes a30{0%,35.72%{opacity:0}36.18%,97%{opacity:1}99%,100%{opacity:0}}.a30{animation:a30 26.09s linear infinite}
+@keyframes a31{0%,36.14%{opacity:0}36.60%,97%{opacity:1}99%,100%{opacity:0}}.a31{animation:a31 26.09s linear infinite}
+@keyframes a32{0%,36.57%{opacity:0}37.03%,97%{opacity:1}99%,100%{opacity:0}}.a32{animation:a32 26.09s linear infinite}
+@keyframes a33{0%,36.99%{opacity:0}37.45%,97%{opacity:1}99%,100%{opacity:0}}.a33{animation:a33 26.09s linear infinite}
+@keyframes a34{0%,37.41%{opacity:0}37.87%,97%{opacity:1}99%,100%{opacity:0}}.a34{animation:a34 26.09s linear infinite}
+@keyframes a35{0%,37.83%{opacity:0}38.29%,97%{opacity:1}99%,100%{opacity:0}}.a35{animation:a35 26.09s linear infinite}
+@keyframes a36{0%,38.25%{opacity:0}38.71%,97%{opacity:1}99%,100%{opacity:0}}.a36{animation:a36 26.09s linear infinite}
+@keyframes a37{0%,38.67%{opacity:0}39.13%,97%{opacity:1}99%,100%{opacity:0}}.a37{animation:a37 26.09s linear infinite}
+@keyframes a38{0%,39.10%{opacity:0}39.56%,97%{opacity:1}99%,100%{opacity:0}}.a38{animation:a38 26.09s linear infinite}
+@keyframes a39{0%,39.52%{opacity:0}39.98%,97%{opacity:1}99%,100%{opacity:0}}.a39{animation:a39 26.09s linear infinite}
+@keyframes a40{0%,39.94%{opacity:0}40.40%,97%{opacity:1}99%,100%{opacity:0}}.a40{animation:a40 26.09s linear infinite}
+@keyframes a41{0%,40.36%{opacity:0}40.82%,97%{opacity:1}99%,100%{opacity:0}}.a41{animation:a41 26.09s linear infinite}
+@keyframes a42{0%,40.78%{opacity:0}41.24%,97%{opacity:1}99%,100%{opacity:0}}.a42{animation:a42 26.09s linear infinite}
+@keyframes a43{0%,41.20%{opacity:0}41.66%,97%{opacity:1}99%,100%{opacity:0}}.a43{animation:a43 26.09s linear infinite}
+@keyframes a44{0%,41.63%{opacity:0}42.09%,97%{opacity:1}99%,100%{opacity:0}}.a44{animation:a44 26.09s linear infinite}
+@keyframes a45{0%,42.05%{opacity:0}42.51%,97%{opacity:1}99%,100%{opacity:0}}.a45{animation:a45 26.09s linear infinite}
+@keyframes a46{0%,42.47%{opacity:0}42.93%,97%{opacity:1}99%,100%{opacity:0}}.a46{animation:a46 26.09s linear infinite}
+@keyframes a47{0%,42.89%{opacity:0}43.35%,97%{opacity:1}99%,100%{opacity:0}}.a47{animation:a47 26.09s linear infinite}
+@keyframes a48{0%,43.31%{opacity:0}43.77%,97%{opacity:1}99%,100%{opacity:0}}.a48{animation:a48 26.09s linear infinite}
+@keyframes a49{0%,43.73%{opacity:0}44.19%,97%{opacity:1}99%,100%{opacity:0}}.a49{animation:a49 26.09s linear infinite}
+@keyframes a50{0%,44.15%{opacity:0}44.61%,97%{opacity:1}99%,100%{opacity:0}}.a50{animation:a50 26.09s linear infinite}
+@keyframes a51{0%,44.58%{opacity:0}45.04%,97%{opacity:1}99%,100%{opacity:0}}.a51{animation:a51 26.09s linear infinite}
+@keyframes a52{0%,45.00%{opacity:0}45.46%,97%{opacity:1}99%,100%{opacity:0}}.a52{animation:a52 26.09s linear infinite}
+@keyframes a53{0%,45.42%{opacity:0}45.88%,97%{opacity:1}99%,100%{opacity:0}}.a53{animation:a53 26.09s linear infinite}
+@keyframes a54{0%,45.84%{opacity:0}46.30%,97%{opacity:1}99%,100%{opacity:0}}.a54{animation:a54 26.09s linear infinite}
+@keyframes a55{0%,46.26%{opacity:0}46.72%,97%{opacity:1}99%,100%{opacity:0}}.a55{animation:a55 26.09s linear infinite}
+@keyframes a56{0%,46.68%{opacity:0}47.14%,97%{opacity:1}99%,100%{opacity:0}}.a56{animation:a56 26.09s linear infinite}
+@keyframes a57{0%,47.11%{opacity:0}47.57%,97%{opacity:1}99%,100%{opacity:0}}.a57{animation:a57 26.09s linear infinite}
+@keyframes a58{0%,47.53%{opacity:0}47.99%,97%{opacity:1}99%,100%{opacity:0}}.a58{animation:a58 26.09s linear infinite}
+@keyframes a59{0%,47.95%{opacity:0}48.41%,97%{opacity:1}99%,100%{opacity:0}}.a59{animation:a59 26.09s linear infinite}
+@keyframes a60{0%,48.37%{opacity:0}48.83%,97%{opacity:1}99%,100%{opacity:0}}.a60{animation:a60 26.09s linear infinite}
+@keyframes a61{0%,58.99%{opacity:0}59.45%,97%{opacity:1}99%,100%{opacity:0}}.a61{animation:a61 26.09s linear infinite}
+@keyframes a62{0%,59.41%{opacity:0}59.87%,97%{opacity:1}99%,100%{opacity:0}}.a62{animation:a62 26.09s linear infinite}
+@keyframes a63{0%,59.83%{opacity:0}60.29%,97%{opacity:1}99%,100%{opacity:0}}.a63{animation:a63 26.09s linear infinite}
+@keyframes a64{0%,60.25%{opacity:0}60.71%,97%{opacity:1}99%,100%{opacity:0}}.a64{animation:a64 26.09s linear infinite}
+@keyframes a65{0%,60.67%{opacity:0}61.13%,97%{opacity:1}99%,100%{opacity:0}}.a65{animation:a65 26.09s linear infinite}
+@keyframes a66{0%,61.10%{opacity:0}61.56%,97%{opacity:1}99%,100%{opacity:0}}.a66{animation:a66 26.09s linear infinite}
+@keyframes a67{0%,61.52%{opacity:0}61.98%,97%{opacity:1}99%,100%{opacity:0}}.a67{animation:a67 26.09s linear infinite}
+@keyframes a68{0%,61.94%{opacity:0}62.40%,97%{opacity:1}99%,100%{opacity:0}}.a68{animation:a68 26.09s linear infinite}
+@keyframes a69{0%,62.36%{opacity:0}62.82%,97%{opacity:1}99%,100%{opacity:0}}.a69{animation:a69 26.09s linear infinite}
+@keyframes a70{0%,62.78%{opacity:0}63.24%,97%{opacity:1}99%,100%{opacity:0}}.a70{animation:a70 26.09s linear infinite}
+@keyframes a71{0%,63.20%{opacity:0}63.66%,97%{opacity:1}99%,100%{opacity:0}}.a71{animation:a71 26.09s linear infinite}
+@keyframes a72{0%,68.19%{opacity:0}68.65%,97%{opacity:1}99%,100%{opacity:0}}.a72{animation:a72 26.09s linear infinite}
+@keyframes a73{0%,68.61%{opacity:0}69.07%,97%{opacity:1}99%,100%{opacity:0}}.a73{animation:a73 26.09s linear infinite}
+@keyframes a74{0%,69.03%{opacity:0}69.49%,97%{opacity:1}99%,100%{opacity:0}}.a74{animation:a74 26.09s linear infinite}
+@keyframes a75{0%,69.45%{opacity:0}69.91%,97%{opacity:1}99%,100%{opacity:0}}.a75{animation:a75 26.09s linear infinite}
+@keyframes a76{0%,69.87%{opacity:0}70.33%,97%{opacity:1}99%,100%{opacity:0}}.a76{animation:a76 26.09s linear infinite}
+@keyframes a77{0%,70.30%{opacity:0}70.76%,97%{opacity:1}99%,100%{opacity:0}}.a77{animation:a77 26.09s linear infinite}
+@keyframes a78{0%,70.72%{opacity:0}71.18%,97%{opacity:1}99%,100%{opacity:0}}.a78{animation:a78 26.09s linear infinite}
+@keyframes a79{0%,71.14%{opacity:0}71.60%,97%{opacity:1}99%,100%{opacity:0}}.a79{animation:a79 26.09s linear infinite}
+@keyframes a80{0%,71.56%{opacity:0}72.02%,97%{opacity:1}99%,100%{opacity:0}}.a80{animation:a80 26.09s linear infinite}
+@keyframes a81{0%,71.98%{opacity:0}72.44%,97%{opacity:1}99%,100%{opacity:0}}.a81{animation:a81 26.09s linear infinite}
+@keyframes a82{0%,72.40%{opacity:0}72.86%,97%{opacity:1}99%,100%{opacity:0}}.a82{animation:a82 26.09s linear infinite}
+@keyframes a83{0%,72.82%{opacity:0}73.28%,97%{opacity:1}99%,100%{opacity:0}}.a83{animation:a83 26.09s linear infinite}
+@keyframes a84{0%,73.25%{opacity:0}73.71%,97%{opacity:1}99%,100%{opacity:0}}.a84{animation:a84 26.09s linear infinite}
+@keyframes a85{0%,73.67%{opacity:0}74.13%,97%{opacity:1}99%,100%{opacity:0}}.a85{animation:a85 26.09s linear infinite}
+@keyframes a86{0%,74.09%{opacity:0}74.55%,97%{opacity:1}99%,100%{opacity:0}}.a86{animation:a86 26.09s linear infinite}
+@keyframes a87{0%,74.51%{opacity:0}74.97%,97%{opacity:1}99%,100%{opacity:0}}.a87{animation:a87 26.09s linear infinite}
+@keyframes a88{0%,74.93%{opacity:0}75.39%,97%{opacity:1}99%,100%{opacity:0}}.a88{animation:a88 26.09s linear infinite}
+@keyframes a89{0%,75.35%{opacity:0}75.81%,97%{opacity:1}99%,100%{opacity:0}}.a89{animation:a89 26.09s linear infinite}
+@keyframes a90{0%,75.78%{opacity:0}76.24%,97%{opacity:1}99%,100%{opacity:0}}.a90{animation:a90 26.09s linear infinite}
+@keyframes a91{0%,76.20%{opacity:0}76.66%,97%{opacity:1}99%,100%{opacity:0}}.a91{animation:a91 26.09s linear infinite}
+@keyframes a92{0%,76.62%{opacity:0}77.08%,97%{opacity:1}99%,100%{opacity:0}}.a92{animation:a92 26.09s linear infinite}
+@keyframes a93{0%,77.04%{opacity:0}77.50%,97%{opacity:1}99%,100%{opacity:0}}.a93{animation:a93 26.09s linear infinite}
+@keyframes a94{0%,77.46%{opacity:0}77.92%,97%{opacity:1}99%,100%{opacity:0}}.a94{animation:a94 26.09s linear infinite}
+@keyframes a95{0%,77.88%{opacity:0}78.34%,97%{opacity:1}99%,100%{opacity:0}}.a95{animation:a95 26.09s linear infinite}
+@keyframes a96{0%,78.31%{opacity:0}78.77%,97%{opacity:1}99%,100%{opacity:0}}.a96{animation:a96 26.09s linear infinite}
+@keyframes a97{0%,78.73%{opacity:0}79.19%,97%{opacity:1}99%,100%{opacity:0}}.a97{animation:a97 26.09s linear infinite}
+@keyframes a98{0%,79.15%{opacity:0}79.61%,97%{opacity:1}99%,100%{opacity:0}}.a98{animation:a98 26.09s linear infinite}
+@keyframes a99{0%,79.57%{opacity:0}80.03%,97%{opacity:1}99%,100%{opacity:0}}.a99{animation:a99 26.09s linear infinite}
+@keyframes a100{0%,79.99%{opacity:0}80.45%,97%{opacity:1}99%,100%{opacity:0}}.a100{animation:a100 26.09s linear infinite}
+@keyframes a101{0%,80.41%{opacity:0}80.87%,97%{opacity:1}99%,100%{opacity:0}}.a101{animation:a101 26.09s linear infinite}
+@keyframes a102{0%,80.84%{opacity:0}81.30%,97%{opacity:1}99%,100%{opacity:0}}.a102{animation:a102 26.09s linear infinite}
+@keyframes scroll{0%{transform:translateY(0)}22.65%{transform:translateY(-0px)}23.04%{transform:translateY(-19px)}28.17%{transform:translateY(-19px)}28.56%{transform:translateY(-38px)}28.59%{transform:translateY(-38px)}28.98%{transform:translateY(-57px)}29.01%{transform:translateY(-57px)}29.40%{transform:translateY(-76px)}29.01%{transform:translateY(-76px)}29.40%{transform:translateY(-95px)}29.44%{transform:translateY(-95px)}29.82%{transform:translateY(-114px)}29.86%{transform:translateY(-114px)}30.24%{transform:translateY(-133px)}30.28%{transform:translateY(-133px)}30.66%{transform:translateY(-152px)}30.70%{transform:translateY(-152px)}31.08%{transform:translateY(-171px)}31.12%{transform:translateY(-171px)}31.51%{transform:translateY(-190px)}35.30%{transform:translateY(-190px)}35.68%{transform:translateY(-209px)}35.72%{transform:translateY(-209px)}36.11%{transform:translateY(-228px)}36.14%{transform:translateY(-228px)}36.53%{transform:translateY(-247px)}36.57%{transform:translateY(-247px)}36.95%{transform:translateY(-266px)}36.99%{transform:translateY(-266px)}37.37%{transform:translateY(-285px)}37.41%{transform:translateY(-285px)}37.79%{transform:translateY(-304px)}37.83%{transform:translateY(-304px)}38.21%{transform:translateY(-323px)}38.25%{transform:translateY(-323px)}38.64%{transform:translateY(-342px)}38.67%{transform:translateY(-342px)}39.06%{transform:translateY(-361px)}39.10%{transform:translateY(-361px)}39.48%{transform:translateY(-380px)}39.52%{transform:translateY(-380px)}39.90%{transform:translateY(-399px)}39.94%{transform:translateY(-399px)}40.32%{transform:translateY(-418px)}40.36%{transform:translateY(-418px)}40.74%{transform:translateY(-437px)}40.78%{transform:translateY(-437px)}41.17%{transform:translateY(-456px)}41.20%{transform:translateY(-456px)}41.59%{transform:translateY(-475px)}41.20%{transform:translateY(-475px)}41.59%{transform:translateY(-494px)}41.63%{transform:translateY(-494px)}42.01%{transform:translateY(-513px)}42.05%{transform:translateY(-513px)}42.43%{transform:translateY(-532px)}42.47%{transform:translateY(-532px)}42.85%{transform:translateY(-551px)}42.89%{transform:translateY(-551px)}43.27%{transform:translateY(-570px)}43.31%{transform:translateY(-570px)}43.69%{transform:translateY(-589px)}43.73%{transform:translateY(-589px)}44.12%{transform:translateY(-608px)}44.15%{transform:translateY(-608px)}44.54%{transform:translateY(-627px)}44.58%{transform:translateY(-627px)}44.96%{transform:translateY(-646px)}45.00%{transform:translateY(-646px)}45.38%{transform:translateY(-665px)}45.42%{transform:translateY(-665px)}45.80%{transform:translateY(-684px)}45.84%{transform:translateY(-684px)}46.22%{transform:translateY(-703px)}45.84%{transform:translateY(-703px)}46.22%{transform:translateY(-722px)}46.26%{transform:translateY(-722px)}46.65%{transform:translateY(-741px)}46.68%{transform:translateY(-741px)}47.07%{transform:translateY(-760px)}46.68%{transform:translateY(-760px)}47.07%{transform:translateY(-779px)}47.11%{transform:translateY(-779px)}47.49%{transform:translateY(-798px)}47.53%{transform:translateY(-798px)}47.91%{transform:translateY(-817px)}47.95%{transform:translateY(-817px)}48.33%{transform:translateY(-836px)}48.37%{transform:translateY(-836px)}48.75%{transform:translateY(-855px)}58.99%{transform:translateY(-855px)}59.37%{transform:translateY(-874px)}59.41%{transform:translateY(-874px)}59.79%{transform:translateY(-893px)}59.83%{transform:translateY(-893px)}60.21%{transform:translateY(-912px)}60.25%{transform:translateY(-912px)}60.64%{transform:translateY(-931px)}60.67%{transform:translateY(-931px)}61.06%{transform:translateY(-950px)}61.10%{transform:translateY(-950px)}61.48%{transform:translateY(-969px)}61.52%{transform:translateY(-969px)}61.90%{transform:translateY(-988px)}61.94%{transform:translateY(-988px)}62.32%{transform:translateY(-1007px)}62.36%{transform:translateY(-1007px)}62.74%{transform:translateY(-1026px)}62.78%{transform:translateY(-1026px)}63.17%{transform:translateY(-1045px)}63.20%{transform:translateY(-1045px)}63.59%{transform:translateY(-1064px)}68.19%{transform:translateY(-1064px)}68.57%{transform:translateY(-1083px)}68.61%{transform:translateY(-1083px)}68.99%{transform:translateY(-1102px)}69.03%{transform:translateY(-1102px)}69.41%{transform:translateY(-1121px)}69.45%{transform:translateY(-1121px)}69.84%{transform:translateY(-1140px)}69.87%{transform:translateY(-1140px)}70.26%{transform:translateY(-1159px)}70.30%{transform:translateY(-1159px)}70.68%{transform:translateY(-1178px)}70.72%{transform:translateY(-1178px)}71.10%{transform:translateY(-1197px)}71.14%{transform:translateY(-1197px)}71.52%{transform:translateY(-1216px)}71.56%{transform:translateY(-1216px)}71.94%{transform:translateY(-1235px)}71.98%{transform:translateY(-1235px)}72.36%{transform:translateY(-1254px)}72.40%{transform:translateY(-1254px)}72.79%{transform:translateY(-1273px)}72.82%{transform:translateY(-1273px)}73.21%{transform:translateY(-1292px)}73.25%{transform:translateY(-1292px)}73.63%{transform:translateY(-1311px)}73.67%{transform:translateY(-1311px)}74.05%{transform:translateY(-1330px)}74.09%{transform:translateY(-1330px)}74.47%{transform:translateY(-1349px)}74.51%{transform:translateY(-1349px)}74.89%{transform:translateY(-1368px)}74.93%{transform:translateY(-1368px)}75.32%{transform:translateY(-1387px)}75.35%{transform:translateY(-1387px)}75.74%{transform:translateY(-1406px)}75.78%{transform:translateY(-1406px)}76.16%{transform:translateY(-1425px)}75.78%{transform:translateY(-1425px)}76.16%{transform:translateY(-1444px)}76.20%{transform:translateY(-1444px)}76.58%{transform:translateY(-1463px)}76.62%{transform:translateY(-1463px)}77.00%{transform:translateY(-1482px)}77.04%{transform:translateY(-1482px)}77.42%{transform:translateY(-1501px)}77.04%{transform:translateY(-1501px)}77.42%{transform:translateY(-1520px)}77.46%{transform:translateY(-1520px)}77.85%{transform:translateY(-1539px)}77.46%{transform:translateY(-1539px)}77.85%{transform:translateY(-1558px)}77.88%{transform:translateY(-1558px)}78.27%{transform:translateY(-1577px)}78.31%{transform:translateY(-1577px)}78.69%{transform:translateY(-1596px)}78.73%{transform:translateY(-1596px)}79.11%{transform:translateY(-1615px)}79.15%{transform:translateY(-1615px)}79.53%{transform:translateY(-1634px)}79.57%{transform:translateY(-1634px)}79.95%{transform:translateY(-1653px)}79.57%{transform:translateY(-1653px)}79.95%{transform:translateY(-1672px)}79.99%{transform:translateY(-1672px)}80.38%{transform:translateY(-1691px)}79.99%{transform:translateY(-1691px)}80.38%{transform:translateY(-1710px)}80.41%{transform:translateY(-1710px)}80.80%{transform:translateY(-1729px)}80.84%{transform:translateY(-1729px)}81.22%{transform:translateY(-1748px)}99%{transform:translateY(-1748px)}100%{transform:translateY(0)}}.scroll{animation:scroll 26.09s linear infinite}
+@keyframes type{0%,1.53%{transform:translateX(0)}6.90%,100%{transform:translateX(134.9px)}}.type{animation:type 26.09s steps(16,end) infinite;animation-timing-function:linear}
+@keyframes type1{0%,6.90%{opacity:1}6.94%,100%{opacity:0}}.type1{animation:type1 26.09s linear infinite}</style>
+<rect class="bg edge" x="0.5" y="0.5" width="874" height="517" rx="8"/>
+<path class="bar" d="M8.5 0.5h858q8 0 8 8v26h-874v-26q0-8 8-8z"/>
+<path class="edge" d="M0.5 34.5h874"/>
+<circle cx="20" cy="17" r="6" fill="#ff5f57"/><circle cx="40" cy="17" r="6" fill="#febc2e"/><circle cx="60" cy="17" r="6" fill="#28c840"/>
+<text class="d" x="437" y="21" text-anchor="middle" style="font-size:12px">baton try --fast   (a real run, 5 seconds, slowed down to read)</text>
+<svg x="16" y="44" width="843" height="462"><g class="scroll">
+<g class="a0">
+<text x="0" y="16"><tspan class="d">$ </tspan><tspan class="h">baton try --fast</tspan></text>
+</g>
+<g class="a1">
+<text x="0" y="35"><tspan class="h">baton try ▸</tspan><tspan class="t"> a whole handoff on this computer, with a pretend teammate (sam), in Claude Code</tspan></text>
+</g>
+<g class="a2">
+<text x="0" y="54"><tspan class="t">  sandbox  /private/tmp/bd-ou7_9e7q/t/baton-try-zek0z7tb  (shown as …; deleted at the end)</tspan></text>
+</g>
+<g class="a3">
+<text x="0" y="73"><tspan class="t">  safe     two pretend machines in there; your repos, ~/.baton, keys and Claude Code history aren't </tspan></text>
+<text x="0" y="92"><tspan class="t">    </tspan><tspan class="t">touched; no network</tspan></text>
+</g>
+<g class="a4">
+<text x="0" y="111"></text>
+</g>
+<g class="a5">
+<text x="0" y="130"><tspan class="b">1/5</tspan><tspan class="t">  </tspan><tspan class="h">You (you): mid-task in Claude Code, and you have to leave</tspan></text>
+</g>
+<g class="a6">
+<text x="0" y="149"><tspan class="t">      todo-app on feature/due-dates, 2 uncommitted files; a short conversation whose last test run </tspan></text>
+<text x="0" y="168"><tspan class="t">        </tspan><tspan class="t">failed.</tspan></text>
+</g>
+<g class="a7">
+<text x="0" y="187"><tspan class="d">      You'd type /handoff and your AI writes the brief. Here the brief is ready-made:</tspan></text>
+</g>
+<g class="a8">
+<text x="0" y="206"><tspan class="t">      </tspan><tspan class="d">$ </tspan><tspan class="h">baton push --brief …/brief.md</tspan></text>
+</g>
+<g class="a9">
+<text x="0" y="225"><tspan class="t">      </tspan><tspan class="h">baton ▸</tspan><tspan class="t"> handed off to sam</tspan></text>
+</g>
+<g class="a10">
+<text x="0" y="244"><tspan class="t">        </tspan><tspan class="g">✓</tspan><tspan class="t"> conversation a189a2d1 "Due dates for todos" · 4 messages · 1 secret(s) redacted · sent 2.0 </tspan></text>
+<text x="0" y="263"><tspan class="t">          </tspan><tspan class="t">KB</tspan></text>
+</g>
+<g class="a11">
+<text x="0" y="282"><tspan class="t">        </tspan><tspan class="g">✓</tspan><tspan class="t"> encrypted    only you and sam can read the conversation (post-quantum)</tspan></text>
+</g>
+<g class="a12">
+<text x="0" y="301"><tspan class="t">        </tspan><tspan class="g">✓</tspan><tspan class="t"> redacted     anthropic key ×1</tspan></text>
+</g>
+<g class="a13">
+<text x="0" y="320"><tspan class="t">        </tspan><tspan class="g">✓</tspan><tspan class="t"> code         feature/due-dates @ 59406bda + 2 uncommitted file(s) → origin/baton/you</tspan></text>
+</g>
+<g class="a14">
+<text x="0" y="339"><tspan class="t">        </tspan><tspan class="g">✓</tspan><tspan class="t"> verified     both refs are on origin</tspan></text>
+</g>
+<g class="a15">
+<text x="0" y="358"><tspan class="t">        </tspan><tspan class="g">✓</tspan><tspan class="t"> backup       …/you/.baton/backups/todo-app-72f420/20261214-211739-676-manual-a189a2d1</tspan></text>
+</g>
+<g class="a16">
+<text x="0" y="377"><tspan class="t">        </tspan><tspan class="b">→</tspan><tspan class="t"> next         sam runs:  baton pull --from you</tspan></text>
+</g>
+<g class="a17">
+<text x="0" y="396"><tspan class="t">      </tspan><tspan class="g">checked</tspan><tspan class="t">  the shared repo holds session.jsonl.pq.age; "staging password is otter-purple-42" is </tspan></text>
+<text x="0" y="415"><tspan class="t">        </tspan><tspan class="t">nowhere in it</tspan></text>
+</g>
+<g class="a18">
+<text x="0" y="434"></text>
+</g>
+<g class="a19">
+<text x="0" y="453"><tspan class="b">2/5</tspan><tspan class="t">  </tspan><tspan class="h">Sam, on their machine: what's waiting?</tspan></text>
+</g>
+<g class="a20">
+<text x="0" y="472"><tspan class="d">      (a separate HOME and ~/.baton: a second computer as far as baton can tell)</tspan></text>
+</g>
+<g class="a21">
+<text x="0" y="491"><tspan class="t">      </tspan><tspan class="d">$ </tspan><tspan class="h">baton inbox</tspan></text>
+</g>
+<g class="a22">
+<text x="0" y="510"><tspan class="t">      </tspan><tspan class="h">baton ▸</tspan><tspan class="t"> inbox</tspan></text>
+</g>
+<g class="a23">
+<text x="0" y="529"><tspan class="t">         1  todo-app  you           waiting for you  1s ago    Due dates for todos, plus an </tspan></text>
+<text x="0" y="548"><tspan class="t">           </tspan><tspan class="t">overdue() helper.</tspan></text>
+</g>
+<g class="a24">
+<text x="0" y="567"></text>
+</g>
+<g class="a25">
+<text x="0" y="586"><tspan class="t">        baton inbox pick &lt;number&gt;  (pulls it, or follows it if it's still running)</tspan></text>
+</g>
+<g class="a26">
+<text x="0" y="605"></text>
+</g>
+<g class="a27">
+<text x="0" y="624"><tspan class="b">3/5</tspan><tspan class="t">  </tspan><tspan class="h">Sam picks it up</tspan></text>
+</g>
+<g class="a28">
+<text x="0" y="643"><tspan class="d">      they'd type /pickup; same thing:</tspan></text>
+</g>
+<g class="a29">
+<text x="0" y="662"><tspan class="t">      </tspan><tspan class="d">$ </tspan><tspan class="h">baton pull</tspan></text>
+</g>
+<g class="a30">
+<text x="0" y="681"><tspan class="t">      </tspan><tspan class="h">baton ▸</tspan><tspan class="t"> took over from you</tspan></text>
+</g>
+<g class="a31">
+<text x="0" y="700"><tspan class="t">        from     you, 1s ago (manual)</tspan></text>
+</g>
+<g class="a32">
+<text x="0" y="719"><tspan class="t">        session  a189a2d1  "Due dates for todos"  (4 messages)</tspan></text>
+</g>
+<g class="a33">
+<text x="0" y="738"><tspan class="t">        code     feature/due-dates @ 59406bda + 2 uncommitted file(s)</tspan></text>
+</g>
+<g class="a34">
+<text x="0" y="757"></text>
+</g>
+<g class="a35">
+<text x="0" y="776"><tspan class="d">        ── handoff brief ────────────────────────────────────────</tspan></text>
+</g>
+<g class="a36">
+<text x="0" y="795"><tspan class="h">        ## Goal</tspan></text>
+</g>
+<g class="a37">
+<text x="0" y="814"><tspan class="t">        Due dates for todos, plus an overdue() helper.</tspan></text>
+</g>
+<g class="a38">
+<text x="0" y="833"></text>
+</g>
+<g class="a39">
+<text x="0" y="852"><tspan class="h">        ## Done</tspan></text>
+</g>
+<g class="a40">
+<text x="0" y="871"><tspan class="t">        add() takes due=; overdue() is in todo.py; test_todo.py covers it.</tspan></text>
+</g>
+<g class="a41">
+<text x="0" y="890"></text>
+</g>
+<g class="a42">
+<text x="0" y="909"><tspan class="h">        ## Next</tspan></text>
+</g>
+<g class="a43">
+<text x="0" y="928"><tspan class="t">        overdue() still lists todos that are done: test_overdue_skips_done fails. Filter out done </tspan></text>
+<text x="0" y="947"><tspan class="t">          </tspan><tspan class="t">ones.</tspan></text>
+</g>
+<g class="a44">
+<text x="0" y="966"></text>
+</g>
+<g class="a45">
+<text x="0" y="985"><tspan class="t">        </tspan><tspan class="g">✓</tspan><tspan class="t"> code         feature/due-dates @ 59406bda + 2 uncommitted file(s), restored unstaged</tspan></text>
+</g>
+<g class="a46">
+<text x="0" y="1004"><tspan class="t">        </tspan><tspan class="g">✓</tspan><tspan class="t"> your work    nothing uncommitted, nothing to put aside</tspan></text>
+</g>
+<g class="a47">
+<text x="0" y="1023"><tspan class="t">        </tspan><tspan class="g">✓</tspan><tspan class="t"> conversation imported with paths rewritten for this machine</tspan></text>
+</g>
+<g class="a48">
+<text x="0" y="1042"><tspan class="t">        </tspan><tspan class="y">!</tspan><tspan class="t"> checked      Last test run in the conversation: python3 -m pytest -q - failed</tspan></text>
+</g>
+<g class="a49">
+<text x="0" y="1061"><tspan class="t">        </tspan><tspan class="g">✓</tspan><tspan class="t"> checked      Every changed file is mentioned in the brief.</tspan></text>
+</g>
+<g class="a50">
+<text x="0" y="1080"><tspan class="t">        </tspan><tspan class="b">↺</tspan><tspan class="t"> undo         baton undo  (puts everything back the way it was before this pull)</tspan></text>
+</g>
+<g class="a51">
+<text x="0" y="1099"><tspan class="t">        </tspan><tspan class="b">→</tspan><tspan class="t"> resume       cd …/sam/src/todo-app &amp;&amp; claude --resume a189a2d1-4241-4297-8b65-892793a7a4f0</tspan></text>
+</g>
+<g class="a52">
+<text x="0" y="1118"><tspan class="d">                        (VS Code: open the folder, then pick it from Claude's past conversations)</tspan></text>
+</g>
+<g class="a53">
+<text x="0" y="1137"><tspan class="t">        </tspan><tspan class="b">→</tspan><tspan class="t"> hand back    /handoff in Claude, or baton push: it goes back to you</tspan></text>
+</g>
+<g class="a54">
+<text x="0" y="1156"><tspan class="t">        </tspan><tspan class="b">→</tspan><tspan class="t"> prove it     baton verify  (re-runs `python3 -m pytest -q` here and tells you the result; </tspan></text>
+<text x="0" y="1175"><tspan class="t">          </tspan><tspan class="t">asks first)</tspan></text>
+</g>
+<g class="a55">
+<text x="0" y="1194"><tspan class="t">      </tspan><tspan class="g">checked</tspan><tspan class="t">  sam's todo.py has your uncommitted overdue(); test_todo.py came along</tspan></text>
+</g>
+<g class="a56">
+<text x="0" y="1213"><tspan class="t">      </tspan><tspan class="g">checked</tspan><tspan class="t">  their Claude Code has your conversation (it starts "Add due dates to the todos, </tspan></text>
+<text x="0" y="1232"><tspan class="t">        </tspan><tspan class="t">an…"), with their paths: yes</tspan></text>
+</g>
+<g class="a57">
+<text x="0" y="1251"><tspan class="t">      </tspan><tspan class="g">checked</tspan><tspan class="t">  the fake API key in it arrived as: [redacted]</tspan></text>
+</g>
+<g class="a58">
+<text x="0" y="1270"></text>
+</g>
+<g class="a59">
+<text x="0" y="1289"><tspan class="b">4/5</tspan><tspan class="t">  </tspan><tspan class="h">Sam finishes it and hands it back</tspan></text>
+</g>
+<g class="a60">
+<text x="0" y="1308"><tspan class="d">      (pretend: their AI fixes overdue() and runs the test; we write that edit and those messages)</tspan></text>
+</g>
+<g class="a61">
+<text x="0" y="1327"><tspan class="t">      </tspan><tspan class="d">$ </tspan><tspan class="h">baton push --note fixed overdue() in todo.py; test_todo.py passes</tspan></text>
+</g>
+<g class="a62">
+<text x="0" y="1346"><tspan class="t">      </tspan><tspan class="h">baton ▸</tspan><tspan class="t"> handed off to you</tspan></text>
+</g>
+<g class="a63">
+<text x="0" y="1365"><tspan class="t">        </tspan><tspan class="g">✓</tspan><tspan class="t"> conversation a189a2d1 "Due dates for todos" · 8 messages · sent 3.7 KB</tspan></text>
+</g>
+<g class="a64">
+<text x="0" y="1384"><tspan class="t">        </tspan><tspan class="g">✓</tspan><tspan class="t"> encrypted    only sam and you can read the conversation (post-quantum)</tspan></text>
+</g>
+<g class="a65">
+<text x="0" y="1403"><tspan class="t">        </tspan><tspan class="g">✓</tspan><tspan class="t"> code         feature/due-dates @ 59406bda + 2 uncommitted file(s) → origin/baton/sam</tspan></text>
+</g>
+<g class="a66">
+<text x="0" y="1422"><tspan class="t">        </tspan><tspan class="g">✓</tspan><tspan class="t"> verified     both refs are on origin</tspan></text>
+</g>
+<g class="a67">
+<text x="0" y="1441"><tspan class="t">        </tspan><tspan class="g">✓</tspan><tspan class="t"> backup       …/sam/.baton/backups/todo-app-8f6fa5/20261214-211741-635-manual-a189a2d1</tspan></text>
+</g>
+<g class="a68">
+<text x="0" y="1460"><tspan class="t">        </tspan><tspan class="b">→</tspan><tspan class="t"> next         you runs:  baton pull --from sam</tspan></text>
+</g>
+<g class="a69">
+<text x="0" y="1479"></text>
+</g>
+<g class="a70">
+<text x="0" y="1498"><tspan class="b">5/5</tspan><tspan class="t">  </tspan><tspan class="h">You get it back</tspan></text>
+</g>
+<g class="a71">
+<text x="0" y="1517"><tspan class="d">      (/pickup, or baton pull)</tspan></text>
+</g>
+<g class="a72">
+<text x="0" y="1536"><tspan class="t">      </tspan><tspan class="d">$ </tspan><tspan class="h">baton pull</tspan></text>
+</g>
+<g class="a73">
+<text x="0" y="1555"><tspan class="t">      </tspan><tspan class="h">baton ▸</tspan><tspan class="t"> heads-up: 1 of your uncommitted file(s) are also changed in sam's handoff:</tspan></text>
+</g>
+<g class="a74">
+<text x="0" y="1574"><tspan class="t">          test_todo.py</tspan></text>
+</g>
+<g class="a75">
+<text x="0" y="1593"><tspan class="t">        Your versions go into a stash (git stash list), so nothing is lost.</tspan></text>
+</g>
+<g class="a76">
+<text x="0" y="1612"><tspan class="t">      </tspan><tspan class="h">baton ▸</tspan><tspan class="t"> took over from sam</tspan></text>
+</g>
+<g class="a77">
+<text x="0" y="1631"><tspan class="t">        from     sam, 1s ago (manual)</tspan></text>
+</g>
+<g class="a78">
+<text x="0" y="1650"><tspan class="t">        session  a189a2d1  "Due dates for todos"  (8 messages)</tspan></text>
+</g>
+<g class="a79">
+<text x="0" y="1669"><tspan class="t">        code     feature/due-dates @ 59406bda + 2 uncommitted file(s)</tspan></text>
+</g>
+<g class="a80">
+<text x="0" y="1688"></text>
+</g>
+<g class="a81">
+<text x="0" y="1707"><tspan class="d">        ── handoff brief ────────────────────────────────────────</tspan></text>
+</g>
+<g class="a82">
+<text x="0" y="1726"><tspan class="t">        **Note from sam:** fixed overdue() in todo.py; test_todo.py passes</tspan></text>
+</g>
+<g class="a83">
+<text x="0" y="1745"></text>
+</g>
+<g class="a84">
+<text x="0" y="1764"><tspan class="t">        </tspan><tspan class="g">✓</tspan><tspan class="t"> code         feature/due-dates @ 59406bda + 2 uncommitted file(s), restored unstaged</tspan></text>
+</g>
+<g class="a85">
+<text x="0" y="1783"><tspan class="t">        </tspan><tspan class="g">✓</tspan><tspan class="t"> your work    your uncommitted changes were stashed (git stash list)</tspan></text>
+</g>
+<g class="a86">
+<text x="0" y="1802"><tspan class="t">        </tspan><tspan class="g">✓</tspan><tspan class="t"> conversation imported with paths rewritten for this machine</tspan></text>
+</g>
+<g class="a87">
+<text x="0" y="1821"><tspan class="t">        </tspan><tspan class="g">✓</tspan><tspan class="t"> checked      Last test run in the conversation: python3 -m pytest -q - passed</tspan></text>
+</g>
+<g class="a88">
+<text x="0" y="1840"><tspan class="t">        </tspan><tspan class="g">✓</tspan><tspan class="t"> checked      Every changed file is mentioned in the brief.</tspan></text>
+</g>
+<g class="a89">
+<text x="0" y="1859"><tspan class="t">        </tspan><tspan class="b">↺</tspan><tspan class="t"> undo         baton undo  (puts everything back the way it was before this pull)</tspan></text>
+</g>
+<g class="a90">
+<text x="0" y="1878"><tspan class="t">        </tspan><tspan class="b">→</tspan><tspan class="t"> resume       cd …/you/code/todo-app &amp;&amp; claude --resume </tspan></text>
+<text x="0" y="1897"><tspan class="t">          </tspan><tspan class="t">a189a2d1-4241-4297-8b65-892793a7a4f0</tspan></text>
+</g>
+<g class="a91">
+<text x="0" y="1916"><tspan class="d">                        (VS Code: open the folder, then pick it from Claude's past conversations)</tspan></text>
+</g>
+<g class="a92">
+<text x="0" y="1935"><tspan class="t">        </tspan><tspan class="b">→</tspan><tspan class="t"> hand back    /handoff in Claude, or baton push: it goes back to sam</tspan></text>
+</g>
+<g class="a93">
+<text x="0" y="1954"><tspan class="t">        </tspan><tspan class="b">→</tspan><tspan class="t"> prove it     baton verify  (re-runs `python3 -m pytest -q` here and tells sam the result; </tspan></text>
+<text x="0" y="1973"><tspan class="t">          </tspan><tspan class="t">asks first)</tspan></text>
+</g>
+<g class="a94">
+<text x="0" y="1992"><tspan class="t">      </tspan><tspan class="g">checked</tspan><tspan class="t">  your todo.py has sam's fix: yes; your conversation now ends with: "Fixed and tested. </tspan></text>
+<text x="0" y="2011"><tspan class="t">        </tspan><tspan class="t">Handing it back."</tspan></text>
+</g>
+<g class="a95">
+<text x="0" y="2030"></text>
+</g>
+<g class="a96">
+<text x="0" y="2049"><tspan class="h">baton try ▸</tspan><tspan class="t"> done in 4s: pushed encrypted, picked up, handed back. Sandbox deleted.</tspan></text>
+</g>
+<g class="a97">
+<text x="0" y="2068"></text>
+</g>
+<g class="a98">
+<text x="0" y="2087"><tspan class="t">Now for real (a private repo you both can push to):</tspan></text>
+</g>
+<g class="a99">
+<text x="0" y="2106"><tspan class="t">  0. install:             pipx install git+https://github.com/leherbold-rgb/baton   (Claude Code </tspan></text>
+<text x="0" y="2125"><tspan class="t">    </tspan><tspan class="t">plugin: see the README)</tspan></text>
+</g>
+<g class="a100">
+<text x="0" y="2144"><tspan class="t">  1. you, in that repo:   baton setup --partner &lt;their name&gt;   (prints the one line your teammate </tspan></text>
+<text x="0" y="2163"><tspan class="t">    </tspan><tspan class="t">runs)</tspan></text>
+</g>
+<g class="a101">
+<text x="0" y="2182"><tspan class="t">  2. you, when you stop:  /handoff in Claude Code   (or: baton push)</tspan></text>
+</g>
+<g class="a102">
+<text x="0" y="2201"><tspan class="t">  3. your teammate:       /pickup   (or: baton pull)</tspan></text>
+</g>
+</g>
+<g class="type1"><rect class="bg type" x="16.9" y="2" width="143.3" height="19"/></g>
+</svg></svg>
