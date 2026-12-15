@@ -12,6 +12,10 @@
   - **`baton log [FILE]`** lists past handoffs in this repo, one per line (`--json` too).
   - Pushes and pulls keep each handoff they see under `refs/baton-log/` in baton's side store (at most 500),
     so the record survives the sender's next handoff.
+- **The README opens with what baton does, for whom, the one command to try it, and a recording of
+  `baton try --fast`** (an animated SVG, light and dark). It's real output, slowed down to read:
+  `docs/demo/record.py` records a run in a throwaway HOME, `docs/demo/render.py` (stdlib only) turns it
+  into the SVG, and a unit test fails when `baton try`'s output drifts from the recording.
 - **Install baton from inside your AI tool.** Each tool's own extension system can now install baton straight from
   this repo:
   - **Claude Code:** the plugin now brings the `baton` command (its `bin/` folder is on Claude's PATH), so
