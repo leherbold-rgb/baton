@@ -1,6 +1,29 @@
 # baton
 
-**Hand your AI coding work to a teammate, or to their AI, and get it back. Nothing gets lost.**
+**Hand an AI coding session to a teammate, or to their AI, and get it back: the same conversation and
+your uncommitted code, on their machine, in Claude Code, Codex or Gemini CLI.**
+
+For people who code with an AI assistant and share a private Git repo with someone. When you have to
+leave mid-task, your teammate continues where you stopped instead of starting over.
+Everything travels through your own repo (there is no baton server), and the conversation is
+end-to-end encrypted when [age](https://age-encryption.org) is installed.
+
+**Try the whole handoff alone, in about a minute.** A pretend teammate, a throwaway folder, no setup,
+no network, nothing of yours read or changed:
+
+```
+uvx --from git+https://github.com/leherbold-rgb/baton baton try
+```
+
+(Needs [uv](https://docs.astral.sh/uv/); nothing gets installed. Or `pipx install git+https://github.com/leherbold-rgb/baton`, then `baton try`.)
+
+![baton try: you hand off to a pretend teammate, they see it in their inbox, pick up your code and conversation, and hand it back](docs/demo/try.svg)
+
+<sub>A real run of `baton try --fast`, slowed down to read: you push (with the brief and the encryption
+receipt), sam sees it in their inbox and picks it up, then hands it back. The run itself takes about
+4 seconds. Recorded and rendered by the scripts in [docs/demo](docs/demo).</sub>
+
+## What it does
 
 You're deep in a session with Claude Code, Codex or Gemini CLI, and you run out of usage or have to
 leave. With baton, your teammate continues the **same conversation** with your **uncommitted code**
@@ -14,19 +37,6 @@ you ──/handoff──▶ teammate (same conversation + code)  ──▶ back 
 
 > **Needs a private Git repo you both can push to.** Handoffs carry your conversation and your
 > uncommitted code. baton refuses to use a public repo, or a host it can't confirm is private.
-
-## Try it alone first (a minute, nothing to set up)
-
-```
-uvx --from git+https://github.com/leherbold-rgb/baton baton try
-```
-
-(Nothing gets installed. Or `pipx install git+https://github.com/leherbold-rgb/baton`, then `baton try`.)
-
-You can't try a two-person tool by yourself, so `baton try` brings a pretend teammate. It runs the real
-handoff on your machine in a throwaway folder: you push (with the brief and the encryption receipt), they
-see it in their inbox and pick it up (your uncommitted code, the same conversation), then hand it back.
-No GitHub, no network, nothing of yours is read or changed, and the folder is deleted at the end.
 
 ## Quick start: one command each
 
@@ -127,6 +137,9 @@ handoff as one readable page: the brief, the diff and the whole conversation.
   `baton verify --yes` is your yes). The result, its duration and the commit it ran on go back to the
   sender's `baton inbox` and `baton status`, and onto their handoff PR. Never in watch, night or cloud runs.
 - **Chain people and agents:** `baton push --relay "agent:eli:write the tests" --relay "human:eli:review"`.
+- **Ask why a line is there:** `baton why src/net.py:42` finds the handoff that brought that line (who,
+  when, which AI), its brief, and the turn whose edit wrote it, if your key can read that conversation.
+  `baton log` lists past handoffs, one per line. Both read what's on your machine; `--fetch` asks the remote.
 
 ## Your agent, your usage, your rules
 

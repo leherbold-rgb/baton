@@ -206,6 +206,30 @@ with the step's task in their prompt. When a step hands back, baton forwards it 
 and human steps show up in that person's inbox as "your step". When the last step is done, it comes
 back to you.
 
+## Why is this line here? (the record of agent work)
+
+```
+baton why src/net.py:42          # the handoff that brought this line, its brief, the turn that wrote it
+baton why src/net.py             # the handoffs that changed this file
+baton log                        # past handoffs in this repo, one per line;  --json for tools
+```
+
+`baton why` blames the line, then ties it to a handoff through the code baton already stores with every
+handoff: the line is in that handoff's uncommitted work but not in the commit it started from (it *arrived*
+with it); or a commit in the line's history (`git log -L`) was made right on top of that handoff and the
+line has changed since (it shows the version the handoff brought); or the line was committed before a
+handoff whose conversation shows the tool call that wrote it. For the match it prints who handed off to
+whom, when, which AI, the brief, and the prompt and tool call that wrote the line (Claude Code, Codex and
+Gemini CLI conversations alike), re-redacted and stripped of terminal escapes. A conversation encrypted for
+other people stays closed: it says who it's for, and the brief (never encrypted) still shows.
+
+It reads only what's on your machine, so it's instant and works offline. If no handoff is known here yet it
+fetches once (and says so); `--fetch` always does, `--no-fetch` never. Pushes and pulls now keep each
+handoff they see (`refs/baton-log/<who>/<sha>` in baton's side store, at most 500), so the record outlives
+the sender's next handoff. Handoffs from before this version are only known while they're someone's latest,
+or an earlier handoff of the same session. Lines too short to be distinctive (`}`, `return`) are matched by
+code only; the conversation then shows the last turn that edited the file.
+
 ## Any AI tool (Claude Code optional)
 
 baton isn't tied to Claude. Work moves between people *and* between tools:
@@ -232,7 +256,7 @@ baton export --from eli --package ./handoff      # the neutral package (FORMAT.m
 
 **`baton connect`** finds Codex, Gemini CLI, Cursor, Copilot and Windsurf and gives each one two
 things: baton's **MCP server** (`baton mcp`), with the tools `baton_handoff`, `baton_pickup`,
-`baton_inbox` and `baton_view`, and a **baton skill** with the same steps for tools that read skills
+`baton_inbox`, `baton_view` and `baton_why`, and a **baton skill** with the same steps for tools that read skills
 (`~/.agents/skills`, Gemini's and Cursor's skill folders). Then you ask the tool in plain words: "hand
 this off to Eli", "pick up Leo's work". Existing settings are kept, a backup is written first, and
 `baton connect --remove` takes it all out. On a computer with no Claude Code, `baton setup` does this
@@ -287,6 +311,8 @@ so `/handoff` goes straight back to them.
 | `baton push --agent codex\|gemini\|cursor\|...` | hand off from another tool (Codex and Gemini send the conversation) |
 | `baton pull --into claude\|codex\|gemini\|cursor\|any` | continue in that tool, converting the conversation |
 | `baton view [--from X]` | a handoff as one readable page: brief, diff, conversation |
+| `baton why FILE:LINE [--all] [--json] [--fetch]` | the handoff that brought this line: who, when, which AI, the brief, and the turn that wrote it (if your key can read it) |
+| `baton log [FILE] [-n N] [--json]` | past handoffs in this repo, one per line (only those that changed FILE) |
 | `baton mcp` | baton as an MCP server (what `connect` registers) |
 | `baton export --package` | the provider-neutral handoff package |
 | `baton push --share` / `baton invite --github U` | a private pickup link / bring someone in |

@@ -1113,7 +1113,7 @@ check "mcp: a well-formed server any tool can use" python3 - "$mcp_out" <<'PY'
 import json, sys
 r = {m["id"]: m for m in map(json.loads, sys.argv[1].strip().splitlines())}
 ok = r[1]["result"]["serverInfo"]["name"] == "baton" and r[1]["result"]["protocolVersion"] == "2025-06-18"
-ok = ok and sorted(t["name"] for t in r[2]["result"]["tools"]) == ["baton_handoff", "baton_inbox", "baton_pickup", "baton_view"]
+ok = ok and sorted(t["name"] for t in r[2]["result"]["tools"]) == ["baton_handoff", "baton_inbox", "baton_pickup", "baton_view", "baton_why"]
 ok = ok and not r[3]["result"]["isError"] and "Nothing was sent" in r[3]["result"]["content"][0]["text"]
 ok = ok and "codex" in r[3]["result"]["content"][0]["text"].lower() or ok and "conversation" in r[3]["result"]["content"][0]["text"]
 ok = ok and not r[4]["result"]["isError"] and r[5]["error"]["code"] == -32601
@@ -1252,5 +1252,62 @@ check "and ends with the commands to do it for real" grep -q "baton setup --part
 sleep 1
 check "it leaves no temp dirs behind" [ -z "$(ls -A "$TRYTMP")" ]
 check "it doesn't touch the BATON_HOME it ran under" [ "$(cd "$TRYH" && find . -type f -exec cksum {} + | sort)" = "$tb" ]
+
+echo "baton why: a line of code leads back to the handoff, its brief and the turn that wrote it"
+export BATON_ENCRYPT=auto
+WL="$T/Users/why-leo"; WE="$T/Users/why-eli"; WM="$T/Users/why-mal"; mkdir -p "$WL" "$WE" "$WM"
+wl() { HOME="$WL" GIT_CONFIG_GLOBAL=/dev/null CLAUDE_CODE_SESSION_ID= "$@"; }
+we() { HOME="$WE" GIT_CONFIG_GLOBAL=/dev/null CLAUDE_CODE_SESSION_ID= "$@"; }
+wm() { HOME="$WM" GIT_CONFIG_GLOBAL=/dev/null CLAUDE_CODE_SESSION_ID= "$@"; }
+gitc init -q --bare "$T/rw.git"
+WA="$WL/app"; WB="$WE/app"
+gitc clone -q "$T/rw.git" "$WA" 2>/dev/null
+( cd "$WA" && printf 'def fetch(url):\n    return get(url)\n' > net.py && gitc add -A && gitc commit -qm init && git push -q -u origin main 2>/dev/null )
+gitc clone -q "$T/rw.git" "$WB" 2>/dev/null
+WA_REAL="$(cd "$WA" && pwd -P)"; SW="77777777-0000-0000-0000-000000000077"
+mkdir -p "$WL/.claude/projects/$(ENC "$WA_REAL")"
+python3 - "$WL/.claude/projects/$(ENC "$WA_REAL")/$SW.jsonl" "$WA_REAL" "$SW" <<'PY'
+import json, sys
+f, cwd, sid = sys.argv[1:]
+row = lambda kind, content, u: {"type": kind, "cwd": cwd, "sessionId": sid, "uuid": u, "message": {"role": kind, "content": content}}
+open(f, "w").write("\n".join(json.dumps(r) for r in [
+    row("user", "make fetch retry three times, the API flakes", "w1"),
+    row("assistant", [{"type": "text", "text": "I'll wrap the call in retry() with 3 attempts."},
+                      {"type": "tool_use", "id": "t1", "name": "Edit", "input": {"file_path": cwd + "/net.py",
+                       "old_string": "    return get(url)", "new_string": "    return retry(lambda: get(url), attempts=3)"}}], "w2"),
+    row("user", [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}], "w3")]) + "\n")
+PY
+( cd "$WA" && printf 'def fetch(url):\n    return retry(lambda: get(url), attempts=3)\n' > net.py )
+wl "$BATON" init --name leo --partner eli >/dev/null; we "$BATON" init --name eli --partner leo >/dev/null
+wm "$BATON" init --name mallory >/dev/null
+(cd "$WB" && we "$BATON" lend leo --runs-per-day 5 >/dev/null 2>&1)                 # eli publishes his key
+out="$(cd "$WA" && wl "$BATON" push --session "$SW" --note "fetch now retries; the API flakes under load" 2>&1)" || { echo "$out"; fail "why: push failed"; }
+check "the handoff is encrypted for leo and eli" grep -q "only leo and eli can read the conversation" <<<"$out"
+(cd "$WB" && we "$BATON" pull --from leo >/dev/null 2>&1) || fail "why: eli pull failed"
+(cd "$WB" && gitc commit -qam "retry fetch" && git push -q origin HEAD 2>/dev/null)
+out="$(cd "$WB" && we "$BATON" why net.py:2 2>&1)" || { echo "$out"; fail "baton why failed"; }
+echo "$out" | sed 's/^/    /'
+check "why names the handoff the line came in, and the commit it landed in" bash -c 'grep -q "handoff   leo → eli" <<<"$1" && grep -q "arrived as uncommitted work in this handoff, then was committed in $2" <<<"$1"' _ "$out" "$(cd "$WB" && git rev-parse --short=8 HEAD)"
+check "with the brief" grep -q "fetch now retries; the API flakes under load" <<<"$out"
+check "and the turn that wrote it, decrypted with eli's key" bash -c 'grep -q "the turn that wrote it" <<<"$1" && grep -q "user    make fetch retry three times" <<<"$1" && grep -q "\[Edit: net.py\]" <<<"$1"' _ "$out"
+js="$(cd "$WB" && we "$BATON" why net.py:2 --json --no-fetch 2>&1)"
+check "--json says the same for tools" python3 -c 'import json,sys; d=json.loads(sys.argv[1]); h=d["handoffs"][0]; sys.exit(0 if h["match"]=="arrived" and h["from"]=="leo" and h["conversation"]["status"]=="decrypted" and h["conversation"]["exact"] and d["commit"]["summary"]=="retry fetch" else 1)' "$js"
+out="$(cd "$WB" && we "$BATON" log 2>&1)"
+check "baton log lists it on one line" grep -qE "leo → eli +Claude Code +1 file +enc +main @[0-9a-f]+ +fetch now retries" <<<"$out"
+out="$(cd "$WB" && we "$BATON" why net.py:1 2>&1)"
+check "a line no handoff brought says so" grep -q "none of the 1 handoff(s) known here brought this line" <<<"$out"
+gitc clone -q "$T/rw.git" "$WM/app" 2>/dev/null
+out="$(cd "$WM/app" && wm "$BATON" why net.py:2 2>&1)" || { echo "$out"; fail "why (mallory) failed"; }
+echo "$out" | grep -E "fetching|conversation" | sed 's/^/    /'
+check "a third person fetches, gets the handoff and brief, and is told the conversation is for someone else" bash -c 'grep -q "fetching handoffs from origin" <<<"$1" && grep -q "fetch now retries" <<<"$1" && grep -q "encrypted for leo and eli, not you" <<<"$1" && ! grep -q "make fetch retry" <<<"$1"' _ "$out"
+(cd "$WB" && sed 's/attempts=3/attempts=5/' net.py > net.tmp && mv net.tmp net.py && gitc commit -qam "5 attempts")
+out="$(cd "$WB" && we "$BATON" why net.py:2 2>&1)"
+check "rewritten later: why shows the version the handoff brought" bash -c 'grep -q "an earlier version of this line came with this handoff" <<<"$1" && grep -q "then:  return retry(lambda: get(url), attempts=3)" <<<"$1" && grep -q "the turn that wrote that version" <<<"$1"' _ "$out"
+S2W="77777777-0000-0000-0000-000000000078"; mksession "$WL" "$WA_REAL" "$S2W"
+(cd "$WA" && git checkout -q -- . && wl "$BATON" push --session "$S2W" --note "something else" --force >/dev/null 2>&1) || fail "why: second push failed"
+out="$(cd "$WB" && we "$BATON" why net.py:2 --fetch 2>&1)"
+check "after leo's next handoff replaces his session ref, the record is still there" bash -c 'grep -q "an earlier version of this line came with this handoff" <<<"$1" && grep -q "fetch now retries" <<<"$1"' _ "$out"
+check "and baton log keeps both" bash -c '[ "$(grep -c "leo → eli" <<<"$1")" = 2 ]' _ "$(cd "$WB" && we "$BATON" log --no-fetch 2>&1)"
+export BATON_ENCRYPT=off
 
 printf '\n\033[32mall %d checks passed\033[0m\n' "$pass"
