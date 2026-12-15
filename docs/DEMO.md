@@ -19,7 +19,8 @@ which reads better on a recording. Use a big font and record one terminal:
 | 22–27 s | 4/5 and 5/5: sam hands it back; your pickup says the test now passes. |
 | 27–30 s | The last lines: the three commands to do it for real. |
 
-It's real output, so check the run before posting it (no "NO" or "unexpected" on any `checked` line).
+The README's animation is this run: `python3 docs/demo/record.py && python3 docs/demo/render.py` re-records
+it. It's real output, so check the run before posting it (no "NO" or "unexpected" on any `checked` line).
 The two-machine recording below is still the one that shows the *same conversation* in Claude Code.
 
 ## Setup (before recording)
