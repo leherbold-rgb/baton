@@ -3,8 +3,8 @@
 **Hand an AI coding session to a teammate, or to their AI, and get it back: the same conversation and
 your uncommitted code, on their machine, in Claude Code, Codex or Gemini CLI.**
 
-For people who code with an AI assistant and share a private Git repo with someone. When you run out
-of usage or have to leave, your teammate continues where you stopped instead of starting over.
+For people who code with an AI assistant and share a private Git repo with someone. When you have to
+leave mid-task, your teammate continues where you stopped instead of starting over.
 Everything travels through your own repo (there is no baton server), and the conversation is
 end-to-end encrypted when [age](https://age-encryption.org) is installed.
 
