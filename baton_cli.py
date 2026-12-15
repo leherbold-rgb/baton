@@ -53,7 +53,7 @@ class _LazyPackage:
 
 
 gzip, tarfile, tempfile = _Lazy("gzip"), _Lazy("tarfile"), _Lazy("tempfile")
-queue, threading = _Lazy("queue"), _Lazy("threading")
+queue, threading, difflib = _Lazy("queue"), _Lazy("threading"), _Lazy("difflib")
 urllib = _LazyPackage("urllib")
 
 VERSION = "0.10.0"
@@ -2219,6 +2219,7 @@ def cmd_push(args, push=True):
                     pushed = push_handoff(store, root, cfg, code["wip"], bundle, also_branch=bool(cfg.get("wake")))
                     crash_point("push:after-push")
                     record_chain(store, sid, bundle, length + 1, nbytes)
+                    keep_handoffs(store, [(cfg["name"], bundle)])
                 verified = verify_remote(store, root, cfg, pushed, code["wip"], bundle)
                 sent = max(nbytes - prev_bytes, 0) if parent else nbytes
                 maybe_gc(store)
@@ -2651,6 +2652,7 @@ def fetch_sessions(root, cfg):
         # A lower level always wins: a claude/ branch can't shadow someone's real handoff, whatever its timestamp.
         if who not in out or level < rank[who] or (level == rank[who] and meta["created_ts"] > out[who][1]["created_ts"]):
             out[who], rank[who] = (ref, meta), level
+    keep_handoffs(store, [(who, ref) for who, (ref, _m) in out.items()])
     return store, out
 
 
@@ -2693,6 +2695,16 @@ def finite(x):
         return False
 
 
+_BRANCH_OK = {}
+
+
+def branch_name_ok(root, b):
+    """git's own rule for a branch name (memoized: `baton log` checks hundreds of handoffs on a few branches)."""
+    if b not in _BRANCH_OK:
+        _BRANCH_OK[b] = _run_git(["check-ref-format", "--branch", b], root, None, None, None, True).returncode == 0
+    return _BRANCH_OK[b]
+
+
 def check_meta(meta, who, root):
     """A handoff's meta.json comes from whoever could push to the remote: validate before using any of it."""
     if not isinstance(meta, dict):
@@ -2727,8 +2739,7 @@ def check_meta(meta, who, root):
         if not isinstance(c, dict) or not all(isinstance(c.get(k), str) and SHA_RX.match(c[k]) for k in ("head", "wip")):
             die("bad code snapshot")
         b = c.get("branch")
-        if b is not None and (not isinstance(b, str) or
-                              _run_git(["check-ref-format", "--branch", b], root, None, None, None, True).returncode != 0):
+        if b is not None and (not isinstance(b, str) or not branch_name_ok(root, b)):
             die("bad branch name")
         if not isinstance(c.get("changed", []), list) or not all(isinstance(x, str) for x in c.get("changed", [])):
             die("bad file list")
@@ -6038,6 +6049,8 @@ WHEN YOU'RE AWAY: their agent continues your work
 MEMORY
   baton brief                  this session's living brief (objective, decisions, state, next steps)
   baton brief --set <file>     update it (Claude is reminded to, once context passes {remind}%)
+  baton why <file>:<line>      the handoff that brought a line: who, which AI, the brief, the turn that wrote it
+  baton log                    past handoffs in this repo, one per line
 
 LENDING YOUR USAGE (when you're the one being woken)
   baton lend {partner} --weekly 50 --session 50 --runs-per-day 3   cap what {partner}'s runs may use
@@ -7327,6 +7340,543 @@ def cmd_view(args):
     return 0
 
 
+# --------------------------------------------------------------------------- baton why / baton log: the record of agent work
+#
+# Every handoff is a bundle commit in the store (meta.json, HANDOFF.md, the conversation). A remote session ref only
+# points at someone's latest one, with earlier handoffs of the same session as its parents; refs/baton-log/<who>/<sha>
+# keeps the rest reachable here. `baton why` ties a line to them through its code: the line is in a handoff's
+# uncommitted work (code.wip) but not in its base (code.head), or a commit in the line's history was made on top of
+# that base, or the conversation shows the tool call that wrote it. No network unless asked, or nothing is known yet.
+
+KEEP_MAX = 500              # handoffs a store keeps reachable for `baton why` / `baton log`
+KEEP_RX = re.compile(r"^[a-z0-9_-]+$")
+
+
+def keep_handoffs(store, pairs):
+    """Keep handoff bundles reachable under refs/baton-log/<who>/<sha>, so `baton why` still finds them after the
+    sender's next handoff replaces their session ref. The oldest go past KEEP_MAX. Never fails a push or a pull."""
+    pairs = [(who, rev) for who, rev in pairs if rev and KEEP_RX.match(who or "")]
+    if not pairs:
+        return
+    try:
+        shas = sgit(store, "rev-parse", *[rev for _, rev in pairs]).split()
+        have = sgit(store, "for-each-ref", "--sort=committerdate", "--format=%(refname)", "refs/baton-log/").splitlines()
+        new = [r for r in dict.fromkeys("refs/baton-log/%s/%s" % (who, sha) for (who, _), sha in zip(pairs, shas)
+                                         if SHA_RX.match(sha)) if r not in set(have)]
+        if not new:
+            return
+        drop = have[:max(0, len(have) + len(new) - KEEP_MAX)]
+        cmds = ["update %s %s" % (r, r.rsplit("/", 1)[1]) for r in new] + ["delete %s" % r for r in drop]
+        sgit(store, "update-ref", "--stdin", input="\n".join(cmds) + "\n")
+    except BatonError:
+        pass
+
+
+def cat_blobs(specs, cwd=None, gitdir=None):
+    """{spec: bytes, or None if it isn't there} for many `<rev>` / `<rev>:<path>` objects, in one git process."""
+    specs = [x for x in dict.fromkeys(specs) if x and "\n" not in x]
+    out = dict((x, None) for x in specs)
+    if not specs:
+        return out
+    try:
+        p = subprocess.run(["git"] + (["--git-dir=%s" % gitdir] if gitdir else []) + ["cat-file", "--batch"],
+                           cwd=None if cwd is None else str(cwd), input=("\n".join(specs) + "\n").encode("utf-8"),
+                           capture_output=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return out
+    data, pos = p.stdout, 0
+    for x in specs:
+        nl = data.find(b"\n", pos)
+        if nl < 0:
+            break
+        head, pos = data[pos:nl].split(b" "), nl + 1
+        if len(head) == 3 and head[2].isdigit():
+            size = int(head[2])
+            out[x] = data[pos:pos + size] if head[1] in (b"blob", b"commit") else None
+            pos += size + 1
+    return out
+
+
+def _who_of_ref(ref, me):
+    if ref == "refs/mine/session":
+        return me
+    for rx in (r"refs/baton-log/([^/]+)/[0-9a-f]+$", r"refs/baton-remote/([^/]+)/session$",
+               r"refs/baton-branch/([^/]+)-session$", r"refs/baton-cloud/([^/]+)-session$"):
+        m = re.match(rx, ref)
+        if m:
+            return m.group(1)
+    return None
+
+
+def handoff_history(root, cfg, store):
+    """Every handoff this machine knows of for this repo, newest first: [{"sha", "who", "meta"}]. No network."""
+    me = cfg["name"]
+    try:
+        refs = sgit(store, "for-each-ref", "--format=%(objectname) %(refname)", "refs/mine/session", "refs/baton-log/",
+                    "refs/baton-remote/", "refs/baton-branch/", "refs/baton-cloud/").splitlines()
+    except BatonError:
+        return []
+    order = ("refs/mine/", "refs/baton-log/", "refs/baton-remote/", "refs/baton-branch/", "refs/baton-cloud/")
+    tips = {}
+    for line in sorted(refs, key=lambda l: next(i for i, p in enumerate(order) if l.split(" ", 1)[1].startswith(p))):
+        sha, ref = line.split(" ", 1)
+        who = _who_of_ref(ref, me)
+        if who:
+            tips.setdefault(who, []).append(sha)
+    owner = {}
+    for who, shas in tips.items():                  # earlier handoffs of a session are its bundle's parents
+        try:
+            for sha in sgit(store, "rev-list", "--max-count=%d" % (KEEP_MAX * 4), *dict.fromkeys(shas)).split():
+                owner.setdefault(sha, who)
+        except BatonError:
+            continue
+    metas = cat_blobs(["%s:meta.json" % sha for sha in owner], gitdir=store)
+    out = []
+    for sha, who in owner.items():
+        try:
+            meta = check_meta(json.loads(metas["%s:meta.json" % sha] or b"null"), who, root)
+        except (BatonError, ValueError):
+            continue                                # not a handoff (or a broken one): nothing to say about it
+        out.append({"sha": sha, "who": who, "meta": meta})
+    out.sort(key=lambda h: -h["meta"]["created_ts"])
+    return out
+
+
+def load_history(root, cfg, fetch=None):
+    """(store, handoffs, fetched). fetch: True always, False never, None only if nothing is known here yet."""
+    store = store_for(root)
+    hist = handoff_history(root, cfg, store)
+    if fetch or (fetch is None and not hist and remote_url(root, cfg["remote"])):
+        say("baton: fetching handoffs from %s..." % cfg["remote"], err=True)
+        try:
+            fetch_handoffs(root, cfg)
+            return store, handoff_history(root, cfg, store), True
+        except BatonError as e:
+            say("baton: couldn't fetch (%s); showing what's here." % str(e).splitlines()[0], err=True)
+    return store, hist, False
+
+
+def _headline(text):
+    """A brief's first real line: not a heading like "Objective", and a "Note from leo:" prefix dropped."""
+    for line in (text or "").splitlines():
+        t = re.sub(r"^note from [^:]{1,40}:[*_ ]*", "", line.strip("#*-> ").strip(), flags=re.I).strip()
+        if t and not t.lower().startswith(("objective", "goal")):
+            return clean(t)[:70]
+    return ""
+
+
+def handoff_row(h, brief=None):
+    """A handoff as plain data, for --json."""
+    m, c, s = h["meta"], h["meta"].get("code") or {}, h["meta"].get("session") or {}
+    return {"handoff": h["sha"], "from": m["from"], "to": m.get("to"), "created_at": m.get("created_at"),
+            "created_ts": m["created_ts"], "agent": agent_label(m), "reason": m.get("reason"),
+            "branch": c.get("branch"), "base": c.get("head"), "wip": c.get("wip"), "changed": c.get("changed") or [],
+            "session": {"id": s.get("id"), "title": s.get("title"), "messages": s.get("messages")} if s else None,
+            "encrypted_for": (m.get("encrypted") or {}).get("to") if m.get("encrypted") else None,
+            "brief": brief}
+
+
+def agent_label(meta):
+    s = meta.get("session") or {}
+    if s.get("agent") in AGENTS:
+        return agent_name(s["agent"])
+    a = meta.get("agent") or "claude-code"
+    return agent_name("claude") if a == "claude-code" else agent_name(a) if a in AGENTS else a
+
+
+def when(meta):
+    return "%s (%s)" % ((meta.get("created_at") or "")[:16].replace("T", " "), ago(meta["created_ts"]))
+
+
+def repo_path(root, arg, cwd):
+    """`src/x.py:12` -> ("src/x.py", 12); `src/x.py` -> ("src/x.py", None). Paths are relative to where you are."""
+    line = None
+    m = re.match(r"^(.*):(\d+)$", arg)
+    if m and not Path(cwd, arg).exists():
+        arg, line = m.group(1), int(m.group(2))
+    full = Path(cwd, arg).resolve() if not os.path.isabs(arg) else Path(arg).resolve()
+    if not within(full, root):
+        die("%s isn't in this repo (%s)." % (arg, root))
+    return Path(os.path.relpath(str(full), str(root))).as_posix(), line, full
+
+
+def conversation_of(store, h, cache):
+    """(raw transcript or None, status): plain | decrypted | encrypted (not for you) | no-age | none."""
+    if h["sha"] in cache:
+        return cache[h["sha"]]
+    gd = "--git-dir=%s" % store
+    sealed = any(git_ok(gd, "cat-file", "-e", "%s:%s" % (h["sha"], n)) for n in ("session.jsonl.age", "session.jsonl.pq.age"))
+    raw = session_text(store, h["sha"])
+    status = ("decrypted" if sealed else "plain") if raw else \
+        ("no-age" if not shutil.which("age") else "encrypted") if sealed else "none"
+    cache[h["sha"]] = (raw, status)
+    return raw, status
+
+
+def _call_strings(node, out, depth=0):
+    """Every string in a tool call's input, including JSON-in-a-string arguments (how Codex sends them)."""
+    if depth > 8:
+        return
+    if isinstance(node, str):
+        out.append(node)
+        if node.lstrip()[:1] in ("{", "["):
+            try:
+                _call_strings(json.loads(node), out, depth + 1)
+            except ValueError:
+                pass
+    elif isinstance(node, dict):
+        for v in node.values():
+            _call_strings(v, out, depth + 1)
+    elif isinstance(node, list):
+        for v in node:
+            _call_strings(v, out, depth + 1)
+
+
+def _tool_calls(node, depth=0):
+    """Tool calls anywhere in a transcript row, in any of the three formats: an object with a name and an
+    input / arguments / args. Tool results (what a call returned, e.g. a file someone read) never count."""
+    if depth > 6:
+        return
+    if isinstance(node, dict):
+        if (isinstance(node.get("name"), str) and any(k in node for k in ("input", "arguments", "args"))) or \
+                (node.get("type") == "local_shell_call" and "action" in node):
+            yield node
+            return
+        for v in node.values():
+            yield from _tool_calls(v, depth + 1)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _tool_calls(v, depth + 1)
+
+
+def specific(text):
+    """Is a line distinctive enough to look for in a conversation? `}` or `return` would match any edit."""
+    t = (text or "").strip()
+    return len(t) >= 10 and bool(re.search(r"\w{3}", t))
+
+
+def find_edit(fmt, raw, path, text):
+    """The first tool call that wrote `text` into `path` (or, without text, the last one that touched `path`), and the
+    conversation up to it: (turns, call) or (None, None)."""
+    pat = re.compile(r"(?:^|[\s/\"'`(=:])" + re.escape(path) + r"(?:$|[\s\"'`):,;])", re.M)
+    needle = (text or "").strip()
+    lines, found = (raw or "").splitlines(), None
+    base = path.rsplit("/", 1)[-1]
+    for i, line in enumerate(lines):
+        if base not in line or not line.lstrip().startswith("{"):
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        for call in _tool_calls(row):
+            strs = []
+            _call_strings({k: call[k] for k in ("input", "arguments", "args", "action") if k in call}, strs)
+            if not any(pat.search(x) for x in strs):
+                continue
+            if needle and not any(needle in x for x in strs):
+                continue
+            found = (i, call)
+            break
+        if found and needle:
+            break
+    if not found:
+        return None, None
+    turns = read_turns(fmt, "\n".join(lines[:found[0] + 1]))
+    return turns, found[1]
+
+
+def excerpt(turns, call, fmt, cfg, src_root=None):
+    """The turn with the call, and the prompt before it, cleaned for a terminal and re-redacted. Paths inside the
+    sender's checkout are shown relative to it."""
+    ai = agent_name(AGENT_OF_FORMAT.get(fmt, "claude")).split()[0].lower()
+
+    def scrub(t, n):
+        if isinstance(src_root, str) and len(src_root) > 1:
+            t = t.replace(src_root.rstrip("/") + "/", "")
+        t = clean(_clip(t, n))
+        return redact(t, cfg)[0] if cfg.get("redact", True) else t
+    out = []
+    last = turns[-1] if turns else None
+    prompt = next((t for t in reversed(turns[:-1]) if t["role"] == "user" and t.get("text")), None) if last else None
+    if prompt:
+        out.append({"role": "user", "text": scrub(prompt["text"], 500), "ts": prompt.get("ts")})
+    if last:
+        hint = _tool_hint(next((call[k] for k in ("input", "arguments", "args", "action") if k in call), None))
+        said = scrub(last.get("text") or "", 500) if last["role"] != "user" else ""
+        out.append({"role": ai, "text": ((said + "\n") if said else "") + scrub("[%s: %s]" % (call.get("name") or "shell", hint), 300),
+                    "ts": last.get("ts")})
+    return out
+
+
+def line_history(root, rel, n, commit):
+    """Commits in the line's history, newest first, from `git log -L`: [(sha, [parents], committer time)]."""
+    try:
+        p = _run_git(["log", "-L", "%d,%d:%s" % (n, n, rel), "-n", "20", "--format=\x1fbaton %H %ct %P", commit],
+                     root, None, None, 30, True)
+    except BatonError:          # slow on a big history: the line's own commit still gets checked
+        return []
+    out = []
+    for line in (p.stdout or "").splitlines() if p.returncode == 0 else []:
+        if line.startswith("\x1fbaton "):
+            parts = line.split()[1:]
+            out.append((parts[0], parts[2:], int(parts[1])))
+    return out
+
+
+def blame(root, rel, n):
+    """(commit, author, committer time, summary, orig line, orig path) for one line, or None if it isn't committed."""
+    p = _run_git(["blame", "--porcelain", "-L", "%d,%d" % (n, n), "--", rel], root, None, None, 60, True)
+    if p.returncode != 0 or not p.stdout:
+        return None
+    first = p.stdout.splitlines()[0].split()
+    if set(first[0]) == {"0"}:
+        return None
+    hdr = dict(l.split(" ", 1) for l in p.stdout.splitlines()[1:] if " " in l and not l.startswith("\t"))
+    return {"sha": first[0], "author": clean(hdr.get("author", "")), "time": int(hdr.get("committer-time", "0") or 0),
+            "summary": clean(hdr.get("summary", ""))[:100], "orig_line": int(first[1]),
+            "orig_path": hdr.get("filename", rel)}
+
+
+def why_line(root, cfg, store, hist, rel, n, text):
+    """The handoffs behind one line, origin first: [{"h", "kind", "commit"}] and some counts."""
+    b = blame(root, rel, n)
+    history = line_history(root, b["orig_path"], b["orig_line"], b["sha"]) if b else []
+    if b and not any(c == b["sha"] for c, _, _ in history):       # `git log -L` failed (a shallow clone, say)
+        ps = _run_git(["rev-parse", b["sha"] + "^@"], root, None, None, None, True)
+        history.insert(0, (b["sha"], ps.stdout.split() if ps.returncode == 0 else [], b["time"]))
+    want = text.rstrip()
+    paths = {rel} | ({b["orig_path"]} if b else set())
+    touched = [h for h in hist if paths & set((h["meta"].get("code") or {}).get("changed") or [])]
+    after = [h for h in hist if b and h["meta"].get("code") and h not in touched
+             and h["meta"]["created_ts"] >= b["time"] - 60][-12:]     # the dozen closest after the commit
+    specs = []
+    for h in touched + after:
+        c = h["meta"]["code"]
+        specs += [c["wip"], "%s:%s" % (c["wip"], rel), "%s:%s" % (c["head"], rel)]
+    blobs = cat_blobs(specs, cwd=root)
+
+    def lines_of(spec):
+        return [l.rstrip() for l in blobs[spec].decode("utf-8", "replace").splitlines()] if blobs.get(spec) else []
+
+    def has(spec):
+        return want in set(lines_of(spec))
+
+    def earlier_text(c):
+        """The line as this handoff brought it: of the lines it added, the one most like today's."""
+        old = set(lines_of("%s:%s" % (c["head"], rel)))
+        added = [l for l in lines_of("%s:%s" % (c["wip"], rel)) if l not in old and specific(l)]
+        best = max(added, key=lambda l: difflib.SequenceMatcher(None, l.strip(), want.strip()).ratio(), default=None)
+        return best if best and difflib.SequenceMatcher(None, best.strip(), want.strip()).ratio() >= 0.6 else None
+    parents = dict((c, set(ps)) for c, ps, _ in history)
+    try:
+        now = [l.rstrip() for l in (Path(root) / rel).read_bytes().decode("utf-8", "replace").splitlines()]
+    except OSError:
+        now = [want]
+    found, missing = [], 0
+    for h in reversed(touched):                         # oldest first: the first one it arrived in is its origin
+        c = h["meta"]["code"]
+        commit = next((ci for ci, ps in parents.items() if c["head"] in ps), None)
+        if blobs.get(c["wip"]) is None:
+            missing += 1
+        arrived = has("%s:%s" % (c["wip"], rel)) and not has("%s:%s" % (c["head"], rel))
+        if arrived and now.count(want) > (lines_of("%s:%s" % (c["wip"], rel)).count(want) -
+                                          lines_of("%s:%s" % (c["head"], rel)).count(want)):
+            # More copies of the line than the handoff added (`return None` written again by hand, say): only the
+            # line's own history (a commit made on the handoff's base) or, uncommitted, its place can tell which.
+            arrived = commit is not None if b else lines_of("%s:%s" % (c["wip"], rel))[n - 1:n] == [want]
+        if arrived:
+            found.append({"h": h, "kind": "arrived", "commit": commit})
+        elif commit:
+            found.append({"h": h, "kind": "earlier", "commit": commit, "text": earlier_text(c)})
+    for h in reversed(after):                           # committed before a handoff: only the conversation can tell
+        if has("%s:%s" % (h["meta"]["code"]["wip"], rel)):
+            found.append({"h": h, "kind": "carried", "commit": b["sha"] if b else None})
+    # One entry per session: its first handoff with the line; later ones only carried it along.
+    seen, out = {}, []
+    for f in found:
+        sid = (f["h"]["meta"].get("session") or {}).get("id") or f["h"]["sha"]
+        key = (sid, f["kind"] == "earlier")
+        if key in seen:
+            seen[key]["later"].append(f["h"])
+            continue
+        f["later"] = []
+        seen[key] = f
+        out.append(f)
+    return b, out, {"known": len(hist), "touched": len(touched), "code_missing": missing}
+
+
+def explain(store, cfg, f, rel, text, conv_cache):
+    """Fill in the brief and the conversation's turn for one match."""
+    h = f["h"]
+    text = f.get("text") or text if f["kind"] == "earlier" else text
+    brief = cat_blobs(["%s:HANDOFF.md" % h["sha"]], gitdir=store).get("%s:HANDOFF.md" % h["sha"])
+    f["brief"] = clean(brief.decode("utf-8", "replace")) if brief else None
+    fmt = session_format(h["meta"])
+    raw, status = None, "none"
+    for cand in f.get("later", [])[::-1][:2] + [h]:     # the newest bundle of a session holds all of it
+        raw, status = conversation_of(store, cand, conv_cache)
+        if raw:
+            break
+    f["conversation"] = {"status": status, "encrypted_for": (h["meta"].get("encrypted") or {}).get("to"), "turns": [],
+                         "exact": False}
+    if raw:
+        turns, call = find_edit(fmt, raw, rel, text) if specific(text) else (None, None)
+        if turns:
+            f["conversation"]["exact"] = True
+        else:
+            turns, call = find_edit(fmt, raw, rel, None)
+        if turns:
+            f["conversation"]["turns"] = excerpt(turns, call, fmt, cfg, (h["meta"].get("src") or {}).get("root"))
+    return f
+
+
+def print_match(f, rel, detail, me=None, text=""):
+    h, m = f["h"], f["h"]["meta"]
+    c = m.get("code") or {}
+    say("  handoff   %s → %s, %s, %s, %s @ %s" % (m["from"], m.get("to") or "?", when(m), agent_label(m),
+                                                c.get("branch") or "detached", short(c.get("head"))))
+    commit = short(f.get("commit")) if f.get("commit") else None
+    say("            " + {
+        "arrived": "this line arrived as uncommitted work in this handoff%s" % (
+            ", then was committed in %s" % commit if commit else ""),
+        "earlier": "an earlier version of this line came with this handoff and was committed in %s; it has changed "
+                   "since" % commit,
+        "carried": "the conversation in this handoff wrote this line (committed in %s before handing off)" % commit,
+    }[f["kind"]])
+    if f.get("text"):
+        say("            then:  %s" % clean(f["text"].strip())[:160])
+    if f.get("later"):
+        say("            (and was carried along in %d later handoff(s) of the same session)" % len(f["later"]))
+    if not detail:
+        return
+    s = m.get("session")
+    if s:
+        say("  session   %s \"%s\" (%d messages)" % (short(s.get("id")), s.get("title") or "untitled", s.get("messages", 0)))
+    if f.get("brief"):
+        lines = [l.rstrip()[:160] for l in f["brief"].splitlines() if l.strip()]
+        say("  brief     " + "\n            ".join(lines[:12]))
+        if len(lines) > 12:
+            say("            (%d more lines)" % (len(lines) - 12))
+    else:
+        say("  brief     (none written)")
+    conv = f["conversation"]
+    if conv["turns"]:
+        if conv["exact"]:
+            label = "the turn that wrote that version" if f["kind"] == "earlier" else "the turn that wrote it"
+        else:
+            label = "the last turn that edited %s (%s)" % (rel, "the line itself isn't in a tool call baton can see"
+                                                           if specific(f.get("text") or text) else "the line is too short to look for")
+        say("  conversation  %s:" % label)
+        for t in conv["turns"]:
+            body = t["text"].splitlines() or [""]
+            say("            %-7s %s" % (t["role"], body[0]))
+            for l in body[1:8]:
+                say("                    %s" % l)
+    elif conv["status"] == "encrypted":
+        names = conv["encrypted_for"] or ["someone else"]
+        say("  conversation  encrypted for %s, %s" % (" and ".join(names), (
+            "but the key on this machine can't open it (a new machine or a new key? see `baton keys`)" if me in names
+            else "not you: only they can read it (the brief above isn't encrypted)")))
+    elif conv["status"] == "no-age":
+        say("  conversation  encrypted, and age isn't installed here to open it (brew install age / apt install age)")
+    elif conv["status"] == "none":
+        say("  conversation  none (this handoff carried code and a brief only)")
+    else:
+        say("  conversation  doesn't show an edit to %s (made by hand, or by a command baton can't see into)" % rel)
+
+
+def cmd_why(args):
+    cfg = load_config()
+    cwd = Path(args.cwd or os.getcwd()).resolve()
+    root = repo_root(cwd)
+    if not root:
+        die("run inside the project repo.")
+    rel, n, full = repo_path(root, args.target, cwd)
+    if n is None:
+        return show_log(root, cfg, rel, args.limit, args.json, args.fetch)
+    if not full.is_file():
+        die("%s isn't a file here." % rel)
+    lines = full.read_bytes().decode("utf-8", "replace").splitlines()
+    if not 1 <= n <= len(lines):
+        die("%s has %d line(s); there's no line %d." % (rel, len(lines), n))
+    text = lines[n - 1]
+    store, hist, fetched = load_history(root, cfg, args.fetch)
+    b, found, counts = why_line(root, cfg, store, hist, rel, n, text)
+    cache = {}
+    for f in found:
+        explain(store, cfg, f, rel, text, cache)
+    # A line committed before a handoff counts only if that handoff's conversation shows the edit.
+    found = [f for f in found if f["kind"] != "carried" or f["conversation"]["exact"]]
+    if args.json:
+        say(json.dumps({"file": rel, "line": n, "text": text, "fetched": fetched, "known_handoffs": counts["known"],
+                        "commit": b and {k: b[k] for k in ("sha", "author", "time", "summary")},
+                        "handoffs": [dict(handoff_row(f["h"], f.get("brief")), match=f["kind"], commit=f.get("commit"),
+                                          carried_by=[x["sha"] for x in f.get("later", [])], earlier_text=f.get("text"),
+                                          conversation=f.get("conversation")) for f in found]}, indent=2))
+        return 0
+    say("baton ▸ why %s:%d" % (rel, n))
+    say("  line      %s" % clean(text.strip())[:160])
+    say("  commit    %s" % ("%s %s, %s: \"%s\"" % (short(b["sha"]), b["author"], ago(b["time"]), b["summary"]) if b
+                            else "not committed yet"))
+    if not found:
+        say("  handoff   none of the %d handoff(s) known here brought this line%s" % (
+            counts["known"], " (%d of them touched %s)" % (counts["touched"], rel) if counts["touched"] else ""))
+        if counts["code_missing"]:
+            say("            %d of those handoffs' code isn't on this machine any more (`baton why --fetch` gets the "
+                "latest)" % counts["code_missing"])
+        if not fetched:
+            say("            only what's on this machine was checked; `--fetch` asks %s for newer handoffs" % cfg["remote"])
+        say("            (older handoffs are only known here while they're someone's latest, or in its session)")
+        return 0
+    for i, f in enumerate(found):
+        if i == 1 and not args.all:
+            say("  also")
+        print_match(f, rel, i == 0 or args.all, base_name(cfg["name"]), text)
+    return 0
+
+
+def show_log(root, cfg, path, limit, as_json, fetch):
+    store, hist, fetched = load_history(root, cfg, fetch)
+    if path:
+        hist = [h for h in hist if path in ((h["meta"].get("code") or {}).get("changed") or [])]
+    hist = hist[:limit] if limit else hist
+    briefs = cat_blobs(["%s:HANDOFF.md" % h["sha"] for h in hist], gitdir=store)
+    if as_json:
+        say(json.dumps({"fetched": fetched, "file": path, "handoffs": [handoff_row(
+            h, clean((briefs.get("%s:HANDOFF.md" % h["sha"]) or b"").decode("utf-8", "replace")) or None) for h in hist]},
+            indent=2))
+        return 0
+    if not hist:
+        say("no handoffs%s known here%s." % (" that changed %s" % path if path else "",
+                                             "" if fetched else " (`--fetch` asks %s)" % cfg["remote"]))
+        return 0
+    for h in hist:
+        m, c = h["meta"], h["meta"].get("code") or {}
+        brief = (briefs.get("%s:HANDOFF.md" % h["sha"]) or b"").decode("utf-8", "replace")
+        title = (m.get("session") or {}).get("title") or _headline(brief) or "(no brief)"
+        say("%s  %s  %-14s %-11s %-9s %-3s %-24s %s" % (
+            short(h["sha"]), (m.get("created_at") or "")[:16].replace("T", " "),
+            "%s → %s" % (m["from"], m.get("to") or "?"), agent_label(m)[:11],
+            ("%d file%s" % (len(c.get("changed") or []), "" if len(c.get("changed") or []) == 1 else "s")) if c else "-",
+            "enc" if m.get("encrypted") else "", ("%s @%s" % (c.get("branch") or "detached", short(c.get("head"))[:7]))[:24],
+            clean(title)[:60]))
+    if path:
+        say("\nfor one line: baton why %s:<line>" % path)
+    return 0
+
+
+def cmd_log(args):
+    cfg = load_config()
+    cwd = Path(args.cwd or os.getcwd()).resolve()
+    root = repo_root(cwd)
+    if not root:
+        die("run inside the project repo.")
+    path = repo_path(root, args.path, cwd)[0] if args.path else None
+    return show_log(root, cfg, path, args.limit, args.json, args.fetch)
+
+
+
 # --------------------------------------------------------------------------- baton mcp: handoffs from any AI tool
 
 MCP_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
@@ -7375,6 +7925,11 @@ MCP_TOOLS = [
                     "for people who want to read it without any AI.",
      "inputSchema": {"type": "object", "required": ["cwd"], "properties": {
          "cwd": _CWD, "from": {"type": "string", "description": "Whose handoff (default: the partner, else the newest)."}}}},
+    {"name": "baton_why",
+     "description": "Why a line of code is the way it is: the handoff that brought it (who, when, which AI), its brief, "
+                    "and the conversation turn whose tool call wrote it, if the user's key can read it.",
+     "inputSchema": {"type": "object", "required": ["cwd", "target"], "properties": {
+         "cwd": _CWD, "target": {"type": "string", "description": "A file and line, relative to cwd: src/app.py:42."}}}},
 ]
 ANSI_RX = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -7441,6 +7996,9 @@ def mcp_call(name, a, client):
         return text, rc != 0
     if name == "baton_view":
         text, rc = mcp_run(["view", "--no-open", "--cwd", cwd] + (["--from", a["from"]] if a.get("from") else []), cwd)
+        return text, rc != 0
+    if name == "baton_why":
+        text, rc = mcp_run(["why", "--cwd", cwd, "--", str(a.get("target") or "")], cwd)
         return text, rc != 0
     return "unknown tool %s" % name, True
 
@@ -7513,7 +8071,7 @@ description: Hand the current work (this conversation and the uncommitted code) 
 # baton
 
 baton moves work between teammates and their AI tools through the team's private git repo. If you have baton's
-MCP tools (baton_handoff, baton_pickup, baton_inbox, baton_view), use them and pass your current working directory
+MCP tools (baton_handoff, baton_pickup, baton_inbox, baton_view, baton_why), use them and pass your current working directory
 as `cwd`. Otherwise run the `__BATON__` command line as shown.
 
 ## Hand off
@@ -7534,6 +8092,10 @@ as `cwd`. Otherwise run the `__BATON__` command line as shown.
 
 ## Inbox
 baton_inbox, or `__BATON__ inbox`.
+
+## Why is this line here?
+baton_why with `target` like `src/app.py:42`, or `__BATON__ why src/app.py:42`: the handoff that brought the line,
+its brief and the turn that wrote it.
 """
 
 
@@ -7742,6 +8304,26 @@ def main(argv=None):
     p.add_argument("--no-open", action="store_true", help="write it without opening a browser")
     p.add_argument("--cwd", help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_view)
+
+    p = sub.add_parser("why", help="which handoff (who, which AI, the brief, the turn) produced a line of code")
+    p.add_argument("target", metavar="FILE[:LINE]", help="a file, or one line of it (src/app.py:42)")
+    p.add_argument("--all", action="store_true", help="show every matching handoff in full, not just the first")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--fetch", action="store_true", default=None,
+                   help="ask the remote for newer handoffs first (otherwise only if none are known here)")
+    p.add_argument("--no-fetch", dest="fetch", action="store_false", help="never use the network")
+    p.add_argument("-n", "--limit", type=int, default=20, help="FILE without a line: how many handoffs to list")
+    p.add_argument("--cwd", help=argparse.SUPPRESS)
+    p.set_defaults(fn=cmd_why)
+
+    p = sub.add_parser("log", help="past handoffs in this repo, one line each (newest first)")
+    p.add_argument("path", nargs="?", help="only handoffs that changed this file")
+    p.add_argument("-n", "--limit", type=int, default=20, help="how many (0: all)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--fetch", action="store_true", default=None, help="ask the remote for newer handoffs first")
+    p.add_argument("--no-fetch", dest="fetch", action="store_false", help="never use the network")
+    p.add_argument("--cwd", help=argparse.SUPPRESS)
+    p.set_defaults(fn=cmd_log)
 
     p = sub.add_parser("connect", help="connect baton to the AI tools here (Codex, Gemini CLI, Cursor, Copilot, Windsurf)")
     p.add_argument("agents", nargs="*", help="which tools (default: every one found on this computer)")
