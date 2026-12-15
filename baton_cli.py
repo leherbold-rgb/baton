@@ -166,6 +166,10 @@ SECRET_PATTERNS = [(name, re.compile(p)) for name, p in (
 )]
 REDACTED = "[REDACTED-by-baton]"
 ON_WINDOWS = os.name == "nt"
+if ON_WINDOWS:      # a pipe there is cp1252 and baton prints UTF-8 (▸, …): say it in UTF-8, never crash on a glyph
+    for _stream in (sys.stdout, sys.stderr):
+        if _stream is not None and hasattr(_stream, "reconfigure") and not _stream.isatty():
+            _stream.reconfigure(encoding="utf-8", errors="replace")
 AGE_INSTALL = "winget install --id FiloSottile.age" if ON_WINDOWS else "brew install age / apt install age"
 
 
@@ -365,7 +369,10 @@ def child_repos(cwd, transcript=None):
                 text = f.read(32 << 20).decode("utf-8", "replace")
         except OSError:
             pass
-    touched = [d for d in kids if str(d) + "/" in text or str(d) + '"' in text]
+    def mentioned(d):       # as written, JSON-escaped (Windows backslashes) or with forward slashes
+        forms = {str(d), json.dumps(str(d), ensure_ascii=False)[1:-1], d.as_posix()}
+        return any(f + end in text for f in forms for end in ("/", "\\", '"'))
+    touched = [d for d in kids if mentioned(d)]
     return touched or kids
 
 
@@ -1723,7 +1730,7 @@ def store_for(root):
     want = str(common_objects(root)) + "\n"
     if not alt.exists() or alt.read_text(encoding="utf-8") != want:
         alt.parent.mkdir(parents=True, exist_ok=True)
-        alt.write_text(want, encoding="utf-8")
+        alt.write_bytes(want.encode("utf-8"))      # bytes: git reads a Windows "\r\n" as part of the path
     return s
 
 
@@ -6209,6 +6216,9 @@ def try_env(home, encrypt=True):
                 "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0",
                 "CLAUDE_CODE_SESSION_ID": "", "BATON_NOT_BUSY": "1", "BATON_NO_NOTIFY": "1",
                 "BATON_ENCRYPT": "auto" if encrypt else "off"})
+    if ON_WINDOWS:      # Python and most tools find the home folder there through USERPROFILE, not HOME
+        env.update({"USERPROFILE": h, "APPDATA": os.path.join(h, "AppData", "Roaming"),
+                    "LOCALAPPDATA": os.path.join(h, "AppData", "Local")})
     return env
 
 
@@ -7067,8 +7077,9 @@ def gemini_chats_dir(root):
     """Where Gemini CLI looks for this project's sessions: its registered folder, or the sha256-named one it
     migrates from the first time it runs in a project it hasn't seen."""
     root = str(Path(root).resolve())
+    key = root.lower() if ON_WINDOWS else root      # Gemini CLI keys projects by the lower-cased path on Windows
     try:
-        name = json.loads((gemini_home() / "projects.json").read_text(encoding="utf-8")).get("projects", {}).get(root)
+        name = json.loads((gemini_home() / "projects.json").read_text(encoding="utf-8")).get("projects", {}).get(key)
     except (OSError, ValueError, AttributeError):
         name = None
     return gemini_home() / "tmp" / (name or hashlib.sha256(root.encode("utf-8")).hexdigest()) / "chats"
@@ -7682,10 +7693,6 @@ def cmd_connect(args):
 # --------------------------------------------------------------------------- main
 
 def main(argv=None):
-    if ON_WINDOWS:  # a pipe there is cp1252 and baton prints UTF-8 (▸, …): say it in UTF-8, never crash on a glyph
-        for stream in (sys.stdout, sys.stderr):
-            if stream is not None and hasattr(stream, "reconfigure") and not stream.isatty():
-                stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(prog="baton", description="Hand AI coding work (conversation + uncommitted code) to a teammate or their AI, in any tool, and back.")
     ap.add_argument("--version", action="version", version="baton " + VERSION)
     sub = ap.add_subparsers(dest="cmd", metavar="<command>")

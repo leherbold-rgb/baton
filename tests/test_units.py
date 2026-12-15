@@ -226,7 +226,7 @@ class ParentFolder(unittest.TestCase):
                 (d / name / ".git").mkdir(parents=True)
             (d / "notes").mkdir()
             t = d / "s.jsonl"
-            t.write_text('{"cwd":"%s","message":"edit %s/beta/x.py"}\n' % (d, d))
+            t.write_text(json.dumps({"cwd": str(d), "message": "edit %s" % (d / "beta" / "x.py")}) + "\n")
             self.assertEqual(baton.child_repos(d, t), [d / "beta"])
             self.assertEqual(baton.child_repos(d, None), [d / "alpha", d / "beta"])
             self.assertEqual(baton.child_repos(d / "notes", None), [])
@@ -1075,8 +1075,11 @@ class NativeChannels(unittest.TestCase):
             mine, cache = Path(d) / "pipx-bin", Path(d) / "plugins" / "cache" / "baton" / "baton" / "0.9.0" / "bin"
             for folder, said in ((mine, "the baton you have"), (cache, "an old plugin copy")):
                 folder.mkdir(parents=True)
-                (folder / "baton").write_text("#!/bin/sh\necho %s\n" % said)
-                os.chmod(str(folder / "baton"), 0o755)
+                if os.name == "nt":     # what pip/pipx put on PATH there is an .exe; a .cmd stands in for it
+                    (folder / "baton.cmd").write_text("@echo %s\n" % said)
+                else:
+                    (folder / "baton").write_text("#!/bin/sh\necho %s\n" % said)
+                    os.chmod(str(folder / "baton"), 0o755)
             env = dict(os.environ, HOME=d, BATON_HOME=os.path.join(d, ".baton"), BATON_APP=os.path.join(d, "none"))
             for path, want in (([exe.parent, cache, mine], "the baton you have"),
                                ([exe.parent, cache], "baton " + baton.VERSION)):
@@ -1128,9 +1131,10 @@ class Try(unittest.TestCase):
                 "XDG_CONFIG_HOME": "/Users/me/.config", "SSH_AUTH_SOCK": "/tmp/agent", "PATH": "/usr/bin", "LANG": "C"}
         with mock.patch.dict(os.environ, mine, clear=True):
             env = baton.try_env(Path("/sandbox/sam"), encrypt=False)
-        self.assertEqual(env["HOME"], "/sandbox/sam")
+        sam = str(Path("/sandbox/sam"))
+        self.assertEqual(env["HOME"], sam)
         for k in ("BATON_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "BATON_GEMINI_HOME", "XDG_CONFIG_HOME"):
-            self.assertTrue(env[k].startswith("/sandbox/sam/"), k)
+            self.assertTrue(env[k].startswith(sam + os.sep), k)
         for k in ("GIT_DIR", "GH_TOKEN", "SSH_AUTH_SOCK"):
             self.assertNotIn(k, env)
         self.assertEqual(env["GIT_CONFIG_GLOBAL"], os.devnull)
@@ -1169,12 +1173,15 @@ class Try(unittest.TestCase):
             return p.stdout
 
     def test_whole_loop_without_age(self):
-        bindir = tempfile.mkdtemp()
-        try:
-            os.symlink(shutil.which("git"), os.path.join(bindir, "git"))
-            out = self.run_try("--agent", "codex", path=bindir)
-        finally:
-            shutil.rmtree(bindir)
+        if os.name == "nt":     # Git for Windows' cmd\ folder: git and nothing else baton looks for (no age)
+            out = self.run_try("--agent", "codex", path=os.path.dirname(shutil.which("git")))
+        else:
+            bindir = tempfile.mkdtemp()
+            try:
+                os.symlink(shutil.which("git"), os.path.join(bindir, "git"))
+                out = self.run_try("--agent", "codex", path=bindir)
+            finally:
+                shutil.rmtree(bindir)
         self.assertIn("age isn't installed", out)
         self.assertIn("your todo.py has sam's fix: yes", out)
         self.assertIn("Handing it back.", out)
