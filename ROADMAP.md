@@ -26,8 +26,7 @@ GitHub issue for what comes next.
 
 7. **Any AI, Claude optional** (0.10). Hand off from and pick up into Claude Code, Codex and Gemini
    CLI with the conversation converted between them; Cursor, Copilot, Windsurf and any MCP client
-   get code and briefs through `baton mcp`. Where this goes next, and why it matters for the
-   business, is in [docs/IDEAS.md](docs/IDEAS.md).
+   get code and briefs through `baton mcp`.
 
 Ideas and pushback are welcome in the issues.
 

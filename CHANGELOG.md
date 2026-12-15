@@ -2,9 +2,10 @@
 
 ## Unreleased
 
-- **Releases publish themselves.** Pushing a version tag now publishes baton to PyPI (`baton-ai`) and the
-  official MCP registry from GitHub Actions, with no stored API keys (trusted publishing). One-time PyPI
-  setup is in [docs/RELEASING.md](docs/RELEASING.md).
+- **Releases publish themselves.** Pushing a version tag now publishes baton to PyPI and the official MCP
+  registry from GitHub Actions, with no stored API keys (trusted publishing).
+- **The package is now `baton-handover`.** PyPI refused `baton-ai` as too close to an existing project. If you
+  installed with pipx or uv before, `baton update` still names the right package to upgrade.
 - **Clearer first steps, from following the README cold** (a stranger test):
   - A partner name nobody on the repo uses no longer fails quietly. Handing off to `bob` when your teammate's
     baton calls them `b` used to send every conversation unencrypted ("bob hasn't published a key") and never
@@ -18,7 +19,7 @@
   - Setup no longer says encryption covers a teammate who hasn't set up yet, and no longer calls `gh` required:
     without it baton asks GitHub's public API whether a repo is private.
   - README: what your teammate needs, which name `--partner` wants, why you both run setup before the first
-    handoff, `baton init --encrypt required`, and that the package is `baton-ai` (not `baton` on PyPI).
+    handoff, `baton init --encrypt required`, and that the package is `baton-handover` (not `baton` on PyPI).
 
 ## 0.11.0
 
@@ -217,8 +218,7 @@ Trust: you can see what leaves your machine, and only the recipient can read you
 - **Setup shows your rules.** When you choose to let your teammate's work continue on your plan,
   setup shows the usage limits, what's safe / stop-and-ask / never, and the off switch.
 - The README is restructured around send / receive / keep moving / your rules; the full reference
-  moved to [docs/REFERENCE.md](docs/REFERENCE.md). New: [docs/DEMO.md](docs/DEMO.md) and
-  [docs/TESTING-WITH-A-TEAMMATE.md](docs/TESTING-WITH-A-TEAMMATE.md).
+  moved to [docs/REFERENCE.md](docs/REFERENCE.md). New: a demo script and a two-machine test checklist.
 - The installer installs age with Homebrew when it's missing; CI installs it everywhere.
 
 ## 0.8.0

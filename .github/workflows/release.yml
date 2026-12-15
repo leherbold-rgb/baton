@@ -1,6 +1,6 @@
-# Publishes a tagged release to PyPI (as baton-ai) and to the official MCP registry.
+# Publishes a tagged release to PyPI (as baton-handover) and to the official MCP registry.
 # No API keys or secrets: both use GitHub's OIDC token ("trusted publishing").
-# One-time setup on PyPI, then re-run this for the tag (see docs/RELEASING.md).
+# One-time setup on PyPI, then re-run this for the tag (see RELEASING.md in the private docs).
 name: release
 
 on:
@@ -53,7 +53,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/p/baton-ai
+      url: https://pypi.org/p/baton-handover
     permissions:
       id-token: write     # trusted publishing: no PyPI token anywhere
     steps:
@@ -89,9 +89,9 @@ jobs:
         run: |
           v=${TAG#v}
           for i in $(seq 30); do
-            curl -fsS -o /dev/null "https://pypi.org/pypi/baton-ai/$v/json" && exit 0
+            curl -fsS -o /dev/null "https://pypi.org/pypi/baton-handover/$v/json" && exit 0
             sleep 10
           done
-          echo "baton-ai $v isn't on PyPI after 5 minutes"; exit 1
+          echo "baton-handover $v isn't on PyPI after 5 minutes"; exit 1
       - run: ./mcp-publisher login github-oidc
       - run: ./mcp-publisher publish --skip-existing
