@@ -931,7 +931,9 @@ def find_transcript(root, session_id=None, transcript=None):
     cands = sessions_under(root)
     if not cands:
         die("no Claude Code session found for %s.\n"
-            "  Start one there first, or pass --session <id>." % root)
+            "  Start one there first, or pass --session <id>.\n"
+            "  Working in another tool? baton push --agent codex|gemini|cursor|copilot  (--note \"...\" for a brief)"
+            % root)
     return max(cands, key=lambda p: p.stat().st_mtime)
 
 
@@ -1344,7 +1346,7 @@ def teammate_keys(store, metas, who, first_sight=True, skip=None):
                         "turned encryption off, run `baton keys trust %s`; if not, someone may be trying to read your "
                         "handoff" % (who, len(known[who]), who))
     if not pubs:
-        return [], [], "%s hasn't published an encryption key yet (they need baton 0.9 and age)" % who
+        return [], [], "%s hasn't published an encryption key yet (they get one by running `baton setup` with age installed)" % who
     pinned = known.get(who)
     if pinned is None:
         if not first_sight:
@@ -1519,6 +1521,16 @@ def plan_encryption(root, cfg, to):
                     "baton keys trust %s" % (who, ", ".join(new), who), err=True)
         elif to:
             why = err
+            if err and "hasn't published" in err and who not in metas:
+                try:
+                    seen = {r.split("/")[2] for r in sgit(store, "for-each-ref", "--format=%(refname)",
+                                                          "refs/baton-remote/").splitlines() if r.count("/") >= 3}
+                except BatonError:
+                    seen = set()
+                others = sorted(set(base_name(w) for w in set(metas) | seen) - {me, who})
+                if others:
+                    why += (". Nobody called %s uses baton on this repo yet, but %s does: if that's who you meant, "
+                            "run `baton init --partner %s`" % (who, ", ".join(others[:5]), others[0]))
     if why or (len(names) < 2 and not (to and base_name(to) == me and len(keys) > 1)):
         return None, why or blocked or "no teammate has published an encryption key yet", []
     return keys, names, classic
@@ -6054,12 +6066,14 @@ def cmd_setup(args):
             save_config(cfg)
     say("  · works through a PRIVATE git repo you and your teammate share (baton refuses public ones)")
     if my_age_key():
-        say("  ✓ conversations are encrypted so only the person you hand off to can read them")
+        say("  ✓ conversations are encrypted to each teammate who has run baton setup too (until then, the "
+            "handoff says it isn't)")
     else:
         say("  ! install age to encrypt conversations to their recipient (%s);" % AGE_INSTALL)
         say("    until then, anyone who can read the repo can read handoff conversations")
     if not shutil.which("gh"):
-        say("  ! GitHub CLI not found - baton needs it to confirm GitHub repos are private before pushing (%s, then gh auth login)" % GH_INSTALL)
+        say("  · GitHub CLI not found (optional: baton asks GitHub's public API whether a repo is private; gh makes "
+            "that check sturdier and adds pickup links: %s, then gh auth login)" % GH_INSTALL)
 
     roots = repos_with_sessions()
     stuck = []
@@ -6243,13 +6257,13 @@ def cmd_policy(args):
     return 0
 
 
-SHORT_GUIDE = """baton: the three things you'll actually use
+SHORT_GUIDE = """baton: what you'll actually use
 
   /handoff              hand this work to {partner}; Claude writes the brief
                         (this also happens on its own when your usage runs out)
   /pickup               take over {partner}'s latest handoff: same code, same conversation
   baton inbox           everything waiting for you, running or done, across all your repos
-  baton chat {partner}       when you're out of credits: watch {partner}'s Claude work on it, and talk to it
+  {chat}when you're out of credits: watch {partner}'s Claude work on it, and talk to it
 
 Needs: a PRIVATE repo you both can push to (handoffs carry your conversation and code).
 Everything else happens on its own. Every command:  baton guide --all
@@ -6260,7 +6274,9 @@ Rehearse it alone first:  baton try  (a pretend teammate, in a sandbox, about a 
 def cmd_guide(args):
     cfg = load_config()
     if not getattr(args, "all", False):
-        say(SHORT_GUIDE.format(partner=cfg.get("partner") or "your teammate").rstrip())
+        mate = cfg.get("partner")
+        say(SHORT_GUIDE.format(partner=mate or "your teammate",
+                               chat=("baton chat %s" % (mate or "<teammate>")).ljust(21) + " ").rstrip())
         return 0
     say(GUIDE.format(version=VERSION, name=cfg["name"], partner=cfg.get("partner") or "your teammate",
                      threshold=cfg["threshold"], remind=cfg.get("brief_reminder_at") or 75).rstrip())
@@ -6549,10 +6565,13 @@ def cmd_try(args):
     if not has_age:
         say("  Install age (%s) and handoffs are end-to-end encrypted, too." % AGE_INSTALL)
     say("\nNow for real (a private repo you both can push to):")
-    if not shutil.which("baton"):        # ran without installing (uvx)
-        say("  0. install:             pipx install git+https://github.com/leherbold-rgb/baton   (Claude Code plugin: "
-            "see the README)")
-    say("  1. you, in that repo:   baton setup --partner <their name>   (prints the one line your teammate runs)")
+    on_path = shutil.which("baton")
+    if not on_path or ("archive-v" in sys.prefix and      # uvx: its throwaway env's baton is on PATH only for this run
+                       os.path.realpath(on_path).startswith(os.path.realpath(sys.prefix))):
+        say("  0. install:             %s install git+https://github.com/leherbold-rgb/baton   (Claude Code plugin: "
+            "see the README)" % ("uv tool" if os.environ.get("UV") else "pipx"))
+    say("  1. you, in that repo:   baton setup --partner <their name>   (prints the one line your teammate runs;")
+    say("                          their name is the one their own `baton setup` shows as \"set up as '...'\")")
     say("  2. you, when you stop:  %s" % ("/handoff in Claude Code   (or: baton push)" if agent == "claude" else
                                          "baton push --agent %s" % agent))
     say("  3. your teammate:       /pickup   (or: baton pull)")
@@ -8382,7 +8401,12 @@ def cmd_connect(args):
 # --------------------------------------------------------------------------- main
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="baton", description="Hand AI coding work (conversation + uncommitted code) to a teammate or their AI, in any tool, and back.")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["help"]:                    # `baton help` and `baton help push` read like every other CLI's
+        argv = argv[1:2] + ["--help"]
+    ap = argparse.ArgumentParser(prog="baton", description="Hand AI coding work (conversation + uncommitted code) to a teammate or their AI, in any tool, and back.",
+                                 epilog="New here? `baton try` shows a whole handoff in about a minute, alone. "
+                                        "The everyday commands: `baton guide`.")
     ap.add_argument("--version", action="version", version="baton " + VERSION)
     sub = ap.add_subparsers(dest="cmd", metavar="<command>")
 
@@ -8564,7 +8588,8 @@ def main(argv=None):
     p.add_argument("n", nargs="?")
     p.add_argument("--force", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_inbox)
-    p = sub.add_parser("gate", help=argparse.SUPPRESS)
+    p = sub.add_parser("gate")
+    sub._choices_actions = [a for a in sub._choices_actions if a.dest not in ("gate",)]
     p.add_argument("--owner", required=True)
     p.set_defaults(fn=cmd_gate)
     p = sub.add_parser("lend", help="cap how much of your Claude usage a teammate's night runs may use")
@@ -8644,9 +8669,6 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if not getattr(args, "fn", None):
         ap.print_help()
-        if not (BATON_HOME / "config.json").exists():
-            say("\nNew here? Start with:  baton try\n  a whole handoff in about a minute, on this computer, with a "
-                "pretend teammate.\n  Nothing leaves your machine and nothing of yours is touched.")
         return 0
     if args.fn is not cmd_try:                  # try never touches your real baton home
         try:                                    # transcripts, briefs and tokens live here: owner-only

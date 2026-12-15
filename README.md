@@ -37,6 +37,8 @@ you ──/handoff──▶ teammate (same conversation + code)  ──▶ back 
 
 > **Needs a private Git repo you both can push to.** Handoffs carry your conversation and your
 > uncommitted code. baton refuses to use a public repo, or a host it can't confirm is private.
+> Your teammate needs the same: access to that repo, git, Python 3.8+ and, for encryption,
+> [age](https://age-encryption.org). No account, no server, nothing to sign up for.
 
 ## Quick start: one command each
 
@@ -50,6 +52,15 @@ In Claude Code, each of you runs:
 
 Setup asks one question: *when your teammate runs out of usage, should your Claude keep their work
 going?* That's it. The plugin brings the `baton` command with it; no separate install.
+
+Two things that trip people up:
+
+- **`<the other person's name>` is the name baton uses for them**, which their own setup prints
+  ("set up as 'sam'"): their GitHub login if they have `gh`, otherwise the first word of their git
+  `user.name`. Got it wrong? `baton init --partner <name>`.
+- **Both of you run setup before the first handoff.** Setup publishes your encryption key to the
+  repo; until your teammate's key is there, a handoff to them can't be encrypted, and baton says so
+  in its receipt instead.
 
 **In Gemini CLI**, install the extension, then ask Gemini to "set up baton with <teammate>":
 
@@ -73,7 +84,7 @@ curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh
 
 That connects every AI tool it finds on your computer. Prefer a package manager?
 `pipx install git+https://github.com/leherbold-rgb/baton` (or `uv tool install git+https://github.com/leherbold-rgb/baton`),
-then `baton setup`.
+then `baton setup --partner <name>`.
 
 ## Send work
 
@@ -168,6 +179,9 @@ you're using Claude yourself, or while your computer is busy.
   baton sees it, and baton refuses to send if it ever changes unexpectedly. This needs
   [age](https://age-encryption.org) (`brew install age`). Without it, baton tells you clearly that
   the conversation is readable by anyone with repo access.
+- **Your teammate needs a key before you hand off.** They get one by running `baton setup` with age
+  installed. Hand off before that, and the conversation goes unencrypted (the receipt and the
+  preview before sending say so). To refuse instead: `baton init --encrypt required`.
 - **The code and the short brief are not encrypted.** Anyone who can read the repo can read your
   uncommitted code (just like a pushed branch) and the brief.
 - **Secrets are redacted before anything leaves your machine,** tested against 38 kinds of keys,
@@ -183,7 +197,8 @@ you're using Claude yourself, or while your computer is busy.
   and need git and Python 3.8+; the first setup installs it to `~/.baton/app` for hooks and other tools.
 - **From any terminal:** `curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh | bash`
 - **With pipx or uv:** `pipx install git+https://github.com/leherbold-rgb/baton`, then `baton setup`.
-  Update with `pipx upgrade baton-ai`.
+  The package is called `baton-ai`, so update with `pipx upgrade baton-ai`. It isn't on PyPI yet;
+  `pip install baton` gets an unrelated project.
 - **Requirements:** git and Python 3.8+ (both come with macOS's command line tools).
   [age](https://age-encryption.org) is recommended (encryption; 1.3 or newer, which apt doesn't have yet, to send to a
   teammate whose age made a post-quantum key); the GitHub CLI `gh` is optional

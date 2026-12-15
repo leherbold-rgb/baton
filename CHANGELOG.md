@@ -5,6 +5,20 @@
 - **Releases publish themselves.** Pushing a version tag now publishes baton to PyPI (`baton-ai`) and the
   official MCP registry from GitHub Actions, with no stored API keys (trusted publishing). One-time PyPI
   setup is in [docs/RELEASING.md](docs/RELEASING.md).
+- **Clearer first steps, from following the README cold** (a stranger test):
+  - A partner name nobody on the repo uses no longer fails quietly. Handing off to `bob` when your teammate's
+    baton calls them `b` used to send every conversation unencrypted ("bob hasn't published a key") and never
+    reach them. The push now names who does use baton on the repo and the `baton init --partner` line to fix it.
+  - "hasn't published an encryption key" says how they get one (`baton setup` with age), not "they need baton 0.9".
+  - `baton try` run through `uvx` now tells you to install baton before step 1 (uvx's copy is gone afterwards),
+    and says which name to pass to `--partner`.
+  - `baton help` (and `baton help push`) work; `baton --help` ends with where to start; the hidden `gate`
+    command no longer shows up as `==SUPPRESS==` in the command list.
+  - No Claude Code session in this folder? The error now points Codex, Gemini CLI and Cursor users to `--agent`.
+  - Setup no longer says encryption covers a teammate who hasn't set up yet, and no longer calls `gh` required:
+    without it baton asks GitHub's public API whether a repo is private.
+  - README: what your teammate needs, which name `--partner` wants, why you both run setup before the first
+    handoff, `baton init --encrypt required`, and that the package is `baton-ai` (not `baton` on PyPI).
 
 ## 0.11.0
 
