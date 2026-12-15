@@ -1166,7 +1166,8 @@ class Try(unittest.TestCase):
             if path:
                 env["PATH"] = path
             p = subprocess.run([sys.executable, str(HERE.parent / "baton"), "try", "--fast"] + list(extra), env=env,
-                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                               timeout=180)
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertEqual(list(home.iterdir()), [], "baton try wrote to the real home")
             self.assertEqual(list(tmp.iterdir()), [], "baton try left its sandbox behind")

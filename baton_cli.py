@@ -69,13 +69,27 @@ def _launcher():
     if here.exists():
         return here
     running = Path(os.path.abspath(sys.argv[0])) if sys.argv and sys.argv[0] else None
-    if running and running.name == "baton" and running.is_file():
+    if running and running.name.lower() in ("baton", "baton.exe") and running.is_file():   # .exe: pip on Windows
         return running      # this install's own script, even when a hook runs it without it on PATH
     found = shutil.which("baton")
     return Path(found) if found else here
 
 
 SELF = _launcher()
+
+
+def self_cmd():
+    """The argv that runs this baton: pip's baton.exe on Windows runs by itself, the `baton` script through Python."""
+    return [str(SELF)] if SELF.suffix.lower() == ".exe" else [sys.executable, str(SELF)]
+
+
+def shell_cmd(exe):
+    """baton as a word in a command line that a shell runs (hooks, the statusline, skills). Claude Code runs those
+    in Git Bash on Windows: forward slashes (a backslash is an escape there), Python in front of a script."""
+    if not ON_WINDOWS:
+        return shlex.quote(str(exe))
+    words = [str(exe)] if str(exe).lower().endswith(".exe") else [sys.executable, str(exe)]
+    return " ".join(('"%s"' if " " in w else "%s") % w.replace("\\", "/") for w in words)
 GIT_TIMEOUT = int(os.environ.get("BATON_GIT_TIMEOUT", "60"))
 NET_TIMEOUT = int(os.environ.get("BATON_NET_TIMEOUT", "180"))
 SF_DATALESS = 0x40000000   # macOS: file content lives only in iCloud
@@ -297,13 +311,25 @@ def stuck_hint(cwd):
             "  If this folder is in iCloud (Documents/Desktop), run:  baton doctor --fix" % (cwd or "this repo"))
 
 
+def _untext(b):
+    """Bytes to str like text=True does (UTF-8, universal newlines)."""
+    if not isinstance(b, bytes):
+        return b
+    return b.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _run_git(args, cwd, env, input, timeout, text):
+    # Bytes both ways: text-mode stdin on Windows writes "\n" as "\r\n", which mktree and update-index keep in names
+    if isinstance(input, str):
+        input = input.encode("utf-8")
     try:
-        return subprocess.run(["git", *args], cwd=None if cwd is None else str(cwd), env=env, input=input,
-                              capture_output=True, text=text, encoding="utf-8" if text else None,
-                              errors="replace" if text else None, timeout=timeout or GIT_TIMEOUT)
+        p = subprocess.run(["git", *args], cwd=None if cwd is None else str(cwd), env=env, input=input,
+                           capture_output=True, timeout=timeout or GIT_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise GitStuck(stuck_hint(cwd))
+    if text:
+        p.stdout, p.stderr = _untext(p.stdout), _untext(p.stderr)
+    return p
 
 
 def _git_fail(args, cwd, err):
@@ -1983,7 +2009,7 @@ def spawn_detached(argv):
     log.flush()
     # Windows has no sessions: a detached process in its own group outlives the hook that started it instead
     flags = {"creationflags": 0x00000008 | 0x00000200} if ON_WINDOWS else {"start_new_session": True}
-    subprocess.Popen([sys.executable, str(SELF), *argv], stdin=subprocess.DEVNULL, stdout=log,
+    subprocess.Popen(self_cmd() + list(argv), stdin=subprocess.DEVNULL, stdout=log,
                      stderr=log, close_fds=True, **flags)
 
 
@@ -4393,7 +4419,7 @@ def brief_reminder():
             return 0
         st["brief_reminded"] = True
         save_state(sid, st)
-        exe = shlex.quote(str(SELF))
+        exe = shell_cmd(SELF)
         ctx_text = ("[baton] This session is at %d%% of its context. After you finish the user's current request, "
                     "quietly update the handoff brief so a teammate or a cloud agent could take over if usage runs "
                     "out: write it to a temp file (`mktemp \"${TMPDIR:-/tmp}/baton-brief.XXXXXX\"`) using the "
@@ -4557,7 +4583,7 @@ def run_night_shift(root, cfg, who, meta, claude_bin, message=None, resume=None,
             sid = resume.get("sid")
             lf.write("continuing the previous night run (session %s)\n" % sid)
         else:
-            p = subprocess.run([sys.executable, str(SELF), "pull", "--from", who, "--force", "--branch-as", branch],
+            p = subprocess.run(self_cmd() + ["pull", "--from", who, "--force", "--branch-as", branch],
                                cwd=str(wt), stdout=lf, stderr=lf, env=env)
             if p.returncode != 0:
                 lf.write("pull failed\n")
@@ -4643,7 +4669,7 @@ def run_night_shift(root, cfg, who, meta, claude_bin, message=None, resume=None,
                 bf.write("\n\n_baton night shift on %s's machine: %s%s._\n" % (
                     cfg_me, "stopped early, " + stopped if stopped else "finished",
                     "; used " + ", ".join("%.1f%% of the %s window" % (v, w.replace("_", "-")) for w, v in used.items()) if used else ""))
-        push = [sys.executable, str(SELF), "push", "--as", "%s-night" % cfg_me, "--to", who]
+        push = self_cmd() + ["push", "--as", "%s-night" % cfg_me, "--to", who]
         push += ["--brief", str(brief_file)] if brief_file.exists() else ["--note", "night shift finished; no brief written (see the conversation)"]
         push += ["--session", sid] if sid else []
         lf.write("[%s] handing back\n" % now_iso())
@@ -5836,7 +5862,7 @@ def is_ours(cmd):
 
 
 def install_claude(cfg):
-    exe = shlex.quote(not_a_cache_copy(SELF))       # before anything is written
+    exe = shell_cmd(not_a_cache_copy(SELF))         # before anything is written
     settings = CLAUDE_HOME / "settings.json"
     data = json.loads(settings.read_text(encoding="utf-8")) if settings.exists() else {}
     if settings.exists():
@@ -6596,7 +6622,7 @@ def cmd_update(args):
     after = git("rev-parse", "--short", "HEAD", cwd=app)
     say("baton ▸ %s" % ("already up to date (%s)" % after if before == after else "updated %s -> %s" % (before, after)))
     if before != after:
-        subprocess.run([sys.executable, str(SELF), "install"], capture_output=True)
+        subprocess.run(self_cmd() + ["install"], capture_output=True)
     return 0
 
 
@@ -7591,7 +7617,8 @@ def baton_command():
     Never a plugin's cache copy (the Claude Code plugin puts one on PATH): hooks wired to it would break on update."""
     found = shutil.which("baton")
     found = Path(found).resolve() if found else None
-    return str(found) if found and found.name == "baton" and not in_plugin_cache(found) else not_a_cache_copy(SELF)
+    ok = found and found.name.lower() in ("baton", "baton.exe") and not in_plugin_cache(found)
+    return str(found) if ok else not_a_cache_copy(SELF)
 
 
 def connect_targets():
@@ -7616,11 +7643,15 @@ TOML_BLOCK_RX = re.compile(r"(?ms)^\[mcp_servers\.baton\]\n.*?(?=^\[|\Z)")
 
 def write_mcp_config(path, kind, agent, exe, remove=False):
     """Add (or remove) baton's MCP server in one tool's config, keeping everything else and a backup."""
+    # These tools start the server without a shell: on Windows that needs a real .exe, so a script goes via Python
+    cmd, argv = ((sys.executable, [exe, "mcp"]) if ON_WINDOWS and not str(exe).lower().endswith(".exe")
+                 else (exe, ["mcp"]))
     old = path.read_text(encoding="utf-8") if path.exists() else ""
     if kind == "toml":
         new = TOML_BLOCK_RX.sub("", old).rstrip("\n")
         if not remove:
-            new += ("\n\n" if new else "") + "[mcp_servers.baton]\ncommand = %s\nargs = [\"mcp\"]\n" % json.dumps(exe)
+            new += ("\n\n" if new else "") + "[mcp_servers.baton]\ncommand = %s\nargs = %s\n" % (
+                json.dumps(cmd), json.dumps(argv))
         new = new + "\n" if new and not new.endswith("\n") else new
     else:
         try:
@@ -7630,7 +7661,7 @@ def write_mcp_config(path, kind, agent, exe, remove=False):
         servers = data.setdefault("mcpServers", {})
         servers.pop("baton", None)
         if not remove:
-            entry = {"command": exe, "args": ["mcp"]}
+            entry = {"command": cmd, "args": argv}
             if agent == "copilot":
                 entry.update({"type": "local", "tools": ["*"]})
             servers["baton"] = entry
