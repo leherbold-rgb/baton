@@ -143,6 +143,7 @@ jobs:
           retention-days: 3
   xos-send:
     needs: xos-init
+    if: ${{ !cancelled() }}      # one pair failing mustn't skip the others
     strategy:
       fail-fast: false
       matrix:
@@ -169,6 +170,7 @@ jobs:
           retention-days: 3
   xos-receive:
     needs: xos-send
+    if: ${{ !cancelled() }}      # one pair failing mustn't skip the others
     strategy:
       fail-fast: false
       matrix:
@@ -195,6 +197,7 @@ jobs:
           retention-days: 3
   xos-back:
     needs: xos-receive
+    if: ${{ !cancelled() }}      # one pair failing mustn't skip the others
     strategy:
       fail-fast: false
       matrix:

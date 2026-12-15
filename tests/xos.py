@@ -129,6 +129,7 @@ def push_checks(out, name, partner):
 
 
 def main():
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")      # Windows' console default is cp1252
     state, mode, name, partner = Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3], sys.argv[4]
     reply = "--reply" in sys.argv
     rmtree(X)
