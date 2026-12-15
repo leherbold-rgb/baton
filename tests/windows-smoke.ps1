@@ -74,6 +74,7 @@ try {
     $w = (& $Baton watch --from ana 2>&1) -join "`n"
     Check (($LASTEXITCODE -ne 0) -and ($w -match "WSL") -and ($w -notmatch "Traceback")) "baton watch explains it needs WSL"
     Write-Output "windows smoke: all good"
+    $global:LASTEXITCODE = 0        # the refused `baton watch` above left 1 here
 } finally {
     Set-Location ([IO.Path]::GetTempPath())
     Remove-Item -Recurse -Force $T -ErrorAction SilentlyContinue

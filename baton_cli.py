@@ -83,6 +83,14 @@ def self_cmd():
     return [str(SELF)] if SELF.suffix.lower() == ".exe" else [sys.executable, str(SELF)]
 
 
+def shell_quote(word):
+    """Quote a path for a command line we print for you to paste: PowerShell and cmd on Windows take "double
+    quotes" (cmd doesn't know 'single' ones); elsewhere POSIX quoting."""
+    if not ON_WINDOWS:
+        return shlex.quote(word)
+    return '"%s"' % word if re.search(r"[\s&()^%!;,'`$]", word) else word
+
+
 def shell_cmd(exe):
     """baton as a word in a command line that a shell runs (hooks, the statusline, skills). Claude Code runs those
     in Git Bash on Windows: forward slashes (a backslash is an escape there), Python in front of a script."""
@@ -406,7 +414,7 @@ def child_repos(cwd, transcript=None):
 def not_in_repo(cwd, transcript, local):
     """Why a manual push from outside any repo sent nothing, and the exact way out."""
     kids = child_repos(cwd, transcript)
-    repo = shlex.quote(str(kids[0])) if len(kids) == 1 else "<repo>"
+    repo = shell_quote(str(kids[0])) if len(kids) == 1 else "<repo>"
     msg = ("not sent: %s isn't inside a git repo (a Claude session started in a parent folder?), "
            "so the conversation is only backed up locally:\n  %s\n" % (cwd, local))
     if len(kids) > 1:
@@ -1183,7 +1191,7 @@ def check_visibility(root, cfg):
             return
         die("baton can't check whether %s repos are private, so it won't push session transcripts to %s.\n"
             "  If this repo is private, confirm it once (only this remote is trusted):\n"
-            "    cd %s && baton init --private" % (host, scrub_url(push_url), shlex.quote(str(root))))
+            "    cd %s && baton init --private" % (host, scrub_url(push_url), shell_quote(str(root))))
     if "github.com" not in push_url:            # an SSH alias for github.com: ask GitHub about the real repo
         m = re.search(r"[:/]([^/:]+/[^/]+?)(?:\.git)?/?$", push_url)
         url = "https://github.com/%s" % m.group(1) if m else url
@@ -3119,7 +3127,7 @@ def cmd_pull(args):
              % ", ".join(risky[:12]) + (" +%d more" % (len(risky) - 12) if len(risky) > 12 else ""), mark="!")
     tick("undo", "baton undo  (puts everything back the way it was before this pull)", mark="↺")
     if sid:
-        tick("resume", "cd %s && claude --resume %s" % (shlex.quote(str(dest_cwd)), shlex.quote(sid)), mark="→")
+        tick("resume", "cd %s && claude --resume %s" % (shell_quote(str(dest_cwd)), shell_quote(sid)), mark="→")
         say("                  (VS Code: open the folder, then pick it from Claude's past conversations)")
     tick("hand back", "/handoff in Claude, or baton push%s" % (": it goes back to %s" % back_to if back_to else ""),
          mark="→")
@@ -4211,7 +4219,7 @@ def fix_icloud(old_root, cfg, dest=None):
         say("           " + n)
     del MIGRATE_NOTES[:]
     say("")
-    say("  open it  code %s      (or: cd %s && claude --resume)" % (shlex.quote(str(dest)), shlex.quote(str(dest))))
+    say("  open it  code %s      (or: cd %s && claude --resume)" % (shell_quote(str(dest)), shell_quote(str(dest))))
     say("  The iCloud copy was left untouched - delete it whenever you like.")
     return dest
 
@@ -7301,7 +7309,7 @@ def install_for_agent(target, root, meta, raw, who):
             text = codex_session_text(converted_turns(meta, raw, who), sid, dest)
         same = sorted((codex_home() / "sessions").rglob("rollout-*%s.jsonl" % sid)) if (codex_home() / "sessions").is_dir() else []
         path = same[0] if same else codex_session_path(sid)
-        cmd = "cd %s && codex resume %s" % (shlex.quote(dest), sid)
+        cmd = "cd %s && codex resume %s" % (shell_quote(dest), sid)
     elif target == "gemini":
         text = gemini_session_text(None if fmt == "gemini-chat-jsonl" else converted_turns(meta, raw, who), sid, root,
                                    raw_same=raw if fmt == "gemini-chat-jsonl" else None)
@@ -7310,7 +7318,7 @@ def install_for_agent(target, root, meta, raw, who):
         path = same[0] if same else chats / ("session-%s-%s.jsonl" % (dt.datetime.now().strftime("%Y-%m-%dT%H-%M"), sid[:8]))
         if path.suffix == ".json":
             path = path.with_suffix(".jsonl")
-        cmd = "cd %s && gemini --resume %s" % (shlex.quote(str(root)), sid)
+        cmd = "cd %s && gemini --resume %s" % (shell_quote(str(root)), sid)
     else:
         raise BatonError("baton can't write %s sessions" % agent_name(target))
     path.parent.mkdir(parents=True, exist_ok=True)

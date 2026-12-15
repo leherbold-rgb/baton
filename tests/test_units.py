@@ -1130,8 +1130,11 @@ class Windows(unittest.TestCase):
         with mock.patch.object(baton, "ON_WINDOWS", True):
             self.assertEqual(baton.shell_cmd(r"C:\Users\a b\Scripts\baton.exe"), '"C:/Users/a b/Scripts/baton.exe"')
             self.assertTrue(baton.shell_cmd(r"C:\Users\ab\baton").endswith(" C:/Users/ab/baton"))   # via Python
+            self.assertEqual(baton.shell_quote(r"C:\Users\a b\app"), r'"C:\Users\a b\app"')     # cmd has no '...'
+            self.assertEqual(baton.shell_quote(r"C:\Users\ab\app"), r"C:\Users\ab\app")
         with mock.patch.object(baton, "ON_WINDOWS", False):
             self.assertEqual(baton.shell_cmd("/opt/my apps/baton"), "'/opt/my apps/baton'")
+            self.assertEqual(baton.shell_quote("/opt/my apps"), "'/opt/my apps'")
 
     def test_session_files_are_written_with_lf(self):
         with tempfile.TemporaryDirectory() as d:
