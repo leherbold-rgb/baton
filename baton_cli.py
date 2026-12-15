@@ -165,12 +165,21 @@ SECRET_PATTERNS = [(name, re.compile(p)) for name, p in (
     ("docker token", r"dckr_pat_[A-Za-z0-9_\-]{20,}"),
 )]
 REDACTED = "[REDACTED-by-baton]"
-MACHINE = hashlib.sha1(os.uname().nodename.encode("utf-8", "replace")).hexdigest()[:10]
+ON_WINDOWS = os.name == "nt"
+AGE_INSTALL = "winget install --id FiloSottile.age" if ON_WINDOWS else "brew install age / apt install age"
+
+
+def nodename():
+    """This computer's name (os.uname() doesn't exist on Windows; platform.node() asks the same OS call)."""
+    return os.uname().nodename if hasattr(os, "uname") else importlib.import_module("platform").node()
+
+
+MACHINE = hashlib.sha1(nodename().encode("utf-8", "replace")).hexdigest()[:10]
 
 
 def key_machine():
     """Which machine an encryption key belongs to: this computer and this baton home (two accounts = two machines)."""
-    return hashlib.sha1(("%s|%s" % (os.uname().nodename, BATON_HOME)).encode("utf-8", "replace")).hexdigest()[:10]
+    return hashlib.sha1(("%s|%s" % (nodename(), BATON_HOME)).encode("utf-8", "replace")).hexdigest()[:10]
 
 # Secrets whose *value* sits after a recognisable prefix: keep the prefix, scrub the value.
 _ENV_VALUE_SKIP = re.compile(r"^(?:process\.env|os\.environ|os\.getenv|import\.meta|env\(|getenv|\$|<|\{|%|None|null|true|false|undefined|string|str|your[_-])", re.I)
@@ -287,7 +296,8 @@ def stuck_hint(cwd):
 def _run_git(args, cwd, env, input, timeout, text):
     try:
         return subprocess.run(["git", *args], cwd=None if cwd is None else str(cwd), env=env, input=input,
-                              capture_output=True, text=text, timeout=timeout or GIT_TIMEOUT)
+                              capture_output=True, text=text, encoding="utf-8" if text else None,
+                              errors="replace" if text else None, timeout=timeout or GIT_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise GitStuck(stuck_hint(cwd))
 
@@ -384,7 +394,7 @@ def find_git_root(path):
 def repo_root(path):
     try:
         p = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=str(path),
-                           capture_output=True, text=True, timeout=GIT_TIMEOUT)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise GitStuck(stuck_hint(path))
     if p.returncode == 0:
@@ -518,6 +528,9 @@ def path_rewriter(pairs):
 
 def within(child, parent):
     c, p = str(child).rstrip("/"), str(parent).rstrip("/")
+    if ON_WINDOWS:     # C:\Users and c:/users are one folder there
+        c, p = (os.path.normcase(x).rstrip("\\") for x in (child, parent))
+        return c == p or c.startswith(p + "\\")
     return c == p or c.startswith(p + "/")
 
 
@@ -539,7 +552,7 @@ def load_config():
     f = BATON_HOME / "config.json"
     if f.exists():
         try:
-            saved = json.loads(f.read_text())
+            saved = json.loads(f.read_text(encoding="utf-8"))
         except ValueError as e:
             die("%s isn't valid JSON (%s). Fix it, or delete it and run `baton setup`." % (f, e))
         if not isinstance(saved, dict):
@@ -550,7 +563,7 @@ def load_config():
             saved.pop("exclude_untracked")      # ...and the old, shorter exclude list
         cfg.update(saved)
     if not cfg["name"]:
-        cfg["name"] = slug(os.environ.get("USER") or "me")
+        cfg["name"] = slug(os.environ.get("USER") or os.environ.get("USERNAME") or "me")
     if os.environ.get("BATON_ENCRYPT") in ENCRYPT_MODES:
         cfg["encrypt"] = os.environ["BATON_ENCRYPT"]
     if os.environ.get("CLAUDE_CODE_REMOTE") == "true":
@@ -566,24 +579,24 @@ def save_config(cfg):
         out["wake"] = {k: v for k, v in out["wake"].items() if not (isinstance(v, dict) and v.get("shared"))}
         if not out["wake"]:
             out.pop("wake")
-    (BATON_HOME / "config.json").write_text(json.dumps(out, indent=2) + "\n")
+    (BATON_HOME / "config.json").write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
 
 
 def detect_name():
     if shutil.which("gh"):
         try:
-            p = subprocess.run(["gh", "api", "user", "-q", ".login"], capture_output=True, text=True, timeout=10)
+            p = subprocess.run(["gh", "api", "user", "-q", ".login"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
             if p.returncode == 0 and p.stdout.strip():
                 return slug(p.stdout.strip())
         except subprocess.TimeoutExpired:
             pass
     try:
-        p = subprocess.run(["git", "config", "--global", "user.name"], capture_output=True, text=True, timeout=5)
+        p = subprocess.run(["git", "config", "--global", "user.name"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
         if p.stdout.strip():
             return slug(p.stdout.split()[0])
     except subprocess.TimeoutExpired:
         pass
-    return slug(os.environ.get("USER") or "me")
+    return slug(os.environ.get("USER") or os.environ.get("USERNAME") or "me")
 
 
 # --------------------------------------------------------------------------- iCloud
@@ -609,7 +622,7 @@ def finder_syncs_desktop_documents():
         return False
     for key in ("FXICloudDriveDocuments", "FXICloudDriveDesktop"):
         try:
-            p = subprocess.run(["defaults", "read", "com.apple.finder", key], capture_output=True, text=True, timeout=5)
+            p = subprocess.run(["defaults", "read", "com.apple.finder", key], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
             if p.stdout.strip() == "1":
                 return True
         except (subprocess.TimeoutExpired, OSError):
@@ -633,7 +646,7 @@ def icloud_location(path):
 def git_dir_of(root):
     g = Path(root) / ".git"
     if g.is_file():
-        m = re.match(r"gitdir:\s*(.+)", g.read_text().strip())
+        m = re.match(r"gitdir:\s*(.+)", g.read_text(encoding="utf-8").strip())
         if m:
             return (Path(root) / m.group(1).strip()).resolve()
     return g
@@ -1025,7 +1038,7 @@ def gh_repo(root, cfg, url=None):
         return None, None
     cache_f = BATON_HOME / "visibility.json"
     try:
-        cache = json.loads(cache_f.read_text())
+        cache = json.loads(cache_f.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         cache = {}
     hit = cache.get(url)
@@ -1035,7 +1048,7 @@ def gh_repo(root, cfg, url=None):
     if shutil.which("gh"):
         try:
             p = subprocess.run(["gh", "repo", "view", url, "--json", "visibility,viewerPermission"],
-                               capture_output=True, text=True, cwd=str(root), timeout=20)
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(root), timeout=20)
             if p.returncode == 0:
                 d = json.loads(p.stdout)
                 vis, perm = (d.get("visibility") or "").upper() or None, d.get("viewerPermission")
@@ -1047,7 +1060,7 @@ def gh_repo(root, cfg, url=None):
         return None, None
     cache[url] = {"visibility": vis, "permission": perm, "ts": time.time()}
     BATON_HOME.mkdir(parents=True, exist_ok=True)
-    cache_f.write_text(json.dumps(cache, indent=2))
+    cache_f.write_text(json.dumps(cache, indent=2), encoding="utf-8")
     return vis, perm
 
 
@@ -1083,7 +1096,7 @@ def real_host(host):
         return host
     if shutil.which("ssh"):
         try:
-            p = subprocess.run(["ssh", "-G", host], capture_output=True, text=True, timeout=5)
+            p = subprocess.run(["ssh", "-G", host], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
             m = re.search(r"(?m)^hostname\s+(\S+)", p.stdout)
             if m:
                 return m.group(1).lower()
@@ -1165,15 +1178,15 @@ def my_age_key():
     if not f.exists():
         BATON_HOME.mkdir(parents=True, exist_ok=True)
         # Post-quantum (ML-KEM-768 + X25519 hybrid) where age supports it (1.3+), classic X25519 on older age.
-        p = subprocess.run(["age-keygen", "-pq", "-o", str(f)], capture_output=True, text=True, timeout=20)
+        p = subprocess.run(["age-keygen", "-pq", "-o", str(f)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
         if p.returncode != 0:
             if f.exists():
                 f.unlink()
-            p = subprocess.run(["age-keygen", "-o", str(f)], capture_output=True, text=True, timeout=20)
+            p = subprocess.run(["age-keygen", "-o", str(f)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
             if p.returncode != 0:
                 return None
     os.chmod(str(f), 0o600)
-    p = subprocess.run(["age-keygen", "-y", str(f)], capture_output=True, text=True, timeout=20)
+    p = subprocess.run(["age-keygen", "-y", str(f)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
     pub = p.stdout.strip()
     return pub if AGE_PUB_RX.match(pub) else None
 
@@ -1185,7 +1198,7 @@ def known_keys_file():
 def load_known_keys():
     """Pinned keys, {person: {machine: key}}. Older baton stored one key per person; that becomes machine "legacy"."""
     try:
-        known = json.loads(known_keys_file().read_text())
+        known = json.loads(known_keys_file().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     if not isinstance(known, dict):
@@ -1196,7 +1209,7 @@ def load_known_keys():
 
 def save_known_keys(known):
     known_keys_file().parent.mkdir(parents=True, exist_ok=True)
-    known_keys_file().write_text(json.dumps(known, indent=2))
+    known_keys_file().write_text(json.dumps(known, indent=2), encoding="utf-8")
 
 
 def published_keys(store, metas, who):
@@ -1349,7 +1362,7 @@ def plan_encryption(root, cfg, to):
     if mode == "off":
         return None, "encryption is turned off (baton init --encrypt auto)", []
     if not shutil.which("age"):
-        return None, "age isn't installed (brew install age / apt install age)", []
+        return None, "age isn't installed (%s)" % AGE_INSTALL, []
     mine = my_age_key()
     if not mine:
         return None, "couldn't create your encryption key", []
@@ -1446,7 +1459,7 @@ def cmd_keys(args):
             say("baton ▸ now trusting %s's key on %s: %s…%s" % (who, label, pub[:10], pub[-6:]))
         return 0
     mine = my_age_key()
-    say("your key:   %s" % (mine or "none (install age: brew install age)"))
+    say("your key:   %s" % (mine or "none (install age: %s)" % AGE_INSTALL))
     if mine:
         say("            %s" % ("post-quantum (ML-KEM-768 + X25519)" if is_pq_key(mine) else
                                 "classic X25519, not post-quantum - run `baton keys upgrade`"))
@@ -1462,7 +1475,7 @@ def cmd_keys(args):
 def keys_upgrade(cfg):
     """Swap this machine's classic key for a post-quantum one. The old key is kept so old handoffs still open."""
     if not shutil.which("age-keygen"):
-        die("age isn't installed (brew install age / apt install age).")
+        die("age isn't installed (%s)." % AGE_INSTALL)
     old = my_age_key()
     root = repo_root(Path(os.getcwd()))
     shared = bool(root and remote_url(root, cfg["remote"]))
@@ -1477,11 +1490,11 @@ def keys_upgrade(cfg):
     new = BATON_HOME / "age-key.new.txt"
     if new.exists():
         new.unlink()
-    p = subprocess.run(["age-keygen", "-pq", "-o", str(new)], capture_output=True, text=True, timeout=20)
+    p = subprocess.run(["age-keygen", "-pq", "-o", str(new)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
     if p.returncode != 0:
         if new.exists():
             new.unlink()
-        v = subprocess.run(["age", "--version"], capture_output=True, text=True, timeout=20).stdout.strip()
+        v = subprocess.run(["age", "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20).stdout.strip()
         die("your age (%s) can't make post-quantum keys. Update it to 1.3 or newer (brew upgrade age), "
             "then run baton keys upgrade again." % (v or "unknown version"))
     os.chmod(str(new), 0o600)
@@ -1598,7 +1611,7 @@ def env_key_names(root):
         try:
             if not f.is_file() or f.stat().st_size > 1024 * 1024:
                 continue
-            keys = re.findall(r"(?m)^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=", f.read_text(errors="replace"))
+            keys = re.findall(r"(?m)^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=", f.read_text(errors="replace", encoding="utf-8"))
         except OSError:
             continue
         out[name] = sorted(set(keys))
@@ -1708,9 +1721,9 @@ def store_for(root):
         git("init", "-q", "--bare", str(s))
     alt = s / "objects" / "info" / "alternates"
     want = str(common_objects(root)) + "\n"
-    if not alt.exists() or alt.read_text() != want:
+    if not alt.exists() or alt.read_text(encoding="utf-8") != want:
         alt.parent.mkdir(parents=True, exist_ok=True)
-        alt.write_text(want)
+        alt.write_text(want, encoding="utf-8")
     return s
 
 
@@ -1792,7 +1805,7 @@ def chain_file(store):
 
 def chain_parent(store, sid):
     try:
-        ch = json.loads(chain_file(store).read_text())
+        ch = json.loads(chain_file(store).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None, 0, 0
     tip = ch.get("tip")
@@ -1804,7 +1817,7 @@ def chain_parent(store, sid):
 
 def record_chain(store, sid, tip, length, nbytes):
     sgit(store, "update-ref", "refs/mine/session", tip)
-    chain_file(store).write_text(json.dumps({"sid": sid, "tip": tip, "len": length, "bytes": nbytes}))
+    chain_file(store).write_text(json.dumps({"sid": sid, "tip": tip, "len": length, "bytes": nbytes}), encoding="utf-8")
 
 
 def maybe_gc(store):
@@ -1877,6 +1890,16 @@ class Lock:
 
     @staticmethod
     def _alive(pid):
+        if ON_WINDOWS:     # os.kill(pid, 0) there sends Ctrl-C (signal 0 is CTRL_C_EVENT): ask the kernel instead
+            import ctypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            h = k32.OpenProcess(0x1000, False, pid)         # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return ctypes.get_last_error() == 5         # access denied: it exists, it's just not ours
+            code = ctypes.c_ulong()
+            ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+            k32.CloseHandle(h)
+            return not ok or code.value == 259              # STILL_ACTIVE
         try:
             os.kill(pid, 0)
             return True
@@ -1895,7 +1918,7 @@ class Lock:
                 return self
             except FileExistsError:
                 try:
-                    pid = int(self.path.read_text().strip() or 0)
+                    pid = int(self.path.read_text(encoding="utf-8").strip() or 0)
                 except (OSError, ValueError):
                     pid = 0
                 stale = (pid and not self._alive(pid)) or (not pid and time.time() - self.path.stat().st_mtime > 60)
@@ -1912,7 +1935,7 @@ class Lock:
     def __exit__(self, *a):
         os.close(self.fd)
         try:
-            if self.path.read_text().strip() == str(os.getpid()):
+            if self.path.read_text(encoding="utf-8").strip() == str(os.getpid()):
                 self.path.unlink()
         except (FileNotFoundError, OSError):
             pass
@@ -1924,7 +1947,7 @@ def state_file(sid):
 
 def load_state(sid):
     try:
-        return json.loads(state_file(sid).read_text())
+        return json.loads(state_file(sid).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
 
@@ -1932,7 +1955,7 @@ def load_state(sid):
 def save_state(sid, st):
     f = state_file(sid)
     f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(json.dumps(st))
+    f.write_text(json.dumps(st), encoding="utf-8")
 
 
 # --------------------------------------------------------------------------- push / snapshot
@@ -1948,11 +1971,13 @@ def read_hook_stdin():
 
 def spawn_detached(argv):
     BATON_HOME.mkdir(parents=True, exist_ok=True)
-    log = open(str(BATON_HOME / "baton.log"), "a")
+    log = open(str(BATON_HOME / "baton.log"), "a", encoding="utf-8")
     log.write("\n[%s] %s\n" % (now_iso(), " ".join(shlex.quote(a) for a in argv)))
     log.flush()
+    # Windows has no sessions: a detached process in its own group outlives the hook that started it instead
+    flags = {"creationflags": 0x00000008 | 0x00000200} if ON_WINDOWS else {"start_new_session": True}
     subprocess.Popen([sys.executable, str(SELF), *argv], stdin=subprocess.DEVNULL, stdout=log,
-                     stderr=log, start_new_session=True, close_fds=True)
+                     stderr=log, close_fds=True, **flags)
 
 
 def cmd_push(args, push=True):
@@ -2020,7 +2045,7 @@ def cmd_push(args, push=True):
     brief = None
     if args.brief:
         try:
-            brief = Path(args.brief).read_text() if args.brief != "-" else sys.stdin.read()
+            brief = Path(args.brief).read_text(encoding="utf-8") if args.brief != "-" else sys.stdin.read()
         except OSError as e:
             die("can't read the brief %s: %s" % (args.brief, e.strerror or e))
     if args.note:
@@ -2067,7 +2092,7 @@ def cmd_push(args, push=True):
         to = relay[0]["who"]
     elif root and not args.auto:
         try:
-            carry = json.loads(relay_carry_file(root).read_text())
+            carry = json.loads(relay_carry_file(root).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             carry = None
         active = next((x for x in (carry or {}).get("steps") or [] if x.get("status") == "active"), None)
@@ -2183,7 +2208,7 @@ def cmd_push(args, push=True):
             (local / "meta.json").write_bytes(meta_bytes)
         if push and root:
             pf = preflight_lines(cfg, code, red_stats, nbytes, transcript, brief, enc_keys, enc_info, to, enc_classic)
-            (local / "preflight.txt").write_text("\n".join(pf) + "\n")
+            (local / "preflight.txt").write_text("\n".join(pf) + "\n", encoding="utf-8")
             if getattr(args, "preview", False):
                 say("baton ▸ preview: this is what `baton push` would send%s (nothing sent)" % (" to " + to if to else ""))
                 for line in pf:
@@ -2432,7 +2457,7 @@ def brief_file(sid):
 def save_living_brief(sid, text):
     f = brief_file(sid)
     f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(text.rstrip() + "\n")
+    f.write_text(text.rstrip() + "\n", encoding="utf-8")
     return f
 
 
@@ -2485,7 +2510,7 @@ def cmd_brief(args):
         return 0
     if args.set:
         try:
-            text = sys.stdin.read() if args.set == "-" else Path(args.set).read_text()
+            text = sys.stdin.read() if args.set == "-" else Path(args.set).read_text(encoding="utf-8")
         except OSError as e:
             die("can't read %s: %s" % (args.set, e.strerror or e))
         if not text.strip():
@@ -2511,7 +2536,7 @@ def living_brief(sid):
     """The brief Claude keeps up to date during the session (`baton brief --set`), if any."""
     f = brief_file(sid)
     try:
-        return f.read_text() or None
+        return f.read_text(encoding="utf-8") or None
     except OSError:
         return None
 
@@ -2535,7 +2560,7 @@ def remember_relay(root, cfg, meta):
     if active and active.get("who") == base_name(cfg["name"]):
         relay_carry_file(root).parent.mkdir(parents=True, exist_ok=True)
         relay_carry_file(root).write_text(json.dumps({"steps": steps, "id": meta.get("relay_id"),
-                                                      "owner": meta.get("relay_owner") or meta.get("from")}))
+                                                      "owner": meta.get("relay_owner") or meta.get("from")}), encoding="utf-8")
 
 
 def relay_carry_file(root):
@@ -3012,7 +3037,7 @@ def cmd_pull(args):
         pend = BATON_HOME / "pending"
         pend.mkdir(parents=True, exist_ok=True)
         (pend / ("%s.json" % sid)).write_text(json.dumps({"from": who, "meta": meta, "brief": brief,
-                                                         "cwd": str(dest_cwd), "ts": time.time()}))
+                                                         "cwd": str(dest_cwd), "ts": time.time()}), encoding="utf-8")
     save_undo(root, undo)
     mark_seen(root, who, meta.get("created_ts", 0))
     remember_relay(root, cfg, meta)
@@ -3075,7 +3100,7 @@ def write_briefing_file(root, store, ref, meta, who, brief, notes):
     info = info if info.is_absolute() else Path(root) / info
     info.mkdir(parents=True, exist_ok=True)
     f = info / "BATON_HANDOFF.md"            # inside .git: never committed, never in the working tree
-    f.write_text(briefing_markdown(root, store, ref, meta, who, brief, notes) + "\n")
+    f.write_text(briefing_markdown(root, store, ref, meta, who, brief, notes) + "\n", encoding="utf-8")
     return f
 
 
@@ -3185,7 +3210,7 @@ def print_preview(pv, who):
 def save_undo(root, undo):
     f = BATON_HOME / "state" / ("last-pull-%s.json" % project_key(root))
     f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(json.dumps(undo, indent=2))
+    f.write_text(json.dumps(undo, indent=2), encoding="utf-8")
 
 
 def cmd_undo(args):
@@ -3195,7 +3220,7 @@ def cmd_undo(args):
         die("run `baton undo` inside the repo you pulled into.")
     f = BATON_HOME / "state" / ("last-pull-%s.json" % project_key(root))
     try:
-        u = json.loads(f.read_text())
+        u = json.loads(f.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         die("nothing to undo here: no `baton pull` recorded for %s." % root)
     old, code = u["old"], u.get("code")
@@ -3568,8 +3593,8 @@ def write_package(root, store, ref, meta, who, brief, out_dir):
     out.mkdir(parents=True, exist_ok=True)
     code = meta.get("code") or {}
     files = ["handoff.json", "brief.md", "conversation.md"]
-    (out / "brief.md").write_text((brief or "(no brief)").rstrip() + "\n")
-    (out / "conversation.md").write_text(briefing_markdown(root, store, ref, meta, who, brief) + "\n")
+    (out / "brief.md").write_text((brief or "(no brief)").rstrip() + "\n", encoding="utf-8")
+    (out / "conversation.md").write_text(briefing_markdown(root, store, ref, meta, who, brief) + "\n", encoding="utf-8")
     if code.get("head") and code.get("wip") and git_ok("cat-file", "-e", code["wip"] + "^{commit}", cwd=root):
         (out / "changes.patch").write_bytes(git_bytes("diff", "--binary", code["head"], code["wip"], cwd=root))
         files.append("changes.patch")
@@ -3577,7 +3602,7 @@ def write_package(root, store, ref, meta, who, brief, out_dir):
     gd = "--git-dir=%s" % store
     convo = session_text(store, ref) if meta.get("session") else None
     if convo is not None:
-        (out / "transcript.jsonl").write_text(convo)
+        (out / "transcript.jsonl").write_text(convo, encoding="utf-8")
         transcript = {"format": session_format(meta), "file": "transcript.jsonl", "session_id": meta["session"]["id"]}
         files.append("transcript.jsonl")
     pkg = {"format": "baton.handoff/v1", "from": meta.get("from"), "to": meta.get("to"),
@@ -3588,7 +3613,7 @@ def write_package(root, store, ref, meta, who, brief, out_dir):
                     "changed": code.get("changed") or [], "patch": "changes.patch" if "changes.patch" in files else None},
            "environment": {"env_keys": meta.get("env_keys") or {}, "setup": setup_hints(root, None, None, meta)},
            "transcript": transcript, "files": files}
-    (out / "handoff.json").write_text(json.dumps(pkg, indent=2) + "\n")
+    (out / "handoff.json").write_text(json.dumps(pkg, indent=2) + "\n", encoding="utf-8")
     return out
 
 
@@ -3607,7 +3632,7 @@ def cmd_export(args):
         return 0
     md = briefing_markdown(root, store, ref, meta, who, brief, setup_hints(root, None, None, meta))
     if args.output and args.output != "-":
-        Path(args.output).write_text(md + "\n")
+        Path(args.output).write_text(md + "\n", encoding="utf-8")
         say("baton ▸ wrote %s's handoff to %s (paste it into any AI tool or editor)" % (who, args.output))
     else:
         say(md)
@@ -3683,7 +3708,7 @@ def secrets_file():
 
 def load_secrets():
     try:
-        return json.loads(secrets_file().read_text())
+        return json.loads(secrets_file().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
 
@@ -3968,7 +3993,7 @@ def config_remote_url(repo, remote="origin"):
     if not cfgf.exists():
         return None
     try:
-        text = cfgf.read_text(errors="replace")
+        text = cfgf.read_text(errors="replace", encoding="utf-8")
     except OSError:
         return None
     m = re.search(r'\[remote "%s"\][^\[]*?url\s*=\s*(\S+)' % re.escape(remote), text)
@@ -4084,7 +4109,7 @@ def migrate_sessions(old_root, new_root):
             out = mem_dst / x.relative_to(mem_src)
             if x.is_file() and not out.exists():
                 out.parent.mkdir(parents=True, exist_ok=True)
-                out.write_text(rewrite(x.read_text(errors="replace")))
+                out.write_text(rewrite(x.read_text(encoding="utf-8", errors="replace")), encoding="utf-8")
     return moved
 
 
@@ -4108,7 +4133,7 @@ def fix_icloud(old_root, cfg, dest=None):
         if not url:
             die("couldn't read the remote url of %s; clone it yourself and re-run with --to <clone>." % old_root)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        head = (git_dir_of(old_root) / "HEAD").read_text(errors="replace").strip()
+        head = (git_dir_of(old_root) / "HEAD").read_text(errors="replace", encoding="utf-8").strip()
         branch = head[len("ref: refs/heads/"):] if head.startswith("ref: refs/heads/") else None
         try:   # same branch as the old copy, so rescued work lands exactly where it was
             if not branch:
@@ -4208,7 +4233,7 @@ def cmd_doctor(args):
         if not r:
             die("%s isn't inside a git repo (use --all to check every repo you've used Claude in)." % start)
         roots = [r]
-    install_ok = (CLAUDE_HOME / "settings.json").exists() and str(SELF) in (CLAUDE_HOME / "settings.json").read_text()
+    install_ok = (CLAUDE_HOME / "settings.json").exists() and str(SELF) in (CLAUDE_HOME / "settings.json").read_text(encoding="utf-8")
     say("baton %s doctor" % VERSION)
     check(install_ok, "Claude Code hooks + statusline", "" if install_ok else "not installed", "run: baton setup")
     check(bool(shutil.which("gh")) or None, "GitHub CLI", "" if shutil.which("gh") else "needed to confirm GitHub repos are private before pushing")
@@ -4305,7 +4330,7 @@ def _statusline(args):
     if cfg.get("chain_statusline"):
         try:
             p = subprocess.run(cfg["chain_statusline"], shell=True, input=raw, capture_output=True,
-                               text=True, timeout=3)
+                               text=True, encoding="utf-8", errors="replace", timeout=3)
             if p.stdout.strip():
                 out.append(p.stdout.rstrip("\n"))
         except subprocess.TimeoutExpired:
@@ -4385,7 +4410,7 @@ def cmd_hook(args):
     f = pend / ("%s.json" % sid) if sid else None
     if not (f and f.exists() and SID_RX.match(sid or "")):
         return 0
-    p = json.loads(f.read_text())
+    p = json.loads(f.read_text(encoding="utf-8"))
     f.unlink()
     meta, code = p["meta"], p["meta"].get("code") or {}
     cfg = load_config()
@@ -4518,7 +4543,7 @@ def run_night_shift(root, cfg, who, meta, claude_bin, message=None, resume=None,
     log = runs / ("%s-%s.log" % (stamp, slug(who)))
     brief_file = runs / ("%s-%s-brief.md" % (stamp, slug(who)))
     env = dict(os.environ, CLAUDE_CODE_SESSION_ID="", BATON_NIGHT="1")
-    with open(str(log), "w") as lf:
+    with open(str(log), "w", encoding="utf-8") as lf:
         lf.write("[%s] picking up %s's handoff in %s\n" % (now_iso(), who, wt))
         lf.flush()
         if resume and Path(resume["wt"]).exists():
@@ -4557,7 +4582,7 @@ def run_night_shift(root, cfg, who, meta, claude_bin, message=None, resume=None,
         deadline = time.time() + int(cfg.get("watch_timeout_min") or 180) * 60
         stopped = None
         try:
-            proc = subprocess.Popen(cmd, cwd=str(wt), stdout=subprocess.PIPE, stderr=lf, env=env, text=True,
+            proc = subprocess.Popen(cmd, cwd=str(wt), stdout=subprocess.PIPE, stderr=lf, env=env, text=True, encoding="utf-8", errors="replace",
                                     start_new_session=True)
             CURRENT_RUN[:] = [proc]
         except OSError as e:
@@ -4607,7 +4632,7 @@ def run_night_shift(root, cfg, who, meta, claude_bin, message=None, resume=None,
         lf.write("\n[%s] night run %s; used %s\n" % (now_iso(), "stopped: " + stopped if stopped else "finished",
                                                         ", ".join("%s +%.1f%%" % (w, v) for w, v in used.items()) or "unknown"))
         if stopped or used:
-            with open(str(brief_file), "a") as bf:
+            with open(str(brief_file), "a", encoding="utf-8") as bf:
                 bf.write("\n\n_baton night shift on %s's machine: %s%s._\n" % (
                     cfg_me, "stopped early, " + stopped if stopped else "finished",
                     "; used " + ", ".join("%.1f%% of the %s window" % (v, w.replace("_", "-")) for w, v in used.items()) if used else ""))
@@ -4640,21 +4665,21 @@ def remember_usage(metrics, resets):
             return
         f = usage_file()
         try:
-            old = json.loads(f.read_text())
+            old = json.loads(f.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             old = {}
         if {w: old.get(w) for w in cur} != cur:
             old.update(cur)
             old["ts"] = time.time()
             f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text(json.dumps(old))
+            f.write_text(json.dumps(old), encoding="utf-8")
     except (OSError, TypeError, ValueError):
         pass
 
 
 def latest_usage():
     try:
-        u = json.loads(usage_file().read_text())
+        u = json.loads(usage_file().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     now = time.time()
@@ -4667,7 +4692,7 @@ def ledger_file():
 
 def load_ledger():
     try:
-        return json.loads(ledger_file().read_text())
+        return json.loads(ledger_file().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
 
@@ -4731,7 +4756,7 @@ def publish_policy(root, cfg):
         machines = {m: v for m, v in (prev.items() if isinstance(prev, dict) else ())
                     if isinstance(v, dict) and m != key_machine()}
         if policy["age"]:
-            machines[key_machine()] = {"age": policy["age"], "label": os.uname().nodename[:40]}
+            machines[key_machine()] = {"age": policy["age"], "label": nodename()[:40]}
         policy["machines"] = machines
         commit = write_bundle_commit(store, root, {"policy.json": json.dumps(policy).encode()}, "baton policy")
         sgit(store, "push", "-q", "--no-verify", store_remote(store, root, cfg),
@@ -4778,7 +4803,7 @@ def gh_login():
     login = os.environ.get("BATON_GH_LOGIN")
     if not login and shutil.which("gh"):
         try:
-            p = subprocess.run(["gh", "api", "user", "-q", ".login"], capture_output=True, text=True, timeout=10)
+            p = subprocess.run(["gh", "api", "user", "-q", ".login"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
             login = p.stdout.strip() if p.returncode == 0 else None
         except (subprocess.TimeoutExpired, OSError):
             login = None
@@ -4801,7 +4826,7 @@ def gh_api(*args):
     if not shutil.which("gh"):
         return None
     try:
-        p = subprocess.run(["gh", "api", *args], capture_output=True, text=True, timeout=30)
+        p = subprocess.run(["gh", "api", *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     except (subprocess.TimeoutExpired, OSError):
         return None
     if p.returncode != 0:
@@ -4851,7 +4876,7 @@ def ensure_handoff_pr(root, cfg, meta, brief, wake=False):
         return None, "the handoff PR needs the GitHub CLI (brew install gh && gh auth login)"
     head = "%sbaton/%s" % (cfg.get("ref_prefix") or "", cfg["name"])
     try:
-        states = json.loads(pr_state_file().read_text())
+        states = json.loads(pr_state_file().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         states = {}
     key = "%s:%s" % (slug_, head)
@@ -4870,7 +4895,7 @@ def ensure_handoff_pr(root, cfg, meta, brief, wake=False):
             return None, "couldn't open the handoff PR (is gh logged in with access to %s?)" % slug_
         states[key] = pr["number"]
         pr_state_file().parent.mkdir(parents=True, exist_ok=True)
-        pr_state_file().write_text(json.dumps(states))
+        pr_state_file().write_text(json.dumps(states), encoding="utf-8")
     else:
         gh_api("-X", "PATCH", "repos/%s/pulls/%s" % (slug_, pr["number"]), "-f", "body=%s" % body)
     if wake:
@@ -4926,7 +4951,7 @@ def cloud_wake_refusal(root, cfg, name):
     caps.update((pol.get("lend") or {}).get(base_name(cfg["name"])) or {})
     limit = caps.get("runs_per_day")
     try:
-        wakes = json.loads(cloud_wakes_file().read_text())
+        wakes = json.loads(cloud_wakes_file().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         wakes = {}
     today = dt.date.today().isoformat()
@@ -4941,13 +4966,13 @@ def cloud_wake_refusal(root, cfg, name):
 
 def count_cloud_wake(name):
     try:
-        wakes = json.loads(cloud_wakes_file().read_text())
+        wakes = json.loads(cloud_wakes_file().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         wakes = {}
     today = dt.date.today().isoformat()
     wakes[name] = {today: int((wakes.get(name) or {}).get(today, 0)) + 1}
     cloud_wakes_file().parent.mkdir(parents=True, exist_ok=True)
-    cloud_wakes_file().write_text(json.dumps(wakes))
+    cloud_wakes_file().write_text(json.dumps(wakes), encoding="utf-8")
 
 
 def lend_refusal(cfg, who):
@@ -4983,7 +5008,7 @@ def record_lend(who, consumed, windows):
     today = dt.date.today().isoformat()
     e["runs"] = {today: int(runs.get(today, 0)) + 1}
     ledger_file().parent.mkdir(parents=True, exist_ok=True)
-    ledger_file().write_text(json.dumps(ledger, indent=2))
+    ledger_file().write_text(json.dumps(ledger, indent=2), encoding="utf-8")
 
 
 class UsageMeter:
@@ -5069,10 +5094,10 @@ def cmd_lend(args):
 def mem_free_pct():
     try:
         if sys.platform == "darwin":
-            out = subprocess.run(["memory_pressure", "-Q"], capture_output=True, text=True, timeout=5).stdout
+            out = subprocess.run(["memory_pressure", "-Q"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5).stdout
             m = re.search(r"free percentage:\s*(\d+)", out)
             return float(m.group(1)) if m else None
-        info = dict(l.split(":", 1) for l in Path("/proc/meminfo").read_text().splitlines() if ":" in l)
+        info = dict(l.split(":", 1) for l in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines() if ":" in l)
         tot, avail = float(info["MemTotal"].split()[0]), float(info["MemAvailable"].split()[0])
         return avail * 100 / tot
     except (OSError, subprocess.TimeoutExpired, KeyError, ValueError, IndexError):
@@ -5082,7 +5107,7 @@ def mem_free_pct():
 def claude_in_use():
     """You (or another run) are using Claude right now: a claude process that's actually doing something."""
     try:
-        out = subprocess.run(["ps", "-axo", "pid=,%cpu=,comm="], capture_output=True, text=True, timeout=5).stdout
+        out = subprocess.run(["ps", "-axo", "pid=,%cpu=,comm="], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5).stdout
     except (OSError, subprocess.TimeoutExpired):
         return False
     for line in out.splitlines():
@@ -5094,7 +5119,7 @@ def claude_in_use():
             except ValueError:
                 continue
     try:
-        return time.time() - json.loads(usage_file().read_text()).get("ts", 0) < 300
+        return time.time() - json.loads(usage_file().read_text(encoding="utf-8")).get("ts", 0) < 300
     except (OSError, ValueError):
         return False
 
@@ -5301,12 +5326,12 @@ def seen_file():
 
 def mark_seen(root, who, created_ts):
     try:
-        seen = json.loads(seen_file().read_text())
+        seen = json.loads(seen_file().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         seen = {}
     seen["%s|%s" % (project_key(root), who)] = created_ts
     seen_file().parent.mkdir(parents=True, exist_ok=True)
-    seen_file().write_text(json.dumps(seen))
+    seen_file().write_text(json.dumps(seen), encoding="utf-8")
 
 
 def headline_of(store, ref, meta):
@@ -5344,7 +5369,7 @@ def inbox_rows(cfg):
         if r and r not in roots and remote_url(r, cfg["remote"]):
             roots.append(r)
     try:
-        seen = json.loads(seen_file().read_text())
+        seen = json.loads(seen_file().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         seen = {}
     rows = []
@@ -5392,7 +5417,7 @@ def cmd_inbox(args):
     last_f = BATON_HOME / "state" / "inbox-last.json"
     if args.action == "pick":
         try:
-            rows = json.loads(last_f.read_text())
+            rows = json.loads(last_f.read_text(encoding="utf-8"))
             row = rows[int(args.n) - 1]
         except (OSError, ValueError, IndexError, TypeError):
             die("run `baton inbox` first, then `baton inbox pick <number>`.")
@@ -5404,7 +5429,7 @@ def cmd_inbox(args):
         return main(["pull", "--from", row["who"]] + (["--force"] if args.force else []))
     rows = inbox_rows(cfg)
     last_f.parent.mkdir(parents=True, exist_ok=True)
-    last_f.write_text(json.dumps(rows))
+    last_f.write_text(json.dumps(rows), encoding="utf-8")
     if not rows:
         say("baton ▸ inbox empty: nothing waiting for you, nothing running.")
         return 0
@@ -5493,28 +5518,28 @@ def cmd_repo(args):
         if not root:
             git("init", "-q", cwd=cwd)
         if not any(x for x in cwd.iterdir() if x.name != ".git"):
-            (cwd / "README.md").write_text("# %s\n" % name)
+            (cwd / "README.md").write_text("# %s\n" % name, encoding="utf-8")
         if not (cwd / ".gitignore").exists():
-            (cwd / ".gitignore").write_text(DEFAULT_GITIGNORE)
+            (cwd / ".gitignore").write_text(DEFAULT_GITIGNORE, encoding="utf-8")
             say("  ✓ wrote a .gitignore (secrets, .env files, dependency and build folders stay out)")
         git("add", "-A", cwd=cwd)
         staged = [x for x in git("diff", "--cached", "--name-only", "-z", cwd=cwd).split("\0") if x]
         secrets = [x for x in staged if is_secret_path(x, load_config())]
         if secrets:
             git("--literal-pathspecs", "rm", "--cached", "-q", "--", *secrets, cwd=cwd)
-            with open(str(cwd / ".gitignore"), "a") as gi:
+            with open(str(cwd / ".gitignore"), "a", encoding="utf-8") as gi:
                 gi.write("\n# kept out by baton repo create\n" + "".join("/%s\n" % x for x in secrets))
             git("add", ".gitignore", cwd=cwd)
             say("  ✓ kept out of the repo (look like secrets): %s" % ", ".join(secrets[:10]))
         git("commit", "-q", "-m", "Initial commit", cwd=cwd, env=git_env(cwd))
-    p = subprocess.run(steps[-1 - len(args.invite or [])], cwd=str(cwd), capture_output=True, text=True)
+    p = subprocess.run(steps[-1 - len(args.invite or [])], cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace")
     if p.returncode != 0:
         die("gh repo create failed: %s" % scrub(p.stderr.strip()))
-    owner = subprocess.run(["gh", "api", "user", "-q", ".login"], capture_output=True, text=True).stdout.strip()
+    owner = subprocess.run(["gh", "api", "user", "-q", ".login"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
     say("baton ▸ created private repo %s/%s and pushed %s" % (owner, name, cwd))
     for user in args.invite or []:
         q = subprocess.run(["gh", "api", "-X", "PUT", "repos/%s/%s/collaborators/%s" % (owner, name, user),
-                            "-f", "permission=push"], capture_output=True, text=True)
+                            "-f", "permission=push"], capture_output=True, text=True, encoding="utf-8", errors="replace")
         say("  %s invited %s%s" % ("✓" if q.returncode == 0 else "!", user,
                                    "" if q.returncode == 0 else ": " + scrub(q.stderr.strip())[:120]))
     if args.handoff:
@@ -5574,14 +5599,14 @@ def _watch_loop(args, cfg, roots, names, claude_bin):
         for root in roots:
             st_f = watch_state_file(root)
             try:
-                st = json.loads(st_f.read_text())
+                st = json.loads(st_f.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 st = {}
 
             def save():
                 if not args.dry_run:
                     st_f.parent.mkdir(parents=True, exist_ok=True)
-                    st_f.write_text(json.dumps(st))
+                    st_f.write_text(json.dumps(st), encoding="utf-8")
 
             tips = remote_tips(root, cfg, watch_names)
             if tips is None or (tips == st.get("tips") and not st.get("pending")):
@@ -5742,7 +5767,7 @@ def watch_service(cfg, args):
         unit.parent.mkdir(parents=True, exist_ok=True)
         unit.write_text("[Unit]\nDescription=baton watch\n\n[Service]\nEnvironment=PATH=%s\nExecStart=%s\n"
                         "Restart=always\nRestartSec=30\n\n[Install]\nWantedBy=default.target\n"
-                        % (watch_path_env(), " ".join(shlex.quote(a) for a in argv)))
+                        % (watch_path_env(), " ".join(shlex.quote(a) for a in argv)), encoding="utf-8")
         if not os.environ.get("BATON_DRY_SERVICE"):
             subprocess.run(["systemctl", "--user", "enable", "--now", "baton-watch"], capture_output=True)
         say("baton ▸ background watcher installed: %s" % unit)
@@ -5806,7 +5831,7 @@ def is_ours(cmd):
 def install_claude(cfg):
     exe = shlex.quote(not_a_cache_copy(SELF))       # before anything is written
     settings = CLAUDE_HOME / "settings.json"
-    data = json.loads(settings.read_text()) if settings.exists() else {}
+    data = json.loads(settings.read_text(encoding="utf-8")) if settings.exists() else {}
     if settings.exists():
         shutil.copy2(str(settings), str(settings.with_name("settings.json.baton-backup-%s" % now_stamp())))
 
@@ -5827,12 +5852,12 @@ def install_claude(cfg):
     hooks.setdefault("SessionStart", []).append(
         {"matcher": "resume", "hooks": [{"type": "command", "command": "%s hook session-start" % exe, "timeout": 10}]})
     settings.parent.mkdir(parents=True, exist_ok=True)
-    settings.write_text(json.dumps(data, indent=2) + "\n")
+    settings.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     save_config(cfg)
     for name, body in (("handoff", HANDOFF_SKILL), ("pickup", PICKUP_SKILL)):
         d = CLAUDE_HOME / "skills" / name
         d.mkdir(parents=True, exist_ok=True)
-        (d / "SKILL.md").write_text(body.replace("__BATON__", exe))
+        (d / "SKILL.md").write_text(body.replace("__BATON__", exe), encoding="utf-8")
     return settings
 
 
@@ -5896,7 +5921,7 @@ def cmd_setup(args):
                     write_mcp_config(path, kind, agent, exe)
                     if skills is not None:
                         (skills / "baton").mkdir(parents=True, exist_ok=True)
-                        (skills / "baton" / "SKILL.md").write_text(AGENT_SKILL.replace("__BATON__", exe).replace("__AGENT__", agent))
+                        (skills / "baton" / "SKILL.md").write_text(AGENT_SKILL.replace("__BATON__", exe).replace("__AGENT__", agent), encoding="utf-8")
                 except (OSError, BatonError) as e:
                     say("  ! couldn't connect %s: %s" % (agent_name(agent), e))
         say("  ✓ connected %s: ask it to hand off or pick up (restart it first)" % ", ".join(agent_name(a) for a in others))
@@ -5907,7 +5932,7 @@ def cmd_setup(args):
     if my_age_key():
         say("  ✓ conversations are encrypted so only the person you hand off to can read them")
     else:
-        say("  ! install age to encrypt conversations to their recipient (brew install age / apt install age);")
+        say("  ! install age to encrypt conversations to their recipient (%s);" % AGE_INSTALL)
         say("    until then, anyone who can read the repo can read handoff conversations")
     if not shutil.which("gh"):
         say("  ! GitHub CLI not found - baton needs it to confirm GitHub repos are private before pushing (brew install gh, then gh auth login)")
@@ -6230,7 +6255,7 @@ def try_continue(agent, path, cwd, sid):
     """Sam's AI keeps going in the conversation they picked up: append turns in the file's own format."""
     if agent == "claude":
         last = None
-        for row in _jsonl_rows(path.read_text()):
+        for row in _jsonl_rows(path.read_text(encoding="utf-8")):
             last = row.get("uuid") or last
         extra = try_claude_rows(TRY_MATE_TURNS, cwd, sid, parent=last or "")
     elif agent == "codex":
@@ -6247,7 +6272,7 @@ def cmd_try(args):
     agent = try_agent(args.agent)
     fmt = FORMAT_OF[agent]
     has_age = bool(shutil.which("age") and shutil.which("age-keygen"))
-    me = slug(os.environ.get("USER") or "you")
+    me = slug(os.environ.get("USER") or os.environ.get("USERNAME") or "you")
     me = "you" if me in (TRY_MATE, "me") else me
     paced = not args.fast and sys.stdout.isatty()
     t0 = time.monotonic()
@@ -6265,7 +6290,7 @@ def cmd_try(args):
 
     def run(home, argv, cwd, show=True):
         p = subprocess.run(exe + argv, cwd=str(cwd), env=try_env(home, has_age), stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", timeout=120)
         if show:
             say("      $ baton %s" % short(" ".join(a for a in argv if a not in ("--yes", "--no-launch", "--no-verify"))))
             for line in p.stdout.rstrip().splitlines():
@@ -6280,7 +6305,7 @@ def cmd_try(args):
     def git(home, *a, cwd=None):
         p = subprocess.run(["git", "-c", "user.name=%s" % home.name, "-c", "user.email=%s@example.com" % home.name,
                             "-c", "init.defaultBranch=main", "-c", "advice.detachedHead=false"] + list(a),
-                           cwd=str(cwd or box), env=try_env(home), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           cwd=str(cwd or box), env=try_env(home), stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
                            errors="replace")
         if p.returncode != 0:
             raise BatonError("git %s failed in the sandbox: %s" % (a[0], p.stderr.strip()))
@@ -6299,14 +6324,14 @@ def cmd_try(args):
         theirs.parent.mkdir(parents=True)
         git(you, "clone", "-q", str(remote), str(mine))
         for name, body in TRY_FILES.items():
-            (mine / name).write_text(body)
+            (mine / name).write_text(body, encoding="utf-8")
         git(you, "add", "-A", cwd=mine)
         git(you, "commit", "-qm", "todo app", cwd=mine)
         git(you, "push", "-q", "origin", "main", cwd=mine)
         git(you, "checkout", "-qb", "feature/due-dates", cwd=mine)
         git(mate, "clone", "-q", str(remote), str(theirs))
         for name, body in TRY_WIP.items():
-            (mine / name).write_text(body)
+            (mine / name).write_text(body, encoding="utf-8")
         sid = str(uuid.uuid4())
         convo = try_session(agent, TRY_TURNS, str(mine), sid)
         if agent == "codex":
@@ -6315,14 +6340,14 @@ def cmd_try(args):
         elif agent == "gemini":
             d = you / ".gemini" / "tmp" / hashlib.sha256(str(mine).encode("utf-8")).hexdigest()
             d.mkdir(parents=True)
-            (d / ".project_root").write_text(str(mine))
+            (d / ".project_root").write_text(str(mine), encoding="utf-8")
             f = d / "chats" / ("session-%s-%s.jsonl" % (time.strftime("%Y-%m-%dT%H-%M"), sid[:8]))
         else:
             f = you / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(mine)) / ("%s.jsonl" % sid)
         f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(convo)
+        f.write_text(convo, encoding="utf-8")
         brief = box / "brief.md"
-        brief.write_text(TRY_BRIEF)
+        brief.write_text(TRY_BRIEF, encoding="utf-8")
         run(you, ["init", "--name", me, "--partner", TRY_MATE], box, show=False)
         run(mate, ["init", "--name", TRY_MATE, "--partner", me], box, show=False)
         if has_age:     # real setup publishes your key on the repo; `lend --pause` does just that, and lends nothing
@@ -6344,8 +6369,8 @@ def cmd_try(args):
         else:
             say("      note     age isn't installed, so the conversation sits in your private repo as plain text (%s)."
                 % convo_file)
-            say("               With age (brew install age / apt install age) only you and your teammate could read "
-                "it, not everyone with repo access.")
+            say("               With age (%s) only you and your teammate could read "
+                "it, not everyone with repo access." % AGE_INSTALL)
         if TRY_SECRET in git(you, "--git-dir", str(remote), "log", "--all", "-p") or TRY_SECRET in out:
             raise BatonError("the fake API key reached the shared repo")
 
@@ -6357,10 +6382,10 @@ def cmd_try(args):
         into = [] if agent == "claude" else ["--into", agent]
         run(mate, ["pull", "--no-launch", "--no-verify"] + into, theirs)
         got = try_session_file(mate, agent)
-        if not got or (theirs / "todo.py").read_text() != TRY_WIP["todo.py"]:
+        if not got or (theirs / "todo.py").read_text(encoding="utf-8") != TRY_WIP["todo.py"]:
             raise BatonError("the pickup didn't restore the code and conversation")
-        turns = read_turns(fmt, got.read_text())
-        raw = got.read_text()
+        turns = read_turns(fmt, got.read_text(encoding="utf-8"))
+        raw = got.read_text(encoding="utf-8")
         say("      checked  %s's todo.py has your uncommitted overdue(); test_todo.py came along" % TRY_MATE)
         say("      checked  their %s has your conversation (it starts \"%s…\"), with their paths: %s" % (
             AGENTS[agent][0], turns[0]["text"][:30] if turns else "", "yes" if
@@ -6371,15 +6396,15 @@ def cmd_try(args):
         step(4, "%s finishes it and hands it back" % TRY_MATE.capitalize(),
              "(pretend: their AI fixes overdue() and runs the test; we write that edit and those messages)")
         todo = theirs / "todo.py"
-        todo.write_text(todo.read_text().replace(*TRY_FIX))
+        todo.write_text(todo.read_text(encoding="utf-8").replace(*TRY_FIX), encoding="utf-8")
         try_continue(agent, got, str(theirs), sid if agent != "claude" else Path(got).stem)
         run(mate, ["push", "--yes", "--note", "fixed overdue() in todo.py; test_todo.py passes"] + agent_flag, theirs)
 
         step(5, "You get it back", "(/pickup, or baton pull)")
         run(you, ["pull", "--no-launch", "--no-verify"] + into, mine)
         back = try_session_file(you, agent)
-        last = read_turns(fmt, back.read_text())[-1]["text"].splitlines()[-1] if back else ""
-        fixed = TRY_FIX[1] in (mine / "todo.py").read_text()
+        last = read_turns(fmt, back.read_text(encoding="utf-8"))[-1]["text"].splitlines()[-1] if back else ""
+        fixed = TRY_FIX[1] in (mine / "todo.py").read_text(encoding="utf-8")
         say("      checked  your todo.py has %s's fix: %s; your conversation now ends with: \"%s\"" % (
             TRY_MATE, "yes" if fixed else "NO", last[:60]))
         if not fixed or TRY_MATE_TURNS[-1][1] not in last:
@@ -6393,7 +6418,7 @@ def cmd_try(args):
     say("\nbaton try ▸ done in %.0fs: pushed%s, picked up, handed back. Sandbox deleted." % (
         took, " encrypted" if has_age else ""))
     if not has_age:
-        say("  Install age (brew install age / apt install age) and handoffs are end-to-end encrypted, too.")
+        say("  Install age (%s) and handoffs are end-to-end encrypted, too." % AGE_INSTALL)
     say("\nNow for real (a private repo you both can push to):")
     if not shutil.which("baton"):        # ran without installing (uvx)
         say("  0. install:             pipx install git+https://github.com/leherbold-rgb/baton   (Claude Code plugin: "
@@ -6496,7 +6521,7 @@ def clone_for_link(info, cfg):
            else ["git", "clone", "-q", "--", info["url"], str(dest)])    # gh knows your login: private repos just work
     where = scrub_url(info["url"])
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
                            timeout=NET_TIMEOUT * 3)
     except subprocess.TimeoutExpired:
         shutil.rmtree(str(dest), ignore_errors=True)
@@ -6540,7 +6565,7 @@ def cmd_invite(args):
         % (slug_, user))
     say("  2. They run one line: it installs baton, clones the repo and picks up your work:\n       %s" % line)
     try:
-        states = json.loads(pr_state_file().read_text())
+        states = json.loads(pr_state_file().read_text(encoding="utf-8"))
         num = next((v for k, v in states.items() if k.startswith(slug_ + ":")), None)
     except (OSError, ValueError):
         num = None
@@ -6569,7 +6594,7 @@ def cmd_uninstall(args):
     cfg = load_config()
     settings = CLAUDE_HOME / "settings.json"
     if settings.exists():
-        data = json.loads(settings.read_text())
+        data = json.loads(settings.read_text(encoding="utf-8"))
         shutil.copy2(str(settings), str(settings.with_name("settings.json.baton-backup-%s" % now_stamp())))
         if is_ours((data.get("statusLine") or {}).get("command")):
             if cfg.get("chain_statusline"):
@@ -6583,7 +6608,7 @@ def cmd_uninstall(args):
             hooks[event] = [g for g in hooks[event] if g.get("hooks")]
             if not hooks[event]:
                 del hooks[event]
-        settings.write_text(json.dumps(data, indent=2) + "\n")
+        settings.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     for name in ("handoff", "pickup"):
         shutil.rmtree(str(CLAUDE_HOME / "skills" / name), ignore_errors=True)
     say("baton ▸ removed hooks, statusline and skills. Config and backups stay in %s." % BATON_HOME)
@@ -6595,7 +6620,7 @@ def cmd_status(args):
     say("baton %s   you: %s   partner: %s   auto at %s%% (%s) -> %s" % (
         VERSION, cfg["name"], cfg.get("partner") or "-", cfg["threshold"], ",".join(cfg["watch"]), cfg["auto_action"]))
     settings = CLAUDE_HOME / "settings.json"
-    hooked = settings.exists() and str(SELF) in settings.read_text()
+    hooked = settings.exists() and str(SELF) in settings.read_text(encoding="utf-8")
     say("claude hooks: %s   (%s)" % ("installed" if hooked else "NOT installed - run `baton setup`", settings))
     try:
         root = repo_root(Path(os.getcwd()).resolve())
@@ -7020,7 +7045,7 @@ def gemini_project_dirs(root):
         return out
     for d in tmp.iterdir():
         try:
-            pr = (d / ".project_root").read_text().strip()
+            pr = (d / ".project_root").read_text(encoding="utf-8").strip()
         except OSError:
             continue
         if pr and within(pr, root):
@@ -7043,7 +7068,7 @@ def gemini_chats_dir(root):
     migrates from the first time it runs in a project it hasn't seen."""
     root = str(Path(root).resolve())
     try:
-        name = json.loads((gemini_home() / "projects.json").read_text()).get("projects", {}).get(root)
+        name = json.loads((gemini_home() / "projects.json").read_text(encoding="utf-8")).get("projects", {}).get(root)
     except (OSError, ValueError, AttributeError):
         name = None
     return gemini_home() / "tmp" / (name or hashlib.sha256(root.encode("utf-8")).hexdigest()) / "chats"
@@ -7148,7 +7173,7 @@ def agent_session_info(agent, path):
     else:
         info["title"] = gemini_parse(raw)[0].get("summary")
         try:
-            info["cwd"] = (Path(path).parent.parent / ".project_root").read_text().strip() or None
+            info["cwd"] = (Path(path).parent.parent / ".project_root").read_text(encoding="utf-8").strip() or None
         except OSError:
             pass
     if not info["title"] and users:
@@ -7657,6 +7682,10 @@ def cmd_connect(args):
 # --------------------------------------------------------------------------- main
 
 def main(argv=None):
+    if ON_WINDOWS:  # a pipe there is cp1252 and baton prints UTF-8 (▸, …): say it in UTF-8, never crash on a glyph
+        for stream in (sys.stdout, sys.stderr):
+            if stream is not None and hasattr(stream, "reconfigure") and not stream.isatty():
+                stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(prog="baton", description="Hand AI coding work (conversation + uncommitted code) to a teammate or their AI, in any tool, and back.")
     ap.add_argument("--version", action="version", version="baton " + VERSION)
     sub = ap.add_subparsers(dest="cmd", metavar="<command>")
