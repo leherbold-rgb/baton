@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.11.0
+
+Try it alone, install it from inside your AI tool, run it on Windows, and ask which handoff wrote a line.
 
 - **`baton log --forget`** deletes the record of past handoffs that `baton why` keeps on this computer (up to
   500, under `refs/baton-log/`). Without age those include readable conversations, so you can clear them.
