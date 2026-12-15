@@ -1960,6 +1960,9 @@ class Lock:
         if ON_WINDOWS:     # os.kill(pid, 0) there sends Ctrl-C (signal 0 is CTRL_C_EVENT): ask the kernel instead
             import ctypes
             k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.restype = ctypes.c_void_p        # a HANDLE is 64-bit: the default int would cut it
+            k32.GetExitCodeProcess.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong))
+            k32.CloseHandle.argtypes = (ctypes.c_void_p,)
             h = k32.OpenProcess(0x1000, False, pid)         # PROCESS_QUERY_LIMITED_INFORMATION
             if not h:
                 return ctypes.get_last_error() == 5         # access denied: it exists, it's just not ours
@@ -2359,7 +2362,7 @@ def cmd_push(args, push=True):
              mark="✓" if verified else "!")
     tick("backup", str(local))
     if pushed:
-        tick("next", "%s runs:  baton pull --from %s" % (to or "your teammate", cfg["name"]), mark="→")
+        tick("next", "%s:  baton pull --from %s" % ("you run" if to == "you" else "%s runs" % (to or "your teammate"), cfg["name"]), mark="→")
         if to and first_handoff_to(root, to):
             tick("new here?", "%s has never handed off on this repo. Send them this one line: it installs baton, "
                  "clones the repo if needed, and picks this up:\n                  %s"
@@ -7973,8 +7976,22 @@ def cmd_log(args):
     root = repo_root(cwd)
     if not root:
         die("run inside the project repo.")
+    if args.forget:
+        return forget_log(root)
     path = repo_path(root, args.path, cwd)[0] if args.path else None
     return show_log(root, cfg, path, args.limit, args.json, args.fetch)
+
+
+def forget_log(root):
+    """Drop this computer's record of past handoffs (refs/baton-log/*). Only local: what's still on the shared remote,
+    like each person's latest handoff, stays there and comes back on the next fetch."""
+    store = store_for(root)
+    refs = [r for r in sgit(store, "for-each-ref", "--format=%(refname)", "refs/baton-log/").splitlines() if r]
+    if refs:
+        sgit(store, "update-ref", "--stdin", input="".join("delete %s\n" % r for r in refs))
+    say("forgot %d past handoff%s kept on this computer. Each person's latest handoff is still on %s."
+        % (len(refs), "" if len(refs) == 1 else "s", "the shared repo"))
+    return 0
 
 
 
@@ -8428,6 +8445,7 @@ def main(argv=None):
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.add_argument("--fetch", action="store_true", default=None, help="ask the remote for newer handoffs first")
     p.add_argument("--no-fetch", dest="fetch", action="store_false", help="never use the network")
+    p.add_argument("--forget", action="store_true", help="delete this computer's record of past handoffs")
     p.add_argument("--cwd", help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_log)
 

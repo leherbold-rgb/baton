@@ -313,6 +313,7 @@ so `/handoff` goes straight back to them.
 | `baton view [--from X]` | a handoff as one readable page: brief, diff, conversation |
 | `baton why FILE:LINE [--all] [--json] [--fetch]` | the handoff that brought this line: who, when, which AI, the brief, and the turn that wrote it (if your key can read it) |
 | `baton log [FILE] [-n N] [--json]` | past handoffs in this repo, one per line (only those that changed FILE) |
+| `baton log --forget` | delete this computer's record of past handoffs (each person's latest stays on the shared repo) |
 | `baton mcp` | baton as an MCP server (what `connect` registers) |
 | `baton export --package` | the provider-neutral handoff package |
 | `baton push --share` / `baton invite --github U` | a private pickup link / bring someone in |
