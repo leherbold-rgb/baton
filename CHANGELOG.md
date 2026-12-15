@@ -15,8 +15,9 @@
   - Lock files check whether their owner is alive with `OpenProcess`: `os.kill(pid, 0)` on Windows sends Ctrl-C.
   - Hooks and the statusline are written with forward slashes (Claude Code runs hook commands in Git Bash on
     Windows), and MCP configs start a `baton` script through Python, since those tools start only a real `.exe`.
-  - Paths compare case-insensitively with either slash; Gemini CLI's project registry is looked up by the lower-cased
-    path, as Gemini CLI writes it on Windows; folders with read-only git objects can be deleted.
+  - On Windows, paths compare case-insensitively with either slash (unchanged elsewhere); Gemini CLI's project
+    registry is looked up by the lower-cased path, as Gemini CLI writes it there; folders with read-only git objects
+    can be deleted.
   - The Claude Code plugin's `bin/baton` finds `baton.exe` and waits for it, since Windows has no `exec`.
   - `baton watch` (the background watcher) says it needs macOS, Linux or WSL instead of failing partway through.
     `baton view` opens the browser with `os.startfile`.
