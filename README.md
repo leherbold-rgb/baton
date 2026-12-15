@@ -197,7 +197,7 @@ you're using Claude yourself, or while your computer is busy.
   and need git and Python 3.8+; the first setup installs it to `~/.baton/app` for hooks and other tools.
 - **From any terminal:** `curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh | bash`
 - **With pipx or uv:** `pipx install git+https://github.com/leherbold-rgb/baton`, then `baton setup`.
-  The package is called `baton-ai`, so update with `pipx upgrade baton-ai`. It isn't on PyPI yet;
+  The package is called `baton-handover`, so update with `pipx upgrade baton-handover`. It isn't on PyPI yet;
   `pip install baton` gets an unrelated project.
 - **Requirements:** git and Python 3.8+ (both come with macOS's command line tools).
   [age](https://age-encryption.org) is recommended (encryption; 1.3 or newer, which apt doesn't have yet, to send to a
@@ -218,8 +218,6 @@ you're using Claude yourself, or while your computer is busy.
 
 - [Reference](docs/REFERENCE.md): every command and how it all works
 - [Handoff format](FORMAT.md): the provider-neutral package, and the session formats baton converts
-- [Ideas](docs/IDEAS.md): where baton could go, and how it gets better as more people use it
-- [Demo script](docs/DEMO.md) · [Testing with a teammate](docs/TESTING-WITH-A-TEAMMATE.md)
 - [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 MIT licensed.

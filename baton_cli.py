@@ -6722,11 +6722,28 @@ def cmd_invite(args):
     return 0
 
 
+def package_name():
+    """The name baton's package is installed under: baton-handover, or baton-ai for installs made before
+    the rename (PyPI refused baton-ai as too close to another project)."""
+    try:
+        from importlib import metadata
+    except ImportError:
+        return "baton-handover"
+    for name in ("baton-handover", "baton-ai"):
+        try:
+            metadata.version(name)
+            return name
+        except Exception:
+            pass
+    return "baton-handover"
+
+
 def cmd_update(args):
     app = SELF.parent
     if not (Path(__file__).resolve().parent / "baton").exists():
-        die("baton was installed as a package; update it the same way:  pipx upgrade baton-ai  "
-            "(or: uv tool upgrade baton-ai, pip install -U baton-ai)")
+        name = package_name()
+        die("baton was installed as a package; update it the same way:  pipx upgrade %s  "
+            "(or: uv tool upgrade %s, pip install -U %s)" % (name, name, name))
     if not (app / ".git").exists():
         die("%s isn't a git checkout; reinstall with:  curl -fsSL %s | bash" % (app, INSTALL_URL))
     before = git("rev-parse", "--short", "HEAD", cwd=app)

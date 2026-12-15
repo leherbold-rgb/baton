@@ -3,7 +3,7 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "baton-ai"
+name = "baton-handover"
 dynamic = ["version"]
 description = "Hand a live AI coding session (conversation + uncommitted code) to a teammate or their AI: Claude Code, Codex, Gemini CLI. No server; encrypted."
 readme = "README.md"
