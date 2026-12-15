@@ -7666,13 +7666,23 @@ def why_line(root, cfg, store, hist, rel, n, text):
         best = max(added, key=lambda l: difflib.SequenceMatcher(None, l.strip(), want.strip()).ratio(), default=None)
         return best if best and difflib.SequenceMatcher(None, best.strip(), want.strip()).ratio() >= 0.6 else None
     parents = dict((c, set(ps)) for c, ps, _ in history)
+    try:
+        now = [l.rstrip() for l in (Path(root) / rel).read_bytes().decode("utf-8", "replace").splitlines()]
+    except OSError:
+        now = [want]
     found, missing = [], 0
     for h in reversed(touched):                         # oldest first: the first one it arrived in is its origin
         c = h["meta"]["code"]
         commit = next((ci for ci, ps in parents.items() if c["head"] in ps), None)
         if blobs.get(c["wip"]) is None:
             missing += 1
-        if has("%s:%s" % (c["wip"], rel)) and not has("%s:%s" % (c["head"], rel)):
+        arrived = has("%s:%s" % (c["wip"], rel)) and not has("%s:%s" % (c["head"], rel))
+        if arrived and now.count(want) > (lines_of("%s:%s" % (c["wip"], rel)).count(want) -
+                                          lines_of("%s:%s" % (c["head"], rel)).count(want)):
+            # More copies of the line than the handoff added (`return None` written again by hand, say): only the
+            # line's own history (a commit made on the handoff's base) or, uncommitted, its place can tell which.
+            arrived = commit is not None if b else lines_of("%s:%s" % (c["wip"], rel))[n - 1:n] == [want]
+        if arrived:
             found.append({"h": h, "kind": "arrived", "commit": commit})
         elif commit:
             found.append({"h": h, "kind": "earlier", "commit": commit, "text": earlier_text(c)})

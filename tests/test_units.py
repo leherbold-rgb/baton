@@ -1302,6 +1302,29 @@ class WhyRecord(unittest.TestCase):
         self.assertEqual(len(refs()), 3)
         self.assertNotIn("refs/baton-log/leo/" + shas[0], refs())       # the oldest went
 
+    def test_a_copy_written_later_by_hand_isnt_blamed_on_the_handoff(self):
+        d = Path(self.git_repo())
+        env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_AUTHOR_NAME="h", GIT_AUTHOR_EMAIL="h@h",
+                   GIT_COMMITTER_NAME="h", GIT_COMMITTER_EMAIL="h@h")
+        g = lambda *a: subprocess.run(["git"] + list(a), cwd=str(d), env=env, check=True, capture_output=True,  # noqa: E731
+                                      text=True).stdout.strip()
+        head = g("rev-parse", "HEAD")
+        Path(d, "f.py").write_text("def a():\n    return None\n")
+        g("add", ".")
+        g("commit", "-qm", "wip")
+        wip = g("rev-parse", "HEAD")
+        g("reset", "-q", "--soft", head)
+        g("commit", "-qm", "picked up")                      # the handoff's work, committed as it came
+        with open(str(d / "f.py"), "a") as f:
+            f.write("\n\ndef b():\n    print('by hand')\n    return None\n")
+        g("commit", "-qam", "b() by hand")
+        hist = [{"sha": "f" * 40, "who": "eli", "meta": {"from": "eli", "to": "leo", "created_ts": baton.time.time() - 100,
+                                                       "code": {"head": head, "wip": wip, "changed": ["f.py"]}}}]
+        why = lambda n: [f["kind"] for f in baton.why_line(d, {"name": "leo"}, None, hist, "f.py", n,  # noqa: E731
+                                                          "    return None")[1]]
+        self.assertEqual(why(2), ["arrived"])
+        self.assertEqual(why(7), [])                         # same text, but written after the handoff
+
 
 if __name__ == "__main__":
     sys.argv = [sys.argv[0], "-v"] + sys.argv[1:]
