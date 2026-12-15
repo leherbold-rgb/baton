@@ -446,13 +446,14 @@ class AnyAgent(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             toml = Path(d) / "config.toml"
             toml.write_text('model = "x"\n\n[mcp_servers.baton]\ncommand = "old"\nargs = ["mcp"]\n\n[mcp_servers.other]\ncommand = "y"\n')
-            baton.write_mcp_config(toml, "toml", "codex", "/bin/baton")
+            exe = "/bin/baton.exe" if os.name == "nt" else "/bin/baton"     # Windows starts only a real .exe
+            baton.write_mcp_config(toml, "toml", "codex", exe)
             text = toml.read_text()
             self.assertEqual(text.count("[mcp_servers.baton]"), 1)
-            self.assertIn('command = "/bin/baton"', text)
+            self.assertIn('command = "%s"' % exe, text)
             self.assertIn("[mcp_servers.other]", text)
-            self.assertFalse(baton.write_mcp_config(toml, "toml", "codex", "/bin/baton"))
-            baton.write_mcp_config(toml, "toml", "codex", "/bin/baton", remove=True)
+            self.assertFalse(baton.write_mcp_config(toml, "toml", "codex", exe))
+            baton.write_mcp_config(toml, "toml", "codex", exe, remove=True)
             self.assertNotIn("baton", toml.read_text())
             self.assertIn('model = "x"', toml.read_text())
             bad = Path(d) / "settings.json"

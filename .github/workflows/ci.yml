@@ -89,3 +89,5 @@ jobs:
         run: python baton try --fast --agent codex
       - name: the whole handoff loop, Gemini CLI format
         run: python baton try --fast --agent gemini
+      - name: setup, push, inbox, view and pull between two Windows machines (PowerShell)
+        run: ./tests/windows-smoke.ps1 "$env:RUNNER_TEMP\pkg\Scripts\baton.exe"

@@ -184,6 +184,7 @@ if ON_WINDOWS:      # a pipe there is cp1252 and baton prints UTF-8 (▸, …): 
     for _stream in (sys.stdout, sys.stderr):
         if _stream is not None and hasattr(_stream, "reconfigure") and not _stream.isatty():
             _stream.reconfigure(encoding="utf-8", errors="replace")
+GH_INSTALL = "winget install --id GitHub.cli" if ON_WINDOWS else "brew install gh"
 AGE_INSTALL = "winget install --id FiloSottile.age" if ON_WINDOWS else "brew install age / apt install age"
 
 
@@ -565,6 +566,19 @@ def within(child, parent):
         c, p = (os.path.normcase(x).rstrip("\\") for x in (child, parent))
         return c == p or c.startswith(p + "\\")
     return c == p or c.startswith(p + "/")
+
+
+def rmtree(path):
+    """Delete a folder, ignoring errors, read-only files included: git makes its objects read-only, and Windows
+    won't delete a read-only file."""
+    def retry(func, p, _exc):
+        try:
+            os.chmod(p, 0o700)
+            func(p)
+        except OSError:
+            pass
+    kw = {"onexc": retry} if sys.version_info >= (3, 12) else {"onerror": retry}
+    shutil.rmtree(str(path), **kw)
 
 
 def tty():
@@ -1701,7 +1715,7 @@ def save_local(key, stamp, files, keep):
     doomed += rest[:-keep] if keep and len(rest) > keep else []
     for old in doomed:
         if old != d:
-            shutil.rmtree(str(old), ignore_errors=True)
+            rmtree(old)
     return d
 
 
@@ -1732,7 +1746,7 @@ def enforce_backup_cap(cfg, keep_dir=None):
             break
         if keep_dir and p.resolve() == Path(keep_dir).resolve():
             continue
-        shutil.rmtree(str(p), ignore_errors=True)
+        rmtree(p)
         total -= sizes[p]
 
 
@@ -3309,7 +3323,7 @@ def cmd_undo(args):
             shutil.copy2(t["backup"], str(tp))
         elif not t.get("existed") and tp.exists():
             tp.unlink()
-            shutil.rmtree(str(tp.with_suffix("")), ignore_errors=True)
+            rmtree(tp.with_suffix(""))
     f.unlink()
     say("baton ▸ undid the pull from %s" % u["who"])
     tick("code", "back on %s%s" % (old.get("branch") or "detached HEAD", ", your stashed changes re-applied" if u.get("stash") else ""))
@@ -4175,7 +4189,7 @@ def fix_icloud(old_root, cfg, dest=None):
         except GitStuck:
             raise
         except BatonError:
-            shutil.rmtree(str(dest), ignore_errors=True)
+            rmtree(dest)
             git("clone", "-q", url, str(dest), timeout=NET_TIMEOUT * 3)
     elif not (dest / ".git").exists():
         die("%s exists and isn't a git repo." % dest)
@@ -4233,7 +4247,7 @@ def doctor_repo(root, cfg, fix=False, dest=None):
                 check(vis != "PUBLIC" or cfg["allow_public"], "visibility %s" % vis.lower())
                 check(perm in ("ADMIN", "MAINTAIN", "WRITE"), "your permission: %s" % (perm or "?").lower())
             else:
-                check(None, "couldn't ask GitHub about this repo", hint="install/login gh:  brew install gh && gh auth login")
+                check(None, "couldn't ask GitHub about this repo", hint="install/login gh:  %s && gh auth login" % GH_INSTALL)
     if problem and fix:
         say("")
         return fix_icloud(root, cfg, dest)
@@ -4906,7 +4920,7 @@ def ensure_handoff_pr(root, cfg, meta, brief, wake=False):
     if not slug_:
         return None, "the handoff PR needs a GitHub remote"
     if not shutil.which("gh"):
-        return None, "the handoff PR needs the GitHub CLI (brew install gh && gh auth login)"
+        return None, "the handoff PR needs the GitHub CLI (%s && gh auth login)" % GH_INSTALL
     head = "%sbaton/%s" % (cfg.get("ref_prefix") or "", cfg["name"])
     try:
         states = json.loads(pr_state_file().read_text(encoding="utf-8"))
@@ -5546,7 +5560,7 @@ def cmd_repo(args):
             say("  " + " ".join(shlex.quote(x) for x in st))
         return 0
     if not shutil.which("gh"):
-        die("baton repo create needs the GitHub CLI: brew install gh && gh auth login")
+        die("baton repo create needs the GitHub CLI: %s && gh auth login" % GH_INSTALL)
     if not root or not git_ok("rev-parse", "--verify", "-q", "HEAD", cwd=cwd):
         if not root:
             git("init", "-q", cwd=cwd)
@@ -5589,6 +5603,9 @@ CURRENT_RUN = []        # the night run's claude process, so a dying watcher can
 
 def cmd_watch(args):
     import signal
+    if ON_WINDOWS:      # it runs Claude unattended in process groups and installs as a launchd/systemd service
+        die("`baton watch` (the background watcher that picks up and runs handoffs for you) needs macOS or Linux; "
+            "on Windows, run it inside WSL. Everything else works here: push, inbox, pull, view, try.")
     cfg = load_config()
     if args.install or args.uninstall:
         return watch_service(cfg, args)
@@ -5968,7 +5985,7 @@ def cmd_setup(args):
         say("  ! install age to encrypt conversations to their recipient (%s);" % AGE_INSTALL)
         say("    until then, anyone who can read the repo can read handoff conversations")
     if not shutil.which("gh"):
-        say("  ! GitHub CLI not found - baton needs it to confirm GitHub repos are private before pushing (brew install gh, then gh auth login)")
+        say("  ! GitHub CLI not found - baton needs it to confirm GitHub repos are private before pushing (%s, then gh auth login)" % GH_INSTALL)
 
     roots = repos_with_sessions()
     stuck = []
@@ -6449,7 +6466,7 @@ def cmd_try(args):
         say("\nbaton try ▸ stopped.")
         return 130
     finally:
-        shutil.rmtree(str(box), ignore_errors=True)
+        rmtree(box)
     took = time.monotonic() - t0
     say("\nbaton try ▸ done in %.0fs: pushed%s, picked up, handed back. Sandbox deleted." % (
         took, " encrypted" if has_age else ""))
@@ -6560,13 +6577,13 @@ def clone_for_link(info, cfg):
         p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
                            timeout=NET_TIMEOUT * 3)
     except subprocess.TimeoutExpired:
-        shutil.rmtree(str(dest), ignore_errors=True)
+        rmtree(dest)
         die("cloning %s timed out. Clone it yourself, then run `baton pull` inside it." % where)
     except OSError as e:
-        shutil.rmtree(str(dest), ignore_errors=True)
+        rmtree(dest)
         die("couldn't clone %s: %s" % (where, e))
     if p.returncode != 0:
-        shutil.rmtree(str(dest), ignore_errors=True)
+        rmtree(dest)
         err = scrub(p.stderr.strip().splitlines()[-1]) if (p.stderr or "").strip() else "clone failed"
         die("couldn't clone %s: %s\n  If it's private, make sure you can see it (your teammate can run "
             "`baton invite --github <your-username>`), and that git can log in (for GitHub: gh auth login)."
@@ -6646,7 +6663,7 @@ def cmd_uninstall(args):
                 del hooks[event]
         settings.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     for name in ("handoff", "pickup"):
-        shutil.rmtree(str(CLAUDE_HOME / "skills" / name), ignore_errors=True)
+        rmtree(CLAUDE_HOME / "skills" / name)
     say("baton ▸ removed hooks, statusline and skills. Config and backups stay in %s." % BATON_HOME)
     return 0
 
@@ -7384,7 +7401,9 @@ def cmd_view(args):
     say("baton ▸ %s's handoff, readable without any AI: %s" % (who, out))
     if not args.no_open:
         opener = shutil.which("open") or shutil.which("xdg-open")
-        if opener:
+        if ON_WINDOWS:
+            os.startfile(str(out))      # the default browser, like `open` on macOS
+        elif opener:
             subprocess.run([opener, str(out)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return 0
 
