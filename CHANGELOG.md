@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.11.1
+
+The first release on PyPI, as `baton-handover`, plus clearer first steps from a stranger test.
 
 - **Releases publish themselves.** Pushing a version tag now publishes baton to PyPI and the official MCP
   registry from GitHub Actions, with no stored API keys (trusted publishing).

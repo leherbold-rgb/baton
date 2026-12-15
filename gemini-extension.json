@@ -1,6 +1,6 @@
 {
   "name": "baton",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "description": "Hand your AI coding session (conversation + uncommitted code) to a teammate or their AI, and back. Encrypted, through your private git repo.",
   "contextFileName": "BATON-GEMINI.md",
   "mcpServers": {

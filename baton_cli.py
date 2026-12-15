@@ -56,7 +56,7 @@ gzip, tarfile, tempfile = _Lazy("gzip"), _Lazy("tarfile"), _Lazy("tempfile")
 queue, threading, difflib = _Lazy("queue"), _Lazy("threading"), _Lazy("difflib")
 urllib = _LazyPackage("urllib")
 
-VERSION = "0.11.0"
+VERSION = "0.11.1"
 REPO_SLUG = "leherbold-rgb/baton"
 INSTALL_URL = "https://raw.githubusercontent.com/%s/main/install.sh" % REPO_SLUG
 HOME = Path.home()
