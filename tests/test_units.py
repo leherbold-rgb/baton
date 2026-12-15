@@ -1315,10 +1315,14 @@ class Try(unittest.TestCase):
         recorded = "\n".join(line for _, line in render.read_cast(demo / "try.cast")[1])
         bindir = tempfile.mkdtemp()                      # like record.py: git and age only, no AI tool on PATH
         try:
-            for tool in ("git", "age", "age-keygen"):
-                if shutil.which(tool):
-                    os.symlink(shutil.which(tool), os.path.join(bindir, tool))
-            out = self.run_try(path=bindir, user="me")
+            tools = [shutil.which(t) for t in ("git", "age", "age-keygen") if shutil.which(t)]
+            if os.name == "nt":     # symlinks need extra rights there: use the tools' own folders instead
+                path = os.pathsep.join(dict.fromkeys(os.path.dirname(t) for t in tools))
+            else:
+                for t in tools:
+                    os.symlink(t, os.path.join(bindir, os.path.basename(t)))
+                path = bindir
+            out = self.run_try(path=path, user="me")
         finally:
             shutil.rmtree(bindir)
         headings = [line for line in out.splitlines() if line[:1].isdigit() and line[1:4] == "/5 "]
@@ -1333,8 +1337,8 @@ class WhyRecord(unittest.TestCase):
 
     def git_repo(self):
         d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, d)
-        env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null")
+        self.addCleanup(baton.rmtree, d)                 # git's objects are read-only: Windows needs baton's rmtree
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull)
         for args in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]):
             subprocess.run(["git"] + args, cwd=d, env=env, check=True, capture_output=True)
         return d
