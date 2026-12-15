@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **Native Windows.** baton now runs on Windows (PowerShell or cmd, with Git for Windows), not just macOS and
+  Linux. A new `windows-latest` CI job installs it with pip, runs the unit tests, `baton try` for Claude Code, Codex
+  and Gemini CLI sessions, and a PowerShell script (`tests/windows-smoke.ps1`) where two Windows machines set up,
+  push, check the inbox, view and pull. What changed to get there:
+  - baton started with `os.uname()`, which Windows doesn't have; the machine name now comes from `platform.node()`
+    there (unchanged elsewhere, so machine ids stay the same).
+  - Every file and subprocess read or write says UTF-8 instead of using the locale's encoding (cp1252 on Windows).
+    Output to a pipe is UTF-8 there, so `▸` and `…` no longer crash a hook or a redirected run.
+  - git gets its stdin as bytes: in text mode Windows turns `\n` into `\r\n`, and `git mktree` kept the `\r` in file
+    names, so handoffs couldn't be read. The object-store `alternates` file is written with `\n` for the same reason.
+  - Lock files check whether their owner is alive with `OpenProcess`: `os.kill(pid, 0)` on Windows sends Ctrl-C.
+  - Hooks and the statusline are written with forward slashes (Claude Code runs hook commands in Git Bash on
+    Windows), and MCP configs start a `baton` script through Python, since those tools start only a real `.exe`.
+  - Paths compare case-insensitively with either slash; Gemini CLI's project registry is looked up by the lower-cased
+    path, as Gemini CLI writes it on Windows; folders with read-only git objects can be deleted.
+  - The Claude Code plugin's `bin/baton` finds `baton.exe` and waits for it, since Windows has no `exec`.
+  - `baton watch` (the background watcher) says it needs macOS, Linux or WSL instead of failing partway through.
+    `baton view` opens the browser with `os.startfile`.
 - **Install baton from inside your AI tool.** Each tool's own extension system can now install baton straight from
   this repo:
   - **Claude Code:** the plugin now brings the `baton` command (its `bin/` folder is on Claude's PATH), so

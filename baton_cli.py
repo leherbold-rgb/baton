@@ -568,6 +568,12 @@ def within(child, parent):
     return c == p or c.startswith(p + "/")
 
 
+def write_lf(path, text):
+    """Write UTF-8 with "\n" line ends on every OS. Text mode on Windows writes "\r\n", and conversation files are
+    JSONL that the AI tools then append "\n" lines to."""
+    Path(path).write_bytes(text.encode("utf-8"))
+
+
 def rmtree(path):
     """Delete a folder, ignoring errors, read-only files included: git makes its objects read-only, and Windows
     won't delete a read-only file."""
@@ -926,7 +932,7 @@ def install_transcript(raw, extras, dest_cwd, rewrite, sid, backup_key, notes=No
         if extra_turns and notes is not None:
             notes.append("your copy of this conversation had %d turn(s) that aren't in theirs; it's saved at %s"
                          % (extra_turns, saved))
-    target.write_text(new, encoding="utf-8")
+    write_lf(target, new)
     base = (ddir / sid).resolve()
     for rel, data in (extras or {}).items():
         out = (base / rel).resolve()
@@ -3649,7 +3655,7 @@ def write_package(root, store, ref, meta, who, brief, out_dir):
     gd = "--git-dir=%s" % store
     convo = session_text(store, ref) if meta.get("session") else None
     if convo is not None:
-        (out / "transcript.jsonl").write_text(convo, encoding="utf-8")
+        write_lf(out / "transcript.jsonl", convo)
         transcript = {"format": session_format(meta), "file": "transcript.jsonl", "session_id": meta["session"]["id"]}
         files.append("transcript.jsonl")
     pkg = {"format": "baton.handoff/v1", "from": meta.get("from"), "to": meta.get("to"),
@@ -4156,7 +4162,7 @@ def migrate_sessions(old_root, new_root):
             out = mem_dst / x.relative_to(mem_src)
             if x.is_file() and not out.exists():
                 out.parent.mkdir(parents=True, exist_ok=True)
-                out.write_text(rewrite(x.read_text(encoding="utf-8", errors="replace")), encoding="utf-8")
+                write_lf(out, rewrite(x.read_text(encoding="utf-8", errors="replace")))
     return moved
 
 
@@ -6317,7 +6323,7 @@ def try_continue(agent, path, cwd, sid):
     else:
         body = gemini_session_text([{"role": r, "text": t, "tools": [], "ts": None} for r, t, _ in TRY_MATE_TURNS], sid, cwd)
         extra = "".join(body.splitlines(True)[1:])
-    with open(str(path), "a", encoding="utf-8") as f:
+    with open(str(path), "a", encoding="utf-8", newline="") as f:
         f.write(extra)
 
 
@@ -6398,7 +6404,7 @@ def cmd_try(args):
         else:
             f = you / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(mine)) / ("%s.jsonl" % sid)
         f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(convo, encoding="utf-8")
+        write_lf(f, convo)
         brief = box / "brief.md"
         brief.write_text(TRY_BRIEF, encoding="utf-8")
         run(you, ["init", "--name", me, "--partner", TRY_MATE], box, show=False)
@@ -7312,7 +7318,7 @@ def install_for_agent(target, root, meta, raw, who):
         bk = BATON_HOME / "backups" / project_key(root) / "replaced"
         bk.mkdir(parents=True, exist_ok=True)
         shutil.copy2(str(path), str(bk / ("%s-%s" % (snap_stamp(), path.name))))
-    path.write_text(text, encoding="utf-8")
+    write_lf(path, text)
     return sid, path, cmd
 
 

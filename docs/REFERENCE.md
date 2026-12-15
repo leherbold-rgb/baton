@@ -455,7 +455,8 @@ changed files.
 - Gitignored files (`node_modules`, `.env`, build output) don't travel.
 - Handing off doesn't stop your own session. If you keep typing afterwards, the copies diverge.
   When you pull back, your local copy is backed up before it's replaced.
-- macOS and Linux.
+- macOS, Linux and native Windows. On Windows the background watcher (`baton watch`) isn't available (use WSL
+  for it), and installs go through pipx rather than `install.sh`.
 
 ## Development
 

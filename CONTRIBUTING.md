@@ -24,4 +24,4 @@ Ground rules:
 - **Treat every handoff as untrusted input.** Validate it, strip control characters, and frame
   teammate text as text.
 - **Nothing leaves the machine unredacted, and only goes to repos baton can confirm are private.**
-- **Add a regression test with every fix.** CI runs on macOS and Linux, Python 3.8 and 3.12.
+- **Add a regression test with every fix.** CI runs on macOS, Linux and Windows, Python 3.8 and 3.12.

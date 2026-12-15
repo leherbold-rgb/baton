@@ -1123,6 +1123,37 @@ class NativeChannels(unittest.TestCase):
 
 
 
+class Windows(unittest.TestCase):
+    """What native Windows needs, checked on every OS (the windows-latest CI job runs the real thing)."""
+
+    def test_hook_commands_are_git_bash_words(self):
+        with mock.patch.object(baton, "ON_WINDOWS", True):
+            self.assertEqual(baton.shell_cmd(r"C:\Users\a b\Scripts\baton.exe"), '"C:/Users/a b/Scripts/baton.exe"')
+            self.assertTrue(baton.shell_cmd(r"C:\Users\ab\baton").endswith(" C:/Users/ab/baton"))   # via Python
+        with mock.patch.object(baton, "ON_WINDOWS", False):
+            self.assertEqual(baton.shell_cmd("/opt/my apps/baton"), "'/opt/my apps/baton'")
+
+    def test_session_files_are_written_with_lf(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "s.jsonl"
+            baton.write_lf(f, '{"a": "caf\u00e9"}\n{"b": 1}\n')
+            self.assertEqual(f.read_bytes(), '{"a": "caf\u00e9"}\n{"b": 1}\n'.encode("utf-8"))
+
+    def test_git_stdin_is_bytes(self):
+        """Text-mode stdin on Windows writes \\r\\n, and `git mktree` keeps the \\r in the file name."""
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(["git", "init", "-q", "--bare", d], check=True)
+            blob = baton.git("hash-object", "-w", "--stdin", cwd=d, input="x\n")
+            tree = baton.git("mktree", cwd=d, input="100644 blob %s\ta.txt\n100644 blob %s\tb.txt\n" % (blob, blob))
+            self.assertEqual(baton.git("ls-tree", "--name-only", tree, cwd=d).splitlines(), ["a.txt", "b.txt"])
+
+    def test_within_ignores_case_and_slashes_on_windows(self):
+        if os.name != "nt":
+            self.skipTest("Windows paths only mean something on Windows (os.path.normcase)")
+        self.assertTrue(baton.within("c:/users/a/app/src", r"C:\Users\A\app"))
+        self.assertFalse(baton.within(r"C:\Users\A\app2", r"C:\Users\A\app"))
+
+
 class Try(unittest.TestCase):
     """`baton try`: the whole loop in a sandbox that never points at the user's own baton, git or AI setup."""
 
