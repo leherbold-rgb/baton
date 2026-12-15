@@ -491,6 +491,7 @@ changed files.
 python3 tests/test_units.py      # helpers: redaction, path rewriting, iCloud detection
 python3 tests/test_redaction.py  # adversarial corpus: 38 secret kinds that must go, text that must stay
 tests/e2e.sh                     # fake machines, a fake cloud routine, a fake Claude, bare remotes: 290+ checks
+tests/xos.py                     # one machine per CI job: handoffs between Windows, Linux and macOS
 claude plugin validate --strict .   # plugin + marketplace manifests
 ```
 

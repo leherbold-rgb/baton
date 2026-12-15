@@ -53,18 +53,19 @@ jobs:
         continue-on-error: true
       - name: newest Gemini CLI and Codex accept baton's sessions
         run: bash tests/compat.sh
-      - name: what Codex's plugin commands look like (discovery)
+      - name: Codex loads baton's plugin (marketplace, install, MCP server)
         continue-on-error: true
         run: |
-          export CODEX_HOME="$(mktemp -d)"
-          for c in "" "plugin" "plugin marketplace" "plugin marketplace add" "plugin list" "plugin install" "mcp" "mcp list"; do
-            echo "::group::codex $c --help"; codex $c --help 2>&1 | head -60; echo "::endgroup::"
-          done
-          codex plugin marketplace add "$GITHUB_WORKSPACE" 2>&1; echo "exit $?"
-          codex plugin marketplace list 2>&1; echo "exit $?"
-          codex plugin list 2>&1; echo "exit $?"
-          find "$CODEX_HOME" -type f | head -40
-          for f in $(find "$CODEX_HOME" -maxdepth 2 -type f -name '*.toml' -o -maxdepth 2 -name '*.json' -type f); do echo "== $f"; head -40 "$f"; done
+          export CODEX_HOME="$RUNNER_TEMP/codex-home"; mkdir -p "$CODEX_HOME"
+          codex plugin add --help 2>&1 | sed -n '1,40p'
+          codex plugin marketplace add "$GITHUB_WORKSPACE" --json; echo "exit $?"
+          codex plugin list --available --json; echo "exit $?"
+          codex plugin add baton@baton 2>&1; echo "exit $?"
+          codex plugin list --json; echo "exit $?"
+          codex mcp list --json; echo "exit $?"
+          codex mcp get baton 2>&1; echo "exit $?"
+          find "$CODEX_HOME" -not -path '*/.tmp/*' -type f | grep -v '/bin/' | head -60
+          cat "$CODEX_HOME/config.toml"
   windows:
     # Native Windows (no WSL): PowerShell, Git for Windows and the official age release. Runs the whole handoff
     # loop (setup, push, inbox, pull, hand back) for each AI's session format with `baton try`.
@@ -123,9 +124,12 @@ jobs:
         with:
           python-version: "3.12"
       - &xos-age-unix
-        name: install age
+        name: install age 1.4 (official release; apt's 1.1 can't encrypt to the post-quantum key Windows' 1.4 makes)
         if: runner.os != 'Windows'
-        run: if [ "$RUNNER_OS" = "macOS" ]; then brew install age; else sudo apt-get update -qq && sudo apt-get install -y -qq age; fi
+        run: |
+          os=$(uname -s | tr A-Z a-z); arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+          curl -fsSL "https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-$os-$arch.tar.gz" | tar -xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/age" >> "$GITHUB_PATH"
       - &xos-age-windows
         name: install age (official Windows release)
         if: runner.os == 'Windows'

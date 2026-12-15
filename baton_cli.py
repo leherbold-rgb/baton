@@ -1347,7 +1347,15 @@ def age_encrypt(data, recipients):
         args += ["-r", r]
     p = subprocess.run(args, input=data, capture_output=True, timeout=120)
     if p.returncode != 0:
-        die("encryption failed: %s" % p.stderr.decode(errors="replace").strip()[:200])
+        err = p.stderr.decode(errors="replace").strip()
+        if any(r.startswith("age1pq1") for r in recipients) and "plugin" in err:
+            # age before 1.3 (still what apt installs) treats a post-quantum key as one for a plugin it doesn't have
+            v = subprocess.run(["age", "--version"], capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=20).stdout.strip()
+            die("can't encrypt for a post-quantum key with your age (%s): that needs age 1.3 or newer.\n"
+                "  Update age and push again: brew upgrade age, winget upgrade FiloSottile.age, or on Linux the\n"
+                "  release from https://github.com/FiloSottile/age/releases (apt's age is older)." % (v or "unknown version"))
+        die("encryption failed: %s" % err[:200])
     return p.stdout
 
 

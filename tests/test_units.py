@@ -530,6 +530,22 @@ class PostQuantumKeys(unittest.TestCase):
                 self.assertTrue(baton.my_age_key().startswith("age1pq1"))
 
 
+class OldAge(unittest.TestCase):
+    def test_old_age_and_a_post_quantum_key_says_to_update_age(self):
+        """Found in CI: Ubuntu's apt age (1.1) can't encrypt to a Windows teammate's age 1.4 key, and said only
+        that a plugin was missing."""
+        def fake_run(args, **kw):
+            if args[:2] == ["age", "--version"]:
+                return mock.Mock(returncode=0, stdout="1.1.1")
+            return mock.Mock(returncode=1, stdout=b"", stderr=b'age: error: failed to wrap key for recipient #0: pq '
+                             b'plugin: couldn\'t start plugin: exec: "age-plugin-pq": executable file not found in $PATH')
+        with mock.patch.object(baton.subprocess, "run", side_effect=fake_run):
+            with self.assertRaises(baton.BatonError) as e:
+                baton.age_encrypt(b"x", ["age1pq1" + "q" * 1200])
+        self.assertIn("needs age 1.3 or newer", str(e.exception))
+        self.assertIn("(1.1.1)", str(e.exception))
+
+
 class PostQuantumUpgrade(unittest.TestCase):
     """baton keys upgrade, the honest receipt, and the pq-only mode."""
     PQ, PQ2, OLD = "age1pq1" + "q" * 1500, "age1pq1" + "p" * 1500, "age1" + "z" * 58
