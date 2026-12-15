@@ -207,6 +207,7 @@ def main():
         said = [r["message"]["content"] for r in rows if r["type"] == "user"]
         tools = [c["input"] for r in rows if r["type"] == "assistant" for c in r["message"]["content"]
                  if c.get("type") == "tool_use"]
+        print("    first prompt here: %s" % (said[0] if said else None))
         check("paths in the prompts point at %s, in this OS's form" % app, all(app in s for s in said) and said)
         check("so does the bashrc path (%s%s.bashrc)" % (home, SEP),
               all("%s%s.bashrc" % (home, SEP) in s for s in said))
