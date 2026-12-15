@@ -1150,6 +1150,45 @@ class Windows(unittest.TestCase):
             tree = baton.git("mktree", cwd=d, input="100644 blob %s\ta.txt\n100644 blob %s\tb.txt\n" % (blob, blob))
             self.assertEqual(baton.git("ls-tree", "--name-only", tree, cwd=d).splitlines(), ["a.txt", "b.txt"])
 
+    def test_within_stays_exact_elsewhere(self):
+        with mock.patch.object(baton, "ON_WINDOWS", False):
+            self.assertFalse(baton.within("/srv/App/src", "/srv/app"))
+            self.assertFalse(baton.within("/srv/app2", "/srv/app"))
+            self.assertTrue(baton.within("/srv/app/src", "/srv/app"))
+
+    @unittest.skipIf(os.name == "nt", "POSIX file modes")
+    def test_rmtree_never_chmods_through_a_symlink(self):
+        """Deleting a folder that is (or holds) a symlink must not touch the files it points to."""
+        with tempfile.TemporaryDirectory() as d:
+            outside = Path(d) / "outside"
+            outside.mkdir()
+            (outside / "keep.txt").write_text("x")
+            os.chmod(str(outside), 0o755)
+            os.chmod(str(outside / "keep.txt"), 0o644)
+            link = Path(d) / "link"
+            link.symlink_to(outside)
+            baton.rmtree(link)                          # a symlinked root: rmtree refuses, nothing changes
+            locked = Path(d) / "locked"
+            locked.mkdir()
+            (locked / "inner").symlink_to(outside / "keep.txt")
+            os.chmod(str(locked), 0o555)                # unlink fails here: the retry must not chmod the target
+            try:
+                baton.rmtree(locked)
+            finally:
+                os.chmod(str(locked), 0o755)
+            self.assertEqual(outside.stat().st_mode & 0o777, 0o755)
+            self.assertEqual((outside / "keep.txt").stat().st_mode & 0o777, 0o644)
+            self.assertEqual((outside / "keep.txt").read_text(), "x")
+
+    def test_rmtree_deletes_read_only_git_objects(self):
+        with tempfile.TemporaryDirectory() as d:
+            box = Path(d) / "box"
+            subprocess.run(["git", "init", "-q", str(box)], check=True)
+            (box / "f.txt").write_text("x")
+            subprocess.run(["git", "-C", str(box), "add", "f.txt"], check=True)
+            baton.rmtree(box)
+            self.assertFalse(box.exists())
+
     def test_within_ignores_case_and_slashes_on_windows(self):
         if os.name != "nt":
             self.skipTest("Windows paths only mean something on Windows (os.path.normcase)")

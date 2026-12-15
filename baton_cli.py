@@ -584,10 +584,16 @@ def write_lf(path, text):
 
 def rmtree(path):
     """Delete a folder, ignoring errors, read-only files included: git makes its objects read-only, and Windows
-    won't delete a read-only file."""
+    won't delete a read-only file. Elsewhere a file's own mode never blocks deleting it, so nothing is chmod-ed
+    there (a chmod follows symlinks, and could change a file outside the folder)."""
+    if not ON_WINDOWS:
+        shutil.rmtree(str(path), ignore_errors=True)
+        return
+
     def retry(func, p, _exc):
         try:
-            os.chmod(p, 0o700)
+            if not os.path.islink(p):
+                os.chmod(p, 0o700)
             func(p)
         except OSError:
             pass
