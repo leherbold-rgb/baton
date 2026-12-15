@@ -25,8 +25,8 @@ receipt), sam sees it in their inbox and picks it up, then hands it back. The ru
 
 ## What it does
 
-You're deep in a session with Claude Code, Codex or Gemini CLI, and you run out of usage or have to
-leave. With baton, your teammate continues the **same conversation** with your **uncommitted code**
+You're deep in a session with Claude Code, Codex or Gemini CLI, and you have to leave, or run out of
+usage. With baton, your teammate continues the **same conversation** with your **uncommitted code**
 on their own machine, **in whichever AI they use**. Or their AI keeps it going while you're both
 away. When it's done, it comes back to you.
 

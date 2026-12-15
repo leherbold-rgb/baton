@@ -1443,6 +1443,10 @@ class WhyRecord(unittest.TestCase):
             baton.keep_handoffs(gd, [("jo", shas[2]), ("jo", shas[3])])
         self.assertEqual(len(refs()), 3)
         self.assertNotIn("refs/baton-log/leo/" + shas[0], refs())       # the oldest went
+        with mock.patch.object(baton, "store_for", lambda root: gd), mock.patch.object(baton, "say") as said:
+            baton.forget_log(store)
+        self.assertEqual(refs(), [])
+        self.assertIn("forgot 3 past handoffs", said.call_args[0][0])
 
     def test_a_copy_written_later_by_hand_isnt_blamed_on_the_handoff(self):
         d = Path(self.git_repo())

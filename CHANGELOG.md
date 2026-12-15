@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **`baton log --forget`** deletes the record of past handoffs that `baton why` keeps on this computer (up to
+  500, under `refs/baton-log/`). Without age those include readable conversations, so you can clear them.
 - **Native Windows.** baton now runs on Windows (PowerShell or cmd, with Git for Windows), not just macOS and
   Linux. A new `windows-latest` CI job installs it with pip, runs the unit tests, `baton try` for Claude Code, Codex
   and Gemini CLI sessions, and a PowerShell script (`tests/windows-smoke.ps1`) where two Windows machines set up,
