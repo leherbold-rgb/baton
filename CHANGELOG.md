@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The README installs from PyPI: `pipx install baton-handover`, or `uvx --from baton-handover baton try`.
+
 ## 0.11.1
 
 The first release on PyPI, as `baton-handover`, plus clearer first steps from a stranger test.
