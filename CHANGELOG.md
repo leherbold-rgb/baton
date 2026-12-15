@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Releases publish themselves.** Pushing a version tag now publishes baton to PyPI (`baton-ai`) and the
+  official MCP registry from GitHub Actions, with no stored API keys (trusted publishing). One-time PyPI
+  setup is in [docs/RELEASING.md](docs/RELEASING.md).
+
 ## 0.11.0
 
 Try it alone, install it from inside your AI tool, run it on Windows, and ask which handoff wrote a line.
