@@ -12,10 +12,10 @@ end-to-end encrypted when [age](https://age-encryption.org) is installed.
 no network, nothing of yours read or changed:
 
 ```
-uvx --from git+https://github.com/leherbold-rgb/baton baton try
+uvx --from baton-handover baton try
 ```
 
-(Needs [uv](https://docs.astral.sh/uv/); nothing gets installed. Or `pipx install git+https://github.com/leherbold-rgb/baton`, then `baton try`.)
+(Needs [uv](https://docs.astral.sh/uv/); nothing gets installed. Or `pipx install baton-handover`, then `baton try`.)
 
 ![baton try: you hand off to a pretend teammate, they see it in their inbox, pick up your code and conversation, and hand it back](docs/demo/try.svg)
 
@@ -83,7 +83,7 @@ curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh
 ```
 
 That connects every AI tool it finds on your computer. Prefer a package manager?
-`pipx install git+https://github.com/leherbold-rgb/baton` (or `uv tool install git+https://github.com/leherbold-rgb/baton`),
+`pipx install baton-handover` (or `uv tool install baton-handover`),
 then `baton setup --partner <name>`.
 
 ## Send work
@@ -196,15 +196,15 @@ you're using Claude yourself, or while your computer is busy.
 - **In Claude Code, Gemini CLI or Codex:** the plugin or extension lines above. They run baton from their own copy
   and need git and Python 3.8+; the first setup installs it to `~/.baton/app` for hooks and other tools.
 - **From any terminal:** `curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh | bash`
-- **With pipx or uv:** `pipx install git+https://github.com/leherbold-rgb/baton`, then `baton setup`.
-  The package is called `baton-handover`, so update with `pipx upgrade baton-handover`. It isn't on PyPI yet;
-  `pip install baton` gets an unrelated project.
+- **With pipx or uv:** `pipx install baton-handover` (or `uv tool install baton-handover`), then `baton setup`.
+  Update with `pipx upgrade baton-handover`. The package is `baton-handover`: `pip install baton` gets an
+  unrelated project.
 - **Requirements:** git and Python 3.8+ (both come with macOS's command line tools).
   [age](https://age-encryption.org) is recommended (encryption; 1.3 or newer, which apt doesn't have yet, to send to a
   teammate whose age made a post-quantum key); the GitHub CLI `gh` is optional
   (privacy checks, pickup links, cloud wake). macOS, Linux and Windows.
 - **On Windows** (PowerShell or cmd, no WSL needed): install [Git for Windows](https://git-scm.com/downloads/win)
-  and Python 3.8+, then `pipx install git+https://github.com/leherbold-rgb/baton`
+  and Python 3.8+, then `pipx install baton-handover`
   and `baton setup`. For encryption: `winget install --id FiloSottile.age`; for GitHub: `winget install --id GitHub.cli`.
   Setup, send, inbox, pick up, view and `baton try` work for Claude Code, Codex and Gemini CLI sessions (CI runs them
   on Windows), and CI hands off between real Windows, Linux and macOS machines both ways, encrypted, checking the
