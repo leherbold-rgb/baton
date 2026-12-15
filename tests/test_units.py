@@ -1325,6 +1325,10 @@ class WhyRecord(unittest.TestCase):
         self.assertEqual(why(2), ["arrived"])
         self.assertEqual(why(7), [])                         # same text, but written after the handoff
 
+    def test_a_slow_line_history_doesnt_stop_why(self):
+        with mock.patch.object(baton, "_run_git", side_effect=baton.GitStuck("slow")):
+            self.assertEqual(baton.line_history("/nowhere", "a.py", 1, "HEAD"), [])
+
 
 if __name__ == "__main__":
     sys.argv = [sys.argv[0], "-v"] + sys.argv[1:]

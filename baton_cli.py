@@ -7611,8 +7611,11 @@ def excerpt(turns, call, fmt, cfg, src_root=None):
 
 def line_history(root, rel, n, commit):
     """Commits in the line's history, newest first, from `git log -L`: [(sha, [parents], committer time)]."""
-    p = _run_git(["log", "-L", "%d,%d:%s" % (n, n, rel), "-n", "20", "--format=\x1fbaton %H %ct %P", commit],
-                 root, None, None, 30, True)
+    try:
+        p = _run_git(["log", "-L", "%d,%d:%s" % (n, n, rel), "-n", "20", "--format=\x1fbaton %H %ct %P", commit],
+                     root, None, None, 30, True)
+    except BatonError:          # slow on a big history: the line's own commit still gets checked
+        return []
     out = []
     for line in (p.stdout or "").splitlines() if p.returncode == 0 else []:
         if line.startswith("\x1fbaton "):
