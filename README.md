@@ -25,9 +25,9 @@ receipt), sam sees it in their inbox and picks it up, then hands it back. The ru
 
 ## What it does
 
-You're deep in a session with Claude Code, Codex or Gemini CLI, and you have to leave, or run out of
-usage. With baton, your teammate continues the **same conversation** with your **uncommitted code**
-on their own machine, **in whichever AI they use**. Or their AI keeps it going while you're both
+You're deep in a session with Claude Code, Codex or Gemini CLI, and you have to leave mid-task.
+With baton, your teammate continues the **same conversation** with your **uncommitted code** on their
+own machine, **in whichever AI they use**. Or their AI keeps it going while you're both
 away. When it's done, it comes back to you.
 
 ```
@@ -139,15 +139,15 @@ handoff as one readable page: the brief, the diff and the whole conversation.
 
 ## Keep work moving
 
-- **Let their AI continue.** When you run out of usage, your teammate's Claude can pick up where
-  you stopped: on their computer, or in the cloud with their computer off.
-- **Watch it and talk to it, without spending your own credits:** `baton chat <them>`.
 - **See everything in one place:** `baton inbox` shows what's waiting for you, running, finished,
   or needing you.
 - **Proven pickup, not "tests pass" on trust:** after `baton pull`, baton offers to re-run the sender's
   last test command on your machine (it shows the exact command and asks; `baton pull --verify` or
   `baton verify --yes` is your yes). The result, its duration and the commit it ran on go back to the
   sender's `baton inbox` and `baton status`, and onto their handoff PR. Never in watch, night or cloud runs.
+- **Let their AI continue.** When you can't continue (you're away, or out of usage), your teammate's
+  Claude can pick up where you stopped: on their computer, or in the cloud with their computer off.
+- **Watch it and talk to it, without spending your own credits:** `baton chat <them>`.
 - **Chain people and agents:** `baton push --relay "agent:eli:write the tests" --relay "human:eli:review"`.
 - **Ask why a line is there:** `baton why src/net.py:42` finds the handoff that brought that line (who,
   when, which AI), its brief, and the turn whose edit wrote it, if your key can read that conversation.
