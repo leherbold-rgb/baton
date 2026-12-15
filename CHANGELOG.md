@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **`baton why FILE:LINE`: the record of agent work.** Point at a line of code and get the handoff that
+  brought it: who handed off to whom, when, which AI, the brief, and the prompt and tool call that wrote the
+  line, from Claude Code, Codex or Gemini CLI conversations. It ties the line to handoffs through what each
+  handoff already stores (the uncommitted work and the commit it started from), `git blame` and `git log -L`,
+  so it also finds lines that changed after the handoff, and lines committed before one. Conversations
+  encrypted for someone else stay closed, and it says who they're for. Local and offline by default; it
+  fetches only when nothing is known yet, or with `--fetch`. `--json` for tools, and a `baton_why` MCP tool.
+  - **`baton log [FILE]`** lists past handoffs in this repo, one per line (`--json` too).
+  - Pushes and pulls keep each handoff they see under `refs/baton-log/` in baton's side store (at most 500),
+    so the record survives the sender's next handoff.
 - **Install baton from inside your AI tool.** Each tool's own extension system can now install baton straight from
   this repo:
   - **Claude Code:** the plugin now brings the `baton` command (its `bin/` folder is on Claude's PATH), so

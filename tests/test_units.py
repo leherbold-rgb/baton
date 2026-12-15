@@ -436,7 +436,7 @@ class AnyAgent(unittest.TestCase):
         self.assertEqual(r["result"]["protocolVersion"], "2025-03-26")
         self.assertEqual(client["agent"], "gemini")
         self.assertIsNone(baton.mcp_handle({"jsonrpc": "2.0", "method": "notifications/initialized"}, client))
-        self.assertEqual(len(baton.mcp_handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, client)["result"]["tools"]), 4)
+        self.assertEqual(len(baton.mcp_handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, client)["result"]["tools"]), 5)
         self.assertEqual(baton.mcp_handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "rm"}}, client)["error"]["code"], -32602)
         self.assertEqual(baton.mcp_handle({"jsonrpc": "2.0", "id": 4, "method": "resources/list"}, client)["result"], {"resources": []})
         brief = baton.mcp_brief({"goal": "G", "next_steps": "1. N", "gotchas": ""})
@@ -1187,6 +1187,120 @@ class Try(unittest.TestCase):
         self.assertIn("is nowhere in it", out)
         self.assertIn("pushed encrypted", out)
         self.assertIn("Last test run in the conversation: python3 -m pytest -q - passed", out)
+
+
+class WhyRecord(unittest.TestCase):
+    """baton why / baton log: tying a line of code to the handoff and the turn that wrote it."""
+    LINE = "    return retry(lambda: get(url), attempts=3)"
+
+    def git_repo(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null")
+        for args in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"]):
+            subprocess.run(["git"] + args, cwd=d, env=env, check=True, capture_output=True)
+        return d
+
+    def test_cat_blobs_reads_many_and_says_what_is_missing(self):
+        d = self.git_repo()
+        sha = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=d, input=b"a b\nc\n", capture_output=True,
+                             check=True).stdout.decode().strip()
+        got = baton.cat_blobs([sha, "HEAD:nope.txt", "0" * 40, sha], cwd=d)
+        self.assertEqual(got[sha], b"a b\nc\n")
+        self.assertIsNone(got["HEAD:nope.txt"])
+        self.assertIsNone(got["0" * 40])
+
+    def claude_rows(self, path):
+        return "\n".join(json.dumps(r) for r in [
+            {"type": "user", "message": {"role": "user", "content": "make fetch retry three times"}, "timestamp": "t1"},
+            {"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "Wrapping it in retry()."},
+                {"type": "tool_use", "id": "a", "name": "Edit", "input": {
+                    "file_path": "/Users/leo/app/" + path, "old_string": "x", "new_string": self.LINE}}]}, "timestamp": "t2"},
+        ])
+
+    def test_finds_the_turn_that_wrote_the_line(self):
+        turns, call = baton.find_edit("claude-code-jsonl", self.claude_rows("src/net.py"), "src/net.py", self.LINE)
+        self.assertEqual(call["name"], "Edit")
+        ex = baton.excerpt(turns, call, "claude-code-jsonl", {"redact": True}, "/Users/leo/app")
+        self.assertEqual(ex[0], {"role": "user", "text": "make fetch retry three times", "ts": "t1"})
+        self.assertEqual(ex[1]["text"], "Wrapping it in retry().\n[Edit: src/net.py]")
+
+    def test_other_files_and_reads_dont_count(self):
+        raw = self.claude_rows("src/other_net.py") + "\n" + json.dumps(
+            {"type": "user", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "r", "content": "src/net.py:\n" + self.LINE}]}})
+        self.assertEqual(baton.find_edit("claude-code-jsonl", raw, "src/net.py", self.LINE), (None, None))
+
+    def test_codex_patch_in_json_arguments(self):
+        patch = "*** Begin Patch\n*** Update File: src/net.py\n@@\n-    return get(url)\n+%s\n*** End Patch" % self.LINE
+        raw = "\n".join(json.dumps(r) for r in [
+            {"type": "response_item", "payload": {"type": "message", "role": "user",
+                                                  "content": [{"type": "input_text", "text": "retry please"}]}},
+            {"type": "response_item", "payload": {"type": "function_call", "name": "shell", "call_id": "c",
+                                                  "arguments": json.dumps({"command": ["apply_patch", patch]})}},
+        ])
+        turns, call = baton.find_edit("codex-rollout-jsonl", raw, "src/net.py", self.LINE)
+        self.assertEqual(call["name"], "shell")
+        self.assertEqual(baton.excerpt(turns, call, "codex-rollout-jsonl", {"redact": False})[0]["text"], "retry please")
+
+    def test_gemini_tool_call_args(self):
+        raw = "\n".join(json.dumps(r) for r in [
+            {"type": "user", "content": "retry please", "id": "1", "timestamp": "t"},
+            {"type": "gemini", "content": "", "id": "2", "timestamp": "t", "toolCalls": [
+                {"name": "write_file", "args": {"file_path": "/w/src/net.py", "content": self.LINE + "\n"}, "result": []}]},
+        ])
+        self.assertEqual(baton.find_edit("gemini-chat-jsonl", raw, "src/net.py", self.LINE)[1]["name"], "write_file")
+
+    def test_without_the_text_the_last_edit_of_the_file(self):
+        raw = self.claude_rows("src/net.py")
+        self.assertEqual(baton.find_edit("claude-code-jsonl", raw, "src/net.py", "not in there at all")[1], None)
+        self.assertEqual(baton.find_edit("claude-code-jsonl", raw, "src/net.py", None)[1]["name"], "Edit")
+
+    def test_excerpt_is_cleaned_and_redacted(self):
+        turns = [{"role": "user", "text": "key sk-ant-api03-%s \x1b[31mred" % ("a" * 40), "tools": []},
+                 {"role": "assistant", "text": "ok", "tools": []}]
+        ex = baton.excerpt(turns, {"name": "Edit", "input": {"file_path": "x"}}, "claude-code-jsonl", {"redact": True})
+        self.assertNotIn("sk-ant-api03", ex[0]["text"])
+        self.assertNotIn("\x1b", ex[0]["text"])
+
+    def test_short_lines_arent_searched_for(self):
+        for t in ("}", "  return", "", "pass  "):
+            self.assertFalse(baton.specific(t), t)
+        self.assertTrue(baton.specific(self.LINE))
+
+    def test_headline_drops_note_prefix(self):
+        self.assertEqual(baton._headline("**Note from leo:** fetch now retries\n"), "fetch now retries")
+        self.assertEqual(baton._headline("## Objective\nShip the parser\n"), "Ship the parser")
+
+    def test_file_and_line(self):
+        d = self.git_repo()
+        Path(d, "src").mkdir()
+        Path(d, "src", "a.py").write_text("x\n")
+        root = Path(d).resolve()
+        self.assertEqual(baton.repo_path(root, "src/a.py:12", root)[:2], ("src/a.py", 12))
+        self.assertEqual(baton.repo_path(root, "a.py", root / "src")[:2], ("src/a.py", None))
+        with self.assertRaises(baton.BatonError):
+            baton.repo_path(root, "../elsewhere.py:3", root)
+
+    def test_keep_handoffs_is_idempotent_and_capped(self):
+        store = self.git_repo()
+        gd = str(Path(store, ".git"))
+        shas = []
+        for i in range(4):
+            shas.append(subprocess.run(["git", "--git-dir=" + gd, "-c", "user.name=t", "-c", "user.email=t@t", "commit-tree",
+                                        "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m", str(i)],
+                                       capture_output=True, check=True, text=True,
+                                       env=dict(os.environ, GIT_COMMITTER_DATE="%d +0000" % (1700000000 + i))).stdout.strip())
+        refs = lambda: subprocess.run(["git", "--git-dir=" + gd, "for-each-ref", "--format=%(refname)", "refs/baton-log/"],
+                                      capture_output=True, text=True).stdout.split()  # noqa: E731
+        with mock.patch.object(baton, "KEEP_MAX", 3):
+            baton.keep_handoffs(gd, [("leo", shas[0]), ("eli", shas[1]), ("bad name", shas[2])])
+            baton.keep_handoffs(gd, [("leo", shas[0])])
+            self.assertEqual(sorted(refs()), sorted(["refs/baton-log/leo/" + shas[0], "refs/baton-log/eli/" + shas[1]]))
+            baton.keep_handoffs(gd, [("jo", shas[2]), ("jo", shas[3])])
+        self.assertEqual(len(refs()), 3)
+        self.assertNotIn("refs/baton-log/leo/" + shas[0], refs())       # the oldest went
 
 
 if __name__ == "__main__":

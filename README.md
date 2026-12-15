@@ -127,6 +127,9 @@ handoff as one readable page: the brief, the diff and the whole conversation.
   `baton verify --yes` is your yes). The result, its duration and the commit it ran on go back to the
   sender's `baton inbox` and `baton status`, and onto their handoff PR. Never in watch, night or cloud runs.
 - **Chain people and agents:** `baton push --relay "agent:eli:write the tests" --relay "human:eli:review"`.
+- **Ask why a line is there:** `baton why src/net.py:42` finds the handoff that brought that line (who,
+  when, which AI), its brief, and the turn whose edit wrote it, if your key can read that conversation.
+  `baton log` lists past handoffs, one per line. Both read what's on your machine; `--fetch` asks the remote.
 
 ## Your agent, your usage, your rules
 
