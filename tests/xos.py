@@ -188,8 +188,9 @@ def main():
                 seen.add(rel)
                 want = data.replace(b"\n", b"\r\n") if crlf else data
                 got = (repo / rel).read_bytes() if (repo / rel).exists() else None
-                check("%s's %s arrived byte for byte%s" % (who, rel, " (CRLF: core.autocrlf=true here)" if crlf else ""),
-                      got == want)
+                check("%s's %s arrived %s" % (who, rel, "with CRLF line ends, as core.autocrlf=true here asks (the "
+                                               "default of Git for Windows; byte for byte otherwise)" if crlf else
+                                               "byte for byte"), got == want)
         hits = transcript(env)
         check("the conversation is in this Claude Code's projects folder", len(hits) == 1)
         if not hits:
