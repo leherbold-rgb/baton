@@ -1189,6 +1189,29 @@ class Windows(unittest.TestCase):
             baton.rmtree(box)
             self.assertFalse(box.exists())
 
+    def test_text_io_names_its_encoding(self):
+        """Without encoding= Python uses the locale's (cp1252 on Windows) while the reader expects UTF-8: e.g. the
+        MCP tool's brief file, written in cp1252 and read back as UTF-8, crashed on an em dash."""
+        import ast
+        src = Path(baton.__file__).read_text(encoding="utf-8")
+        bad = []
+        for n in ast.walk(ast.parse(src)):
+            if not isinstance(n, ast.Call):
+                continue
+            f = n.func
+            name = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", None)
+            kws = {k.arg for k in n.keywords}
+            if "encoding" in kws:
+                continue
+            if name in ("read_text", "write_text"):
+                bad.append(n.lineno)
+            if name == "fdopen" or (name == "open" and isinstance(f, ast.Name)):
+                mode = n.args[1] if len(n.args) > 1 else None
+                if not (isinstance(mode, ast.Constant) and "b" in str(mode.value)):
+                    bad.append(n.lineno)
+        allowed = {n for n in bad if "plist" in src.splitlines()[n - 1]}     # macOS-only launchd plist
+        self.assertEqual(sorted(set(bad) - allowed), [])
+
     def test_within_ignores_case_and_slashes_on_windows(self):
         if os.name != "nt":
             self.skipTest("Windows paths only mean something on Windows (os.path.normcase)")

@@ -3784,7 +3784,7 @@ def save_secrets(sec):
     BATON_HOME.mkdir(parents=True, exist_ok=True)
     f = secrets_file()
     fd = os.open(str(f), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as fh:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(json.dumps(sec, indent=2))
     os.chmod(str(f), 0o600)
 
@@ -7508,7 +7508,7 @@ def mcp_call(name, a, client):
     agent = agent_key(a.get("agent") or client.get("agent") or "any")
     if name == "baton_handoff":
         fd, tmp = tempfile.mkstemp(prefix="baton-brief-", suffix=".md")
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(mcp_brief(a))
         argv = ["push", "--agent", agent if agent != "claude" else "claude-code", "--brief", tmp, "--cwd", cwd]
         argv += ["--preview"] if a.get("preview", True) else ["--yes"]
