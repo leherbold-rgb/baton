@@ -573,6 +573,58 @@ class OldAge(unittest.TestCase):
         self.assertIn("(1.1.1)", str(e.exception))
 
 
+class PackageCheck(unittest.TestCase):
+    """#4: a package's files are bound by hashes, so an edited, dropped or added file is caught."""
+    def make(self, d):
+        d = Path(d)
+        write = {"brief.md": "do the thing\n", "conversation.md": "# briefing\n", "changes.patch": "diff\n"}
+        for f, t in write.items():
+            (d / f).write_text(t, encoding="utf-8")
+        files = ["handoff.json"] + sorted(write)
+        pkg = {"format": "baton.handoff/v1", "files": files, "code": {},
+               "digests": {f: baton.file_digest(d / f) for f in write}, "source": {"commit": None}}
+        (d / "handoff.json").write_text(json.dumps(pkg), encoding="utf-8")
+        return d
+
+    def rows(self, d):
+        return {(f, good) for f, good, _ in baton.check_package(d)}
+
+    def test_intact_package_passes_but_says_it_is_not_anchored_outside_a_repo(self):
+        with tempfile.TemporaryDirectory() as d:
+            rows = self.rows(self.make(d))
+            self.assertIn(("brief.md", True), rows)
+            self.assertIn(("brief.md", None), rows)
+            self.assertFalse([r for r in rows if r[1] is False])
+
+    def test_edited_missing_and_extra_files_fail(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = self.make(d)
+            (d / "brief.md").write_text("do something else\n", encoding="utf-8")
+            (d / "changes.patch").unlink()
+            (d / "extra.sh").write_text("rm -rf /\n", encoding="utf-8")
+            rows = self.rows(d)
+            for f in ("brief.md", "changes.patch", "extra.sh"):
+                self.assertIn((f, False), rows, f)
+            self.assertIn(("conversation.md", True), rows)
+
+    def test_a_package_without_digests_is_not_called_intact(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = self.make(d)
+            pkg = json.loads((d / "handoff.json").read_text(encoding="utf-8"))
+            del pkg["digests"]
+            (d / "handoff.json").write_text(json.dumps(pkg), encoding="utf-8")
+            self.assertEqual(self.rows(d), {("handoff.json", False)})
+
+    def test_paths_in_the_file_list_are_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = self.make(d)
+            pkg = json.loads((d / "handoff.json").read_text(encoding="utf-8"))
+            pkg["files"].append("../outside.txt")
+            pkg["digests"]["../outside.txt"] = "sha256:00"
+            (d / "handoff.json").write_text(json.dumps(pkg), encoding="utf-8")
+            self.assertIn(("../outside.txt", False), self.rows(d))
+
+
 class PostQuantumUpgrade(unittest.TestCase):
     """baton keys upgrade, the honest receipt, and the pq-only mode."""
     PQ, PQ2, OLD = "age1pq1" + "q" * 1500, "age1pq1" + "p" * 1500, "age1" + "z" * 58

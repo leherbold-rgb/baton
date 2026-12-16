@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Handoff packages bind their files** (#4). `baton export --package` now writes a SHA-256 for every file,
+  and the handoff commit in the shared repo as an outside witness. `baton export --check <dir>` reports per
+  file: nothing edited, missing or added, and the brief and code match what was sent. Editing `brief.md` and
+  recomputing the hashes is still caught, because the repo holds the original. See FORMAT.md.
 - The README installs from PyPI: `pipx install baton-handover`, or `uvx --from baton-handover baton try`.
 
 ## 0.11.1
