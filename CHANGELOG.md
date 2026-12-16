@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.12.0
+
+A wrong partner name can't leak a conversation, and handoff packages prove they weren't edited.
 
 - **Handoff packages bind their files** (#4). `baton export --package` now writes a SHA-256 for every file,
   and the handoff commit in the shared repo as an outside witness. `baton export --check <dir>` reports per
