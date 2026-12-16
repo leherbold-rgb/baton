@@ -6678,7 +6678,7 @@ def cmd_try(args):
     on_path = shutil.which("baton")
     if not on_path or ("archive-v" in sys.prefix and      # uvx: its throwaway env's baton is on PATH only for this run
                        os.path.realpath(on_path).startswith(os.path.realpath(sys.prefix))):
-        say("  0. install:             %s install git+https://github.com/leherbold-rgb/baton   (Claude Code plugin: "
+        say("  0. install:             %s install baton-handover   (Claude Code plugin: "
             "see the README)" % ("uv tool" if os.environ.get("UV") else "pipx"))
     say("  1. you, in that repo:   baton setup --partner <their name>   (prints the one line your teammate runs;")
     say("                          their name is the one their own `baton setup` shows as \"set up as '...'\")")

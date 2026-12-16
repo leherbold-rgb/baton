@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `baton try`'s last step installs from PyPI (`pipx install baton-handover`) instead of a git URL.
+
 ## 0.12.0
 
 A wrong partner name can't leak a conversation, and handoff packages prove they weren't edited.
