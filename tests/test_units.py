@@ -1,4 +1,5 @@
 """Unit tests for baton's pure helpers. Run: python3 tests/test_units.py"""
+import argparse
 import importlib.machinery
 import json
 import importlib.util
@@ -571,6 +572,58 @@ class OldAge(unittest.TestCase):
                 baton.age_encrypt(b"x", ["age1pq1" + "q" * 1200])
         self.assertIn("needs age 1.3 or newer", str(e.exception))
         self.assertIn("(1.1.1)", str(e.exception))
+
+
+class UnknownRecipient(unittest.TestCase):
+    """Stranger test: `--to bob` when everyone on the repo knows them as `b` used to send the conversation
+    unencrypted to nobody. Now it isn't sent unless a person at the terminal says bob is new."""
+    PQ, PQ2 = "age1pq1" + "q" * 1500, "age1pq1" + "p" * 1500
+
+    def plan(self, keys, to):
+        def fake_keys(store, metas, who, first_sight=True, skip=None):
+            return (list(keys.get(who, [])), [], None if keys.get(who) else "%s hasn't published an encryption key" % who)
+        with mock.patch.object(baton, "my_age_key", return_value=self.PQ), \
+                mock.patch.object(baton.shutil, "which", return_value="/bin/age"), \
+                mock.patch.object(baton, "fetch_sessions", return_value=(None, {w: None for w in keys})), \
+                mock.patch.object(baton, "teammate_keys", side_effect=fake_keys), \
+                mock.patch.object(baton, "sgit", side_effect=baton.BatonError("no store")), \
+                mock.patch.object(baton, "say"):
+            return baton.plan_encryption(None, {"name": "leo", "encrypt": "auto"}, to)
+
+    def args(self, **kw):
+        return argparse.Namespace(**dict({"auto": False, "yes": False, "preview": False}, **kw))
+
+    def test_a_name_nobody_uses_is_flagged_and_names_who_does(self):
+        keys, why, _ = self.plan({"b": [self.PQ2]}, "bob")
+        self.assertIsNone(keys)
+        self.assertIn(baton.UNKNOWN_RECIPIENT, why)
+        self.assertIn("`--to b`", why)
+
+    def test_unknown_name_is_refused_without_a_person_to_ask(self):
+        why = self.plan({"b": [self.PQ2]}, "bob")[1]
+        for kw in ({"auto": True}, {"yes": True}, {"preview": True}):
+            with mock.patch.object(baton, "tty", return_value=True), mock.patch.object(baton, "say"):
+                self.assertFalse(baton.unknown_recipient_ok(why, "bob", self.args(**kw)), kw)
+        with mock.patch.object(baton, "tty", return_value=False):
+            self.assertFalse(baton.unknown_recipient_ok(why, "bob", self.args()))
+
+    def test_at_a_terminal_the_default_answer_is_no(self):
+        why = self.plan({"b": [self.PQ2]}, "bob")[1]
+        with mock.patch.object(baton, "tty", return_value=True), mock.patch.object(baton, "say"), \
+                mock.patch.object(baton, "confirm", side_effect=lambda q, default=True: default) as c:
+            self.assertFalse(baton.unknown_recipient_ok(why, "bob", self.args()))
+        self.assertIn("UNENCRYPTED", c.call_args[0][0])
+        with mock.patch.object(baton, "tty", return_value=True), mock.patch.object(baton, "say"), \
+                mock.patch.object(baton, "confirm", return_value=True):
+            self.assertTrue(baton.unknown_recipient_ok(why, "bob", self.args()))
+
+    def test_first_teammate_and_known_names_are_not_affected(self):
+        # Alone on the repo: the first handoff to a teammate who hasn't set up goes as before.
+        keys, why, _ = self.plan({}, "eli")
+        self.assertNotIn(baton.UNKNOWN_RECIPIENT, why)
+        self.assertTrue(baton.unknown_recipient_ok(why, "eli", self.args(auto=True)))
+        keys, names, _ = self.plan({"eli": [self.PQ2]}, "eli")
+        self.assertEqual(names, ["leo", "eli"])
 
 
 class PostQuantumUpgrade(unittest.TestCase):

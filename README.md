@@ -57,7 +57,8 @@ Two things that trip people up:
 
 - **`<the other person's name>` is the name baton uses for them**, which their own setup prints
   ("set up as 'sam'"): their GitHub login if they have `gh`, otherwise the first word of their git
-  `user.name`. Got it wrong? `baton init --partner <name>`.
+  `user.name`. Got it wrong? baton won't send to a name nobody on the repo uses; it tells you who does,
+  and `baton init --partner <name>` fixes the default.
 - **Both of you run setup before the first handoff.** Setup publishes your encryption key to the
   repo; until your teammate's key is there, a handoff to them can't be encrypted, and baton says so
   in its receipt instead.

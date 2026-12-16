@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A wrong partner name no longer sends your conversation unencrypted.** If you hand off to a name nobody on
+  the repo uses while someone else does (`bob` when their baton calls them `b`), baton doesn't send it and names
+  who does use baton there. At a terminal it asks first, defaulting to no, in case it really is a new teammate
+  who hasn't run setup yet; automatic handoffs never send it.
 - The README installs from PyPI: `pipx install baton-handover`, or `uvx --from baton-handover baton try`.
 
 ## 0.11.1
