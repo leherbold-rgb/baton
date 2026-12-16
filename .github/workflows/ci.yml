@@ -12,8 +12,8 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: install age (encryption)
@@ -32,7 +32,7 @@ jobs:
     container: python:3.8-slim
     steps:
       - run: apt-get update -qq && apt-get install -y -qq git age >/dev/null
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: installs as a package on Python 3.8
         run: python3 -m venv /tmp/pkg && /tmp/pkg/bin/pip install -q . && /tmp/pkg/bin/baton --version
       - name: unit tests
@@ -44,8 +44,8 @@ jobs:
     # they still open what baton writes for them.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
           node-version: "22"
       - run: npm install -g --no-audit --no-fund --include=optional @google/gemini-cli @openai/codex
@@ -63,8 +63,8 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: install age (official Windows release)
@@ -107,9 +107,9 @@ jobs:
     runs-on: ${{ matrix.b }}
     steps:
       - &xos-checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
       - &xos-python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - &xos-age-unix
@@ -129,7 +129,7 @@ jobs:
           "$env:RUNNER_TEMP\age" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
       - name: B sets up and publishes its key on a new shared repo
         run: python tests/xos.py "${{ runner.temp }}/xos-state" init ben ana
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: xos-${{ matrix.pair }}-1
           path: ${{ runner.temp }}/xos-state/state.tgz
@@ -150,13 +150,13 @@ jobs:
       - *xos-python
       - *xos-age-unix
       - *xos-age-windows
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: xos-${{ matrix.pair }}-1
           path: ${{ runner.temp }}/xos-state
       - name: A writes a Claude Code conversation and uncommitted work, and hands off to B (encrypted)
         run: python tests/xos.py "${{ runner.temp }}/xos-state" send ana ben
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: xos-${{ matrix.pair }}-2
           path: ${{ runner.temp }}/xos-state/state.tgz
@@ -177,13 +177,13 @@ jobs:
       - *xos-python
       - *xos-age-unix
       - *xos-age-windows
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: xos-${{ matrix.pair }}-2
           path: ${{ runner.temp }}/xos-state
       - name: B pulls and checks code, conversation and paths, then continues and hands back
         run: python tests/xos.py "${{ runner.temp }}/xos-state" receive ben ana --reply
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: xos-${{ matrix.pair }}-3
           path: ${{ runner.temp }}/xos-state/state.tgz
@@ -204,7 +204,7 @@ jobs:
       - *xos-python
       - *xos-age-unix
       - *xos-age-windows
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: xos-${{ matrix.pair }}-3
           path: ${{ runner.temp }}/xos-state
