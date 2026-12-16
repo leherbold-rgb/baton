@@ -930,6 +930,10 @@ check "the remote holds only ciphertext" bash -c "{ git --git-dir='$T/r5.git' ca
 check "the conversation's words are nowhere in the repo" bash -c "! git --git-dir='$T/r5.git' log --all -p 2>/dev/null | grep -q purple-otter-42 && ! git --git-dir='$T/r5.git' ls-tree -r --name-only refs/baton/leo/session | grep '\.age$' | while read b; do git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:\$b; done | grep -q purple-otter"
 (cd "$B" && aseli "$BATON" pull --from leo --force >/dev/null 2>&1) || fail "eli pull (encrypted) failed"
 check "eli can read it" grep -q "purple-otter-42" "$ELI/.claude/projects/$(ENC "$B_REAL")/$S13.jsonl"
+before="$(git --git-dir="$T/r5.git" rev-parse refs/baton/leo/session)"
+out="$(cd "$A" && asleo "$BATON" push --session "$S13" --to elijah --force 2>&1)" && fail "a name nobody on the repo uses should stop the push" || ok "a wrong --to name isn't sent unencrypted"
+check "and names who does use baton here" grep -q "Nobody called elijah uses baton on this repo yet, but eli does.*--to eli" <<<"$out"
+check "nothing reached the repo" test "$before" = "$(git --git-dir="$T/r5.git" rev-parse refs/baton/leo/session)"
 MAL="$T/Users/mallory"; mkdir -p "$MAL"; gitc clone -q "$T/r5.git" "$MAL/app5" 2>/dev/null
 HOME="$MAL" GIT_CONFIG_GLOBAL=/dev/null "$BATON" init --name mallory >/dev/null
 out="$(cd "$MAL/app5" && HOME="$MAL" GIT_CONFIG_GLOBAL=/dev/null CLAUDE_CODE_SESSION_ID= "$BATON" pull --from leo --force 2>&1)" || true

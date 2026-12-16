@@ -1459,6 +1459,22 @@ def session_extras(store, ref):
     return None
 
 
+UNKNOWN_RECIPIENT = "Nobody called"     # plan_encryption's marker for a --to name nobody on the repo uses
+
+
+def unknown_recipient_ok(enc_info, to, args):
+    """A handoff named for someone nobody on this repo is called, while others are: almost always a wrong
+    --partner, and sending would put the conversation in the repo unencrypted for nobody to pick up. Only
+    a person at the terminal can say it's really a new teammate who hasn't set up yet."""
+    if not enc_info or UNKNOWN_RECIPIENT not in enc_info:
+        return True
+    if args.auto or getattr(args, "yes", False) or getattr(args, "preview", False) or not tty():
+        return False
+    say("baton ▸ %s." % enc_info, err=True)
+    return confirm("  Is %s a new teammate who hasn't run `baton setup` yet? Send them this conversation "
+                   "UNENCRYPTED?" % to, default=False)
+
+
 def plan_encryption(root, cfg, to):
     """Who a handoff's conversation will be encrypted to.
 
@@ -1529,8 +1545,9 @@ def plan_encryption(root, cfg, to):
                     seen = set()
                 others = sorted(set(base_name(w) for w in set(metas) | seen) - {me, who})
                 if others:
-                    why += (". Nobody called %s uses baton on this repo yet, but %s does: if that's who you meant, "
-                            "run `baton init --partner %s`" % (who, ", ".join(others[:5]), others[0]))
+                    why += (". " + UNKNOWN_RECIPIENT + " %s uses baton on this repo yet, but %s does: if that's who you "
+                            "meant, send with `--to %s` (and `baton init --partner %s` to make it the default)"
+                            % (who, ", ".join(others[:5]), others[0], others[0]))
     if why or (len(names) < 2 and not (to and base_name(to) == me and len(keys) > 1)):
         return None, why or blocked or "no teammate has published an encryption key yet", []
     return keys, names, classic
@@ -2322,6 +2339,9 @@ def cmd_push(args, push=True):
             if not enc_keys and (cfg.get("encrypt") in ("required", "pq-only") or "CHANGED" in (enc_info or "")
                                  or "NEW machine" in (enc_info or "")):
                 die("not sent: encryption is required and %s.\n  The conversation is backed up: %s" % (enc_info, local))
+            if not enc_keys and not unknown_recipient_ok(enc_info, to, args):
+                die("not sent: %s.\n  If %s really is a new teammate, they run `baton setup` in this repo first; then "
+                    "your handoff is encrypted to them.\n  The conversation is backed up: %s" % (enc_info, to, local))
             meta["encrypted"] = ({"to": enc_info, "format": "age/v1", "pq": not enc_classic}
                                  if enc_keys else None)
             meta_bytes = (json.dumps(meta, indent=2) + "\n").encode("utf-8")
