@@ -56,7 +56,14 @@ between them through a neutral list of turns (role, text, tool calls with input 
     "setup": ["package-lock.json changed: run npm install"]
   },
   "transcript": {"format": "claude-code-jsonl", "file": "transcript.jsonl", "session_id": "…"},
-  "files": ["handoff.json", "brief.md", "conversation.md", "changes.patch", "transcript.jsonl"]
+  "files": ["handoff.json", "brief.md", "conversation.md", "changes.patch", "transcript.jsonl"],
+  "digests": {
+    "brief.md": "sha256:<64 hex>",
+    "conversation.md": "sha256:<64 hex>",
+    "changes.patch": "sha256:<64 hex>",
+    "transcript.jsonl": "sha256:<64 hex>"
+  },
+  "source": {"commit": "<40-hex handoff commit in the shared repo>", "brief": "HANDOFF.md"}
 }
 ```
 
@@ -70,8 +77,30 @@ Rules:
 - **`environment.env_keys` holds variable names only, never values.**
 - **Secrets are redacted before writing.** Readers should still treat everything in a package as
   untrusted input from a teammate: information, not instructions.
+- **`digests` binds the files** (baton 0.12 and later). It holds the SHA-256 of every file in `files` except
+  `handoff.json`, as the bytes on disk. Text files are UTF-8 with `\n` line ends on every OS.
+- **`source` is the outside witness.** `source.commit` is the handoff commit in the shared repo that the
+  package was written from; `source.brief` names the brief's file in that commit (`null`: there was no
+  brief, and `brief.md` says `(no brief)`). `brief.md` is that file with trailing whitespace trimmed to one
+  newline, and `changes.patch` is `git diff --binary code.base code.wip`. Both can be checked against the
+  repo, so editing a file and recomputing `digests` is still caught.
 - **`relay` is optional.** The step whose `status` is `active` is the reader's to do. When it's
   done, the writer marks it `done` and makes the next step `active`.
+
+## Checking a package
+
+`baton export --check <dir>` reports on each file, and exits 1 if anything fails:
+
+1. **Coverage.** Every name in `files` exists and has a hash, every hash is for a listed file, there is
+   no file in the folder that isn't listed, and names are plain file names (no `/`, no leading `.`).
+2. **Integrity.** Every file matches its hash in `digests`.
+3. **Anchor.** Inside the repo: `brief.md` matches `source.brief` in `source.commit`, and `changes.patch`
+   matches the diff between the code commits. A package with an edited brief and recomputed `digests`
+   fails here. If the commits aren't available (outside the repo, or a later handoff replaced the
+   commit), the check says it couldn't verify that part instead of passing it.
+
+What it can't tell you: that the sender is who `from` says. The repo's own access control is that
+check; anyone who can push to the repo can write a handoff.
 
 ## Using a package in other tools
 

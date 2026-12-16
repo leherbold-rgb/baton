@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Handoff packages bind their files** (#4). `baton export --package` now writes a SHA-256 for every file,
+  and the handoff commit in the shared repo as an outside witness. `baton export --check <dir>` reports per
+  file: nothing edited, missing or added, and the brief and code match what was sent. Editing `brief.md` and
+  recomputing the hashes is still caught, because the repo holds the original. See FORMAT.md.
 - **A wrong partner name no longer sends your conversation unencrypted.** If you hand off to a name nobody on
   the repo uses while someone else does (`bob` when their baton calls them `b`), baton doesn't send it and names
   who does use baton there. At a terminal it asks first, defaulting to no, in case it really is a new teammate

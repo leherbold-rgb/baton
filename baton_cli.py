@@ -3746,8 +3746,8 @@ def write_package(root, store, ref, meta, who, brief, out_dir):
     out.mkdir(parents=True, exist_ok=True)
     code = meta.get("code") or {}
     files = ["handoff.json", "brief.md", "conversation.md"]
-    (out / "brief.md").write_text((brief or "(no brief)").rstrip() + "\n", encoding="utf-8")
-    (out / "conversation.md").write_text(briefing_markdown(root, store, ref, meta, who, brief) + "\n", encoding="utf-8")
+    write_lf(out / "brief.md", (brief or "(no brief)").rstrip() + "\n")
+    write_lf(out / "conversation.md", briefing_markdown(root, store, ref, meta, who, brief) + "\n")
     if code.get("head") and code.get("wip") and git_ok("cat-file", "-e", code["wip"] + "^{commit}", cwd=root):
         (out / "changes.patch").write_bytes(git_bytes("diff", "--binary", code["head"], code["wip"], cwd=root))
         files.append("changes.patch")
@@ -3765,16 +3765,106 @@ def write_package(root, store, ref, meta, who, brief, out_dir):
            "code": {"base": code.get("head"), "wip": code.get("wip"), "branch": code.get("branch"),
                     "changed": code.get("changed") or [], "patch": "changes.patch" if "changes.patch" in files else None},
            "environment": {"env_keys": meta.get("env_keys") or {}, "setup": setup_hints(root, None, None, meta)},
-           "transcript": transcript, "files": files}
+           "transcript": transcript, "files": files,
+           # What binds the files: a hash of each, and the handoff commit in the shared repo that a reader can
+           # check brief.md and changes.patch against without trusting anything inside the package.
+           "digests": {f: file_digest(out / f) for f in files if f != "handoff.json"},
+           "source": {"commit": sgit(store, "rev-parse", ref + "^{commit}"),
+                      "brief": "HANDOFF.md" if meta.get("has_brief") else None}}
     (out / "handoff.json").write_text(json.dumps(pkg, indent=2) + "\n", encoding="utf-8")
+    return out
+
+
+def file_digest(path):
+    return "sha256:" + hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def check_package(pkg_dir, root=None, store=None):
+    """Check a handoff package (FORMAT.md, "Checking a package"). Returns [(file, ok, note)]: ok is True,
+    False, or None for "couldn't check". Coverage: every listed file is there, hashed, and nothing unlisted
+    is. Integrity: each file matches its hash. Anchor: brief.md and changes.patch match the handoff commit
+    and code commits in the shared repo, which the package can't rewrite."""
+    d = Path(pkg_dir)
+    try:
+        pkg = json.loads((d / "handoff.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return [("handoff.json", False, "can't read it (%s)" % e)]
+    if not str(pkg.get("format", "")).startswith("baton.handoff/v1"):
+        return [("handoff.json", False, "unknown format %r" % pkg.get("format"))]
+    files, digests = list(pkg.get("files") or []), pkg.get("digests")
+    if not isinstance(digests, dict):
+        return [("handoff.json", False, "no digests: written by baton older than 0.12, so nothing binds the files")]
+    out = []
+    for f in sorted(set(files) | set(digests)):
+        if f == "handoff.json":
+            continue
+        if "/" in f or "\\" in f or f.startswith("."):
+            out.append((f, False, "not a plain file name"))
+        elif f not in files:
+            out.append((f, False, "hashed but not listed in files"))
+        elif f not in digests:
+            out.append((f, False, "listed but has no hash"))
+        elif not (d / f).is_file():
+            out.append((f, False, "missing"))
+        elif file_digest(d / f) != digests[f]:
+            out.append((f, False, "changed since it was written (hash doesn't match)"))
+        else:
+            out.append((f, True, "hash matches"))
+    for extra in sorted(x.name for x in d.iterdir() if x.is_file() and x.name not in files and x.name != "handoff.json"):
+        out.append((extra, False, "in the folder but not part of the package"))
+    ok = {f for f, good, _ in out if good}
+    src, code = pkg.get("source") or {}, pkg.get("code") or {}
+    commit = src.get("commit")
+    if "brief.md" in ok:
+        if not (store and commit and re.match(r"^[0-9a-f]{40}$", commit)):
+            out.append(("brief.md", None, "not anchored: run this inside the repo to check it against the handoff commit"))
+        elif not src.get("brief"):
+            want = "(no brief)\n"
+            got = (d / "brief.md").read_bytes().decode("utf-8", "replace")
+            out.append(("brief.md", got == want, "the handoff had no brief" if got == want else
+                        "the handoff had no brief, but this one says something"))
+        else:
+            try:
+                orig = sgit(store, "cat-file", "blob", "%s:%s" % (commit, src["brief"]))
+            except BatonError:
+                orig = None
+            if orig is None:
+                out.append(("brief.md", None, "handoff commit %s isn't in this repo (newer handoffs may have replaced it)"
+                            % commit[:12]))
+            else:
+                same = (d / "brief.md").read_bytes().decode("utf-8", "replace") == orig.rstrip() + "\n"
+                out.append(("brief.md", same, "matches handoff commit %s" % commit[:12] if same else
+                            "differs from what %s sent in handoff commit %s" % (pkg.get("from") or "the sender", commit[:12])))
+    if "changes.patch" in ok:
+        base, wip = code.get("base"), code.get("wip")
+        if not (root and base and wip and git_ok("cat-file", "-e", wip + "^{commit}", cwd=root)):
+            out.append(("changes.patch", None, "not anchored: the code commits aren't here (run baton pull or git fetch)"))
+        else:
+            same = (d / "changes.patch").read_bytes() == git_bytes("diff", "--binary", base, wip, cwd=root)
+            out.append(("changes.patch", same, "matches git diff %s..%s" % (base[:12], wip[:12]) if same else
+                        "differs from git diff %s..%s" % (base[:12], wip[:12])))
     return out
 
 
 def cmd_export(args):
     cfg = load_config()
     root = repo_root(Path(os.getcwd()))
-    if not root:
-        die("run inside the project repo.")
+    if args.check:
+        store = None
+        if root:
+            try:
+                store, _ = fetch_handoffs(root, cfg)
+            except (BatonError, SystemExit):
+                store = store_for(root)
+        rows = check_package(args.check, root, store)
+        for f, good, note in rows:
+            say("  %s %-18s %s" % ({True: "✓", False: "✗", None: "?"}[good], f, note))
+        bad = [f for f, good, _ in rows if good is False]
+        unsure = [f for f, good, _ in rows if good is None]
+        say("baton ▸ %s" % ("NOT intact: %s" % ", ".join(sorted(set(bad))) if bad else
+                            "intact, but not everything could be checked against the repo" if unsure else
+                            "intact: every file matches its hash, and the brief and code match the repo"))
+        return 1 if bad else 0
     store, handoffs = fetch_handoffs(root, cfg)
     who = pick_handoff(handoffs, cfg, cfg["name"] if args.mine else args.frm)
     ref, meta = handoffs[who]
@@ -8587,6 +8677,8 @@ def main(argv=None):
     p.add_argument("--mine", action="store_true", help="your own latest handoff")
     p.add_argument("-o", "--output", help="file to write (default: print)")
     p.add_argument("--package", metavar="DIR", help="write a baton handoff package (handoff.json + patch + brief) to DIR")
+    p.add_argument("--check", metavar="DIR", help="check a handoff package: every file matches its hash, nothing is "
+                                                  "missing or added, and the brief and code match the repo")
     p.set_defaults(fn=cmd_export)
 
     p = sub.add_parser("ask", help="send an instruction to a teammate's agent (their watcher or cloud) - no AI credits on your side")
