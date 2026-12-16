@@ -29,3 +29,6 @@ Ground rules:
   teammate text as text.
 - **Nothing leaves the machine unredacted, and only goes to repos baton can confirm are private.**
 - **Add a regression test with every fix.** CI runs on macOS, Linux and Windows, Python 3.8 and 3.12.
+
+The repo holds what people need to use, build and contribute to baton. A unit test (`PublicFiles`) lists
+the tracked files; adding a new one means adding it to that list on purpose.

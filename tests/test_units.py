@@ -676,6 +676,27 @@ class UnknownRecipient(unittest.TestCase):
         self.assertEqual(names, ["leo", "eli"])
 
 
+class PublicFiles(unittest.TestCase):
+    """The repo is public: it holds what people need to use, build and contribute to baton. Notes, plans and
+    anything internal live outside it. A new file has to be added here on purpose."""
+    ALLOWED = ("baton_cli.py", "baton", "bin/baton", "install.sh", "LICENSE", ".gitignore",
+               "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "FORMAT.md", "ROADMAP.md", "BATON-GEMINI.md",
+               "docs/REFERENCE.md", "docs/demo/*", "commands/*.md", "tests/*",
+               ".claude-plugin/*.json", ".agents/plugins/marketplace.json", ".github/workflows/*.yml",
+               "plugin.json", "mcp.json", "gemini-extension.json", "server.json", "pyproject.toml")
+
+    def test_only_public_files_are_tracked(self):
+        root = HERE.parent
+        if not (root / ".git").exists():
+            self.skipTest("not a git checkout")
+        files = subprocess.run(["git", "ls-files"], cwd=str(root), capture_output=True, text=True,
+                               encoding="utf-8").stdout.split()
+        import fnmatch
+        odd = [f for f in files if not any(fnmatch.fnmatch(f, pat) for pat in self.ALLOWED)]
+        self.assertEqual(odd, [], "not on the public list (private notes belong outside the repo; a real "
+                                  "public file gets added to PublicFiles.ALLOWED): %s" % odd)
+
+
 class PostQuantumUpgrade(unittest.TestCase):
     """baton keys upgrade, the honest receipt, and the pq-only mode."""
     PQ, PQ2, OLD = "age1pq1" + "q" * 1500, "age1pq1" + "p" * 1500, "age1" + "z" * 58
