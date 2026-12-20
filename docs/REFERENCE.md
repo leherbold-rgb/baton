@@ -252,7 +252,7 @@ baton push --agent cursor --note "..."           # tools baton can't read: code 
 baton pull --into gemini                         # continue in Gemini CLI, conversation included
 baton view                                       # read a handoff in the browser, no AI needed
 baton export --from eli --package ./handoff      # the neutral package (FORMAT.md)
-baton export --check ./handoff                   # every file matches its hash, and the brief and code match the repo
+baton export --check ./handoff                   # every file matches its hash and what the handoff commit says
 ```
 
 **`baton connect`** finds Codex, Gemini CLI, Cursor, Copilot and Windsurf and gives each one two
@@ -317,7 +317,7 @@ so `/handoff` goes straight back to them.
 | `baton log --forget` | delete this computer's record of past handoffs (each person's latest stays on the shared repo) |
 | `baton mcp` | baton as an MCP server (what `connect` registers) |
 | `baton export --package` | the provider-neutral handoff package |
-| `baton export --check DIR` | check a package: nothing edited, missing or added, and the brief and code match the repo |
+| `baton export --check DIR` | check a package: nothing edited, missing or added, and every file matches the handoff commit in the repo |
 | `baton push --share` / `baton invite --github U` | a private pickup link / bring someone in |
 | `baton wake [name] [--note]` | start a teammate's cloud agent on your last handoff |
 | `baton push --wake` | hand off and start it in one go |

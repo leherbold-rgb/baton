@@ -624,6 +624,17 @@ class PackageCheck(unittest.TestCase):
             pkg["digests"]["../outside.txt"] = "sha256:00"
             (d / "handoff.json").write_text(json.dumps(pkg), encoding="utf-8")
             self.assertIn(("../outside.txt", False), self.rows(d))
+    def test_dropping_brief_from_folder_list_and_hashes_still_fails_outside_a_repo(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = self.make(d)
+            pkg = json.loads((d / "handoff.json").read_text(encoding="utf-8"))
+            (d / "brief.md").unlink()
+            pkg["files"].remove("brief.md")
+            del pkg["digests"]["brief.md"]
+            (d / "handoff.json").write_text(json.dumps(pkg), encoding="utf-8")
+            self.assertIn(("brief.md", False), self.rows(d))
+
+
 class UnknownRecipient(unittest.TestCase):
     """Stranger test: `--to bob` when everyone on the repo knows them as `b` used to send the conversation
     unencrypted to nobody. Now it isn't sent unless a person at the terminal says bob is new."""

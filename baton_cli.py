@@ -2965,9 +2965,11 @@ def pick_handoff(handoffs, cfg, who):
     return max(others, key=lambda k: others[k][1].get("created_ts", 0))
 
 
-def describe(meta, brief=None):
+def describe(meta, brief=None, fixed_time=False):
+    """fixed_time: the handoff's own timestamp instead of "3h ago", for files that must read the same later."""
     s, c, u = meta.get("session"), meta.get("code") or {}, meta.get("usage") or {}
-    lines = ["  from     %s, %s (%s)%s" % (meta["from"], ago(meta["created_ts"]), meta["reason"],
+    when = meta.get("created_at") if fixed_time else ago(meta["created_ts"])
+    lines = ["  from     %s, %s (%s)%s" % (meta["from"], when, meta["reason"],
                                            ", made with %s" % meta["agent"] if meta.get("agent") not in (None, "claude-code") else "")]
     for st_ in meta.get("relay") or []:
         lines.append("  relay    %s %-6s %-8s %s" % ({"done": "✓", "active": "→"}.get(st_.get("status"), "·"),
@@ -3438,10 +3440,10 @@ def cmd_undo(args):
     return 0
 
 
-def briefing_markdown(root, store, ref, meta, who, brief, notes=()):
+def briefing_markdown(root, store, ref, meta, who, brief, notes=(), fixed_time=False):
     """Brief + readable end of the conversation + what changed: for cloud agents and any other tool."""
     code = meta.get("code") or {}
-    out = ["# baton handoff from %s" % who, "", describe(meta)]
+    out = ["# baton handoff from %s" % who, "", describe(meta, fixed_time=fixed_time)]
     out += ["  note     " + n for n in notes]
     out += ["", "## Their brief", "", brief.strip() if brief else "(no brief - work from the end of the conversation below)"]
     if meta.get("checks"):
@@ -3747,7 +3749,8 @@ def write_package(root, store, ref, meta, who, brief, out_dir):
     code = meta.get("code") or {}
     files = ["handoff.json", "brief.md", "conversation.md"]
     write_lf(out / "brief.md", (brief or "(no brief)").rstrip() + "\n")
-    write_lf(out / "conversation.md", briefing_markdown(root, store, ref, meta, who, brief) + "\n")
+    # fixed_time, so `export --check` can rebuild this file from the handoff commit and compare it byte for byte.
+    write_lf(out / "conversation.md", briefing_markdown(root, store, ref, meta, who, brief, fixed_time=True) + "\n")
     if code.get("head") and code.get("wip") and git_ok("cat-file", "-e", code["wip"] + "^{commit}", cwd=root):
         (out / "changes.patch").write_bytes(git_bytes("diff", "--binary", code["head"], code["wip"], cwd=root))
         files.append("changes.patch")
@@ -3782,8 +3785,8 @@ def file_digest(path):
 def check_package(pkg_dir, root=None, store=None):
     """Check a handoff package (FORMAT.md, "Checking a package"). Returns [(file, ok, note)]: ok is True,
     False, or None for "couldn't check". Coverage: every listed file is there, hashed, and nothing unlisted
-    is. Integrity: each file matches its hash. Anchor: brief.md and changes.patch match the handoff commit
-    and code commits in the shared repo, which the package can't rewrite."""
+    is. Integrity: each file matches its hash. Anchor: the handoff commit in the shared repo, which the package
+    can't rewrite, decides which files must be there and what each must say."""
     d = Path(pkg_dir)
     try:
         pkg = json.loads((d / "handoff.json").read_text(encoding="utf-8"))
@@ -3812,38 +3815,80 @@ def check_package(pkg_dir, root=None, store=None):
             out.append((f, True, "hash matches"))
     for extra in sorted(x.name for x in d.iterdir() if x.is_file() and x.name not in files and x.name != "handoff.json"):
         out.append((extra, False, "in the folder but not part of the package"))
+    # Every package has these two, so dropping one from the folder, the list and the hashes together still fails.
+    for f in ("brief.md", "conversation.md"):
+        if f not in files and f not in digests:
+            out.append((f, False, "missing: every baton package has one, and this one was left out of the list"))
     ok = {f for f, good, _ in out if good}
-    src, code = pkg.get("source") or {}, pkg.get("code") or {}
-    commit = src.get("commit")
-    if "brief.md" in ok:
-        if not (store and commit and re.match(r"^[0-9a-f]{40}$", commit)):
-            out.append(("brief.md", None, "not anchored: run this inside the repo to check it against the handoff commit"))
-        elif not src.get("brief"):
-            want = "(no brief)\n"
-            got = (d / "brief.md").read_bytes().decode("utf-8", "replace")
-            out.append(("brief.md", got == want, "the handoff had no brief" if got == want else
-                        "the handoff had no brief, but this one says something"))
+    commit = (pkg.get("source") or {}).get("commit")
+    if not (store and commit and re.match(r"^[0-9a-f]{40}$", str(commit))):
+        why = "not anchored: run this inside the repo to check it against the handoff commit"
+        out += [(f, None, why) for f in ("brief.md", "conversation.md", "changes.patch", "transcript.jsonl") if f in ok]
+        return out
+    try:
+        raw = sgit(store, "cat-file", "blob", commit + ":meta.json")
+    except BatonError:
+        if git_ok("--git-dir=%s" % store, "cat-file", "-e", commit + "^{commit}"):
+            return out + [("handoff.json", False, "source.commit %s isn't a baton handoff" % commit[:12])]
+        return out + [("handoff.json", None, "handoff commit %s isn't in this repo (newer handoffs may have replaced it)"
+                       % commit[:12])]
+    try:
+        meta = json.loads(raw)
+        meta = check_meta(meta, handoff_owner(store, commit, meta), root)   # as export saw it
+    except (ValueError, BatonError) as e:
+        return out + [("handoff.json", False, "handoff commit %s has a bad meta.json (%s)" % (commit[:12], e))]
+    sender, at = meta.get("from") or "the sender", commit[:12]
+    # handoff.json itself: what it says about the handoff must be what the handoff commit says.
+    code, pcode = meta.get("code") or {}, pkg.get("code") or {}
+    claims = [("from", pkg.get("from"), meta.get("from")), ("to", pkg.get("to"), meta.get("to")),
+              ("created_at", pkg.get("created_at"), meta.get("created_at")),
+              ("code.base", pcode.get("base"), code.get("head")), ("code.wip", pcode.get("wip"), code.get("wip"))]
+    wrong = ["%s says %r, the commit says %r" % (k, a, b) for k, a, b in claims if a != b]
+    out.append(("handoff.json", not wrong, "; ".join(wrong) if wrong else "matches handoff commit %s" % at))
+    # The commit, not the package's own list, decides which files must be there.
+    brief = sgit(store, "cat-file", "blob", commit + ":HANDOFF.md") if meta.get("has_brief") else None
+    want = {"brief.md": ((brief or "(no brief)").rstrip() + "\n").encode("utf-8")}
+    convo = session_text(store, commit) if meta.get("session") else None
+    if meta.get("session") and convo is None:
+        want["conversation.md"] = want["transcript.jsonl"] = None   # encrypted to someone else: can't rebuild
+    else:
+        want["conversation.md"] = (briefing_markdown(root, store, commit, meta, meta.get("from"), brief,
+                                                     fixed_time=True) + "\n").encode("utf-8")
+        if convo is not None:
+            want["transcript.jsonl"] = convo.encode("utf-8")
+    if code.get("head") and code.get("wip"):
+        have = root and git_ok("cat-file", "-e", code["wip"] + "^{commit}", cwd=root)
+        want["changes.patch"] = git_bytes("diff", "--binary", code["head"], code["wip"], cwd=root) if have else None
+    for f in ("brief.md", "conversation.md", "changes.patch", "transcript.jsonl"):
+        if f not in want:
+            if f in files:
+                out.append((f, False, "handoff commit %s has no %s, so this file wasn't sent by %s" % (
+                    at, "code changes" if f == "changes.patch" else "conversation", sender)))
+        elif f not in files:
+            if f not in ("brief.md", "conversation.md"):   # those two are already reported above
+                out.append((f, False, "missing: handoff commit %s has one, and it was left out of the list" % at))
+        elif f not in ok:
+            continue
+        elif want[f] is None:
+            out.append((f, None, "can't rebuild it here: %s" % (
+                "the code commits aren't here (run baton pull or git fetch)" if f == "changes.patch" else
+                "the conversation is encrypted to someone else")))
+        elif (d / f).read_bytes() == want[f]:
+            out.append((f, True, "matches handoff commit %s" % at))
         else:
-            try:
-                orig = sgit(store, "cat-file", "blob", "%s:%s" % (commit, src["brief"]))
-            except BatonError:
-                orig = None
-            if orig is None:
-                out.append(("brief.md", None, "handoff commit %s isn't in this repo (newer handoffs may have replaced it)"
-                            % commit[:12]))
-            else:
-                same = (d / "brief.md").read_bytes().decode("utf-8", "replace") == orig.rstrip() + "\n"
-                out.append(("brief.md", same, "matches handoff commit %s" % commit[:12] if same else
-                            "differs from what %s sent in handoff commit %s" % (pkg.get("from") or "the sender", commit[:12])))
-    if "changes.patch" in ok:
-        base, wip = code.get("base"), code.get("wip")
-        if not (root and base and wip and git_ok("cat-file", "-e", wip + "^{commit}", cwd=root)):
-            out.append(("changes.patch", None, "not anchored: the code commits aren't here (run baton pull or git fetch)"))
-        else:
-            same = (d / "changes.patch").read_bytes() == git_bytes("diff", "--binary", base, wip, cwd=root)
-            out.append(("changes.patch", same, "matches git diff %s..%s" % (base[:12], wip[:12]) if same else
-                        "differs from git diff %s..%s" % (base[:12], wip[:12])))
+            out.append((f, False, "differs from what %s sent in handoff commit %s" % (sender, at)))
     return out
+
+
+def handoff_owner(store, commit, meta):
+    """Whose handoff a commit is: the ref it was fetched under, as fetch_sessions decides it, else who it claims."""
+    for ref in sgit(store, "for-each-ref", "--points-at=%s" % commit, "--format=%(refname)",
+                    "refs/baton-remote/", "refs/baton-branch/", "refs/baton-cloud/").splitlines():
+        m = (re.match(r"refs/baton-remote/([^/]+)/session$", ref) or re.match(r"refs/baton-branch/(.+)-session$", ref)
+             or re.match(r"refs/baton-cloud/(.+)-session$", ref))
+        if m:
+            return m.group(1)
+    return slug(str(meta.get("from") or "")) if isinstance(meta, dict) else ""
 
 
 def cmd_export(args):

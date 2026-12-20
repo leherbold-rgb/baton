@@ -93,11 +93,18 @@ Rules:
 
 1. **Coverage.** Every name in `files` exists and has a hash, every hash is for a listed file, there is
    no file in the folder that isn't listed, and names are plain file names (no `/`, no leading `.`).
+   `brief.md` and `conversation.md` are in every package, so leaving one out fails even outside the repo.
 2. **Integrity.** Every file matches its hash in `digests`.
-3. **Anchor.** Inside the repo: `brief.md` matches `source.brief` in `source.commit`, and `changes.patch`
-   matches the diff between the code commits. A package with an edited brief and recomputed `digests`
-   fails here. If the commits aren't available (outside the repo, or a later handoff replaced the
-   commit), the check says it couldn't verify that part instead of passing it.
+3. **Anchor.** Inside the repo, the handoff commit `source.commit` decides, not the package:
+   - which files must be there: `changes.patch` if the handoff had code changes, `transcript.jsonl` if it had
+     a conversation. A file dropped from the folder, the list and `digests` together fails here.
+   - what each must say: `brief.md`, `conversation.md` and `transcript.jsonl` are rebuilt from that commit and
+     `changes.patch` from the code commits, and each must match byte for byte. An edited file with
+     recomputed `digests` fails here.
+   - what `handoff.json` says: `from`, `to`, `created_at`, `code.base` and `code.wip` must match the commit.
+
+   If the commit isn't available (outside the repo, or a later handoff replaced it), or the conversation is
+   encrypted to someone else, the check says it couldn't verify that part instead of passing it.
 
 What it can't tell you: that the sender is who `from` says. The repo's own access control is that
 check; anyone who can push to the repo can write a handoff.
