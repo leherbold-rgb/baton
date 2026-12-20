@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.12.1
+
+Handoff package checks now cover every file: a dropped file or an edited conversation is caught too.
 
 - **`baton export --check` catches a dropped file and checks every file against the repo** (#4). The
   handoff commit, not the package's own list, now decides which files must be there, so leaving
