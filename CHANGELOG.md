@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **`baton export --check` catches a dropped file and checks every file against the repo** (#4). The
+  handoff commit, not the package's own list, now decides which files must be there, so leaving
+  `changes.patch` or `transcript.jsonl` out of the folder, the list and the hashes together fails.
+  `conversation.md` and `transcript.jsonl` are rebuilt from the commit and compared, like the brief and
+  the patch, and `handoff.json`'s sender, recipient, time and code commits must match it. Packages now
+  write the handoff's own timestamp instead of "3h ago", so they read the same later.
 - `baton try`'s last step installs from PyPI (`pipx install baton-handover`) instead of a git URL.
 
 ## 0.12.0
