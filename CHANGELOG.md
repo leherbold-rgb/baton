@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **The pickup warning no longer misses a file you've changed too.** `baton pull --preview` and the heads-up
+  before a pull skipped the first file in `git status` when it was modified or deleted but not staged. Your
+  version was stashed either way; now you're told first.
+
 ## 0.12.1
 
 Handoff package checks now cover every file: a dropped file or an edited conversation is caught too.

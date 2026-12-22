@@ -376,6 +376,25 @@ class DataSafety(unittest.TestCase):
             self.assertEqual(baton.session_dest(root, meta), root / "pkg" / "web")
             self.assertEqual(baton.session_dest(root, {"session": {"rel_cwd": "..\\..\\etc"}}), root)
 
+    def test_preview_flags_a_modified_file_that_is_first_in_git_status(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            run = lambda *a: baton.git("-c", "user.name=t", "-c", "user.email=t@t", *a, cwd=root)
+            run("init", "-q")
+            (root / "todo.py").write_text("one\n")
+            run("add", "todo.py")
+            run("commit", "-qm", "init")
+            base = run("rev-parse", "HEAD")
+            (root / "todo.py").write_text("theirs\n")
+            run("commit", "-qam", "wip")
+            code = {"head": base, "wip": run("rev-parse", "HEAD")}
+            run("reset", "-q", "--hard", base)
+            self.assertEqual(baton.incoming_preview(root, code)["collisions"], [])
+            (root / "todo.py").write_text("mine\n")         # " M todo.py": the leading space is part of the status
+            self.assertEqual(baton.incoming_preview(root, code)["collisions"], ["todo.py"])
+            (root / "todo.py").unlink()                     # " D todo.py"
+            self.assertEqual(baton.incoming_preview(root, code)["collisions"], ["todo.py"])
+
     def test_half_written_line_dropped(self):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "s.jsonl"

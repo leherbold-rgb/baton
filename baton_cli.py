@@ -3333,7 +3333,7 @@ def incoming_preview(root, code):
     out["files"] = [x for x in git("diff", "--name-only", "-z", base, wip, cwd=root).split("\0") if x]
     out["stat"] = git("diff", "--stat", base, wip, cwd=root)
     mine = set()
-    for line in git("status", "--porcelain", "-z", cwd=root).split("\0"):
+    for line in _untext(git_bytes("status", "--porcelain", "-z", cwd=root)).split("\0"):     # git() would strip " M"
         if len(line) > 3:
             mine.add(line[3:])
     out["collisions"] = sorted(set(out["files"]) & mine)
