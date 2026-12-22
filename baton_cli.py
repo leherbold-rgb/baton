@@ -5075,9 +5075,10 @@ def publish_policy(root, cfg, key_only=False):
             # is listed here: list it too, or this one would hide it. Unless it's a key this machine has or had.
             earlier = published_keys(store, metas, cfg["name"]).get("legacy")
             if earlier:
+                listed = (machines.get("legacy") or {}).get("age") == earlier[0]
                 machines["legacy"] = {"age": earlier[0], "label": "earlier machine"}
-                own = my_age_keys()
-                if own is None or earlier[0] in own:
+                own = my_age_keys()     # None: can't tell, so add nothing, but never take a listed key away
+                if (earlier[0] in own) if own is not None else not listed:
                     del machines["legacy"]
             machines[key_machine()] = {"age": policy["age"], "label": nodename()[:40]}
         policy["machines"] = machines
