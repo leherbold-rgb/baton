@@ -1346,7 +1346,7 @@ def teammate_keys(store, metas, who, first_sight=True, skip=None):
                         "turned encryption off, run `baton keys trust %s`; if not, someone may be trying to read your "
                         "handoff" % (who, len(known[who]), who))
     if not pubs:
-        return [], [], "%s hasn't published an encryption key yet (they get one by running `baton setup` with age installed)" % who
+        return [], [], "%s hasn't published an encryption key yet (running `baton setup` inside this repo, with age installed, does it)" % who
     pinned = known.get(who)
     if pinned is None:
         if not first_sight:
@@ -5025,8 +5025,9 @@ def private_enough(root, cfg):
         return False
 
 
-def publish_policy(root, cfg):
-    """Put your lending rules on the repo, so teammates' baton respects them before waking your cloud agent."""
+def publish_policy(root, cfg, key_only=False):
+    """Put your lending rules on the repo, so teammates' baton respects them before waking your cloud agent.
+    Your encryption key travels with them. key_only: rules you already published (maybe from another machine) stay."""
     if not private_enough(root, cfg):
         say("  · not shared on %s (baton only writes to repos it can confirm are private)" % root.name)
         return
@@ -5038,9 +5039,14 @@ def publish_policy(root, cfg):
         store = store_for(root)
         try:    # keep the keys your other machines published; add or refresh this one's
             fetch_sessions(root, cfg)
-            prev = (read_policy(store, cfg["name"]) or {}).get("machines")
+            old = read_policy(store, cfg["name"]) or {}
         except BatonError:
-            prev = None
+            if key_only:
+                raise           # never replace rules we couldn't read
+            old = {}
+        prev = old.get("machines")
+        if key_only:
+            policy.update((k, old[k]) for k in ("paused", "lend", "default", "cloud_pr", "cloud_pr_from") if k in old)
         machines = {m: v for m, v in (prev.items() if isinstance(prev, dict) else ())
                     if isinstance(v, dict) and m != key_machine()}
         if policy["age"]:
@@ -5049,9 +5055,11 @@ def publish_policy(root, cfg):
         commit = write_bundle_commit(store, root, {"policy.json": json.dumps(policy).encode()}, "baton policy")
         sgit(store, "push", "-q", "--no-verify", store_remote(store, root, cfg),
              "+%s:refs/baton/%s/policy" % (commit, cfg["name"]), timeout=NET_TIMEOUT, env=net_env(root))
-        say("  ✓ shared with your teammates on %s" % root.name)
+        say("  ✓ your encryption key is on %s, so handoffs to you can be encrypted" % root.name if key_only else
+            "  ✓ shared with your teammates on %s" % root.name)
     except BatonError as e:
-        say("  ! couldn't share it on %s: %s" % (root.name, str(e).splitlines()[0]), err=True)
+        say("  ! couldn't share %s on %s: %s" % ("your encryption key" if key_only else "it", root.name,
+                                                 str(e).splitlines()[0]), err=True)
 
 
 def read_policy(store, who):
@@ -6254,10 +6262,14 @@ def cmd_setup(args):
                 except BatonError as e:
                     say("  couldn't fix %s: %s" % (r, e))
     published = setup_continuation(cfg, args)
+    if not published and my_age_key():      # whatever the answer: teammates need your key to encrypt handoffs to you
+        if not here or not remote_url(here, cfg["remote"]):
+            say("  · your encryption key isn't on a repo yet: run `baton setup` again inside the one you share, so "
+                "handoffs to you can be encrypted")
+        elif private_enough(here, cfg):     # if not, setup said so above
+            publish_policy(here, cfg, key_only=True)
     say("")
     if pick and here:
-        if not published and my_age_key():
-            publish_policy(here, cfg)       # your key on the repo, so handoffs to you can be encrypted from now on
         return setup_pickup(cfg, pick, here)
     say("  Your teammate runs this one line (in Claude Code, type ! first):")
     say("    " + join_line(cfg, pickup_link(here, cfg) if here and remote_url(here, cfg["remote"]) else None))

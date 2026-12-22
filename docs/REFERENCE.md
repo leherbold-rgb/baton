@@ -28,6 +28,8 @@ runs `baton setup`, which:
 - wires up Claude Code: the statusline, a `PreCompact` and a `SessionStart` hook, and the
   `/handoff` and `/pickup` skills (your `settings.json` is backed up first, and an existing
   statusline is kept),
+- publishes your encryption key to the repo you run it in, if that repo is private and age is installed, so
+  teammates can encrypt handoffs to you,
 - checks every repo you've used Claude Code in and offers to move any that live in iCloud,
 - prints the one line to send your teammate (`baton invite` prints it again).
 
@@ -388,13 +390,20 @@ It's safe to re-run, and you can delete the old folder when you're happy.
 
 ## Two machines, one person
 
-Use the same name on both (`baton init --name leo`). Each machine makes its own encryption key and
-publishes it next to the others; nothing secret is copied between machines.
+Use the same name on both: run `baton setup --name leo` inside the shared repo on each. `baton pull --mine`
+on the other machine then picks up your latest handoff, conversation included.
 
-- The first time one machine sees the other's key, it asks you to confirm it once:
-  `baton keys trust leo` (run it on each machine). Until then, handoffs still go out, encrypted to
-  the machines you've already trusted.
-- `baton pull --mine` on the other machine then picks up your latest handoff, conversation included.
+**Handoffs between your own machines are not encrypted by default.** A plain `baton push` with no teammate
+puts the conversation in the repo unencrypted, and the preview and the receipt say so. `baton init --encrypt
+required` makes baton refuse to send instead.
+
+With age installed, setup on each machine makes its own encryption key and publishes it next to the others;
+nothing secret is copied between machines. To encrypt to your other machine:
+
+- Confirm its key once: `baton keys trust leo` (run it on each machine).
+- Then name yourself when you push: `baton push --to leo`. Trusting the key alone doesn't encrypt a plain push.
+- A handoff to a teammate is encrypted to them and to the machines of yours you've trusted. Your other machine
+  can't open it until you trust its key.
 - Teammates see your new machine as new, not as a changed key. Their baton keeps using the keys
   they already trust and tells them to run `baton keys trust leo` to add it.
 - A key that changes on a machine someone already knows still blocks sending until they confirm it.

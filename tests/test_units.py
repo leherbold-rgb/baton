@@ -1417,6 +1417,138 @@ class Windows(unittest.TestCase):
         self.assertFalse(baton.within(r"C:\Users\A\app2", r"C:\Users\A\app"))
 
 
+@unittest.skipUnless(shutil.which("age") and shutil.which("age-keygen"), "needs age")
+class SetupPublishesYourKey(unittest.TestCase):
+    """The real baton, git and age: people in throwaway homes sharing a local bare repo."""
+    SID = "11111111-0000-0000-0000-000000000100"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.d = Path(self.tmp.name).resolve()
+        self.bin = self.d / "bin"
+        self.bin.mkdir()
+        tools = [shutil.which(t) for t in ("git", "age", "age-keygen")]
+        if os.name == "nt":     # symlinks need extra rights there
+            self.path = os.pathsep.join(dict.fromkeys(os.path.dirname(t) for t in tools))
+        else:                   # no claude, codex or gh: nothing outside the sandbox gets asked
+            for t in tools:
+                os.symlink(t, str(self.bin / os.path.basename(t)))
+            self.path = str(self.bin)
+        self.remote = self.d / "app.git"
+        self.git(self.d, "init", "-q", "--bare", str(self.remote))
+        seed = self.d / "seed"
+        self.git(self.d, "init", "-q", str(seed))
+        (seed / "a.txt").write_text("one\n")
+        self.git(seed, "add", "-A")
+        self.git(seed, "commit", "-qm", "init")
+        self.git(seed, "push", "-q", str(self.remote), "HEAD:refs/heads/main")
+
+    def git(self, cwd, *args):
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull)
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t"] + list(args), cwd=str(cwd), env=env,
+                              check=True, capture_output=True, text=True, encoding="utf-8").stdout
+
+    def clone(self, home):
+        app = self.d / home / "app"
+        app.parent.mkdir()
+        self.git(self.d, "clone", "-q", "-b", "main", str(self.remote), str(app))
+        return app
+
+    def baton(self, cwd, *args, home=None, ok=True, **extra):
+        env = dict(baton.try_env(home or cwd.parent, encrypt=True), PATH=self.path, **extra)
+        p = subprocess.run([sys.executable, str(HERE.parent / "baton")] + list(args), cwd=str(cwd), env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=120)
+        self.assertEqual(p.returncode == 0, ok, p.stdout + p.stderr)
+        return p.stdout + p.stderr
+
+    def work(self, app):
+        """A session and an uncommitted file to hand off."""
+        s = app.parent / ".claude" / "projects" / baton.encode_project(str(app)) / (self.SID + ".jsonl")
+        s.parent.mkdir(parents=True)
+        s.write_text(json.dumps({"type": "user", "cwd": str(app), "sessionId": self.SID,
+                                 "message": {"role": "user", "content": "the secret plan"}}) + "\n", encoding="utf-8")
+        (app / "wip.txt").write_text("wip\n")
+
+    def policy(self, who):
+        return json.loads(self.git(self.d, "--git-dir=" + str(self.remote), "cat-file", "blob",
+                                   "refs/baton/%s/policy:policy.json" % who))
+
+    def session_files(self, who):
+        return self.git(self.d, "--git-dir=" + str(self.remote), "ls-tree", "--name-only", "refs/baton/%s/session" % who).split()
+
+    def has_session(self, app):
+        return bool(list((app.parent / ".claude" / "projects").glob("*/%s.jsonl" % self.SID)))
+
+    def test_two_people_who_answer_not_now_get_an_encrypted_first_handoff(self):
+        cory, dana = self.clone("cory"), self.clone("dana")
+        out = self.baton(cory, "setup", "--name", "cory", "--partner", "dana", "--continue", "off")
+        self.assertIn("your encryption key is on app", out)
+        self.baton(dana, "setup", "--name", "dana", "--partner", "cory")        # nobody there to answer
+        self.assertEqual([len(self.policy(w)["machines"]) for w in ("cory", "dana")], [1, 1])
+        self.work(cory)
+        out = self.baton(cory, "push", "--session", self.SID, "--preview")
+        self.assertIn("encrypted so only cory and dana can read it", out)
+        self.assertNotIn("NOT encrypted", out)
+        self.baton(cory, "push", "--session", self.SID, "--note", "first one", "--yes")
+        files = self.session_files("cory")
+        self.assertTrue([f for f in files if f.startswith("session.jsonl") and f.endswith(".age")], files)
+        self.assertFalse({"session.jsonl", "session.jsonl.gz"} & set(files), files)
+        self.baton(dana, "pull", "--from", "cory")
+        self.assertTrue(self.has_session(dana))
+
+    def test_pressing_enter_at_the_question_counts_as_not_shared(self):
+        with mock.patch.object(baton, "tty", return_value=True), mock.patch.object(baton, "say"), \
+                mock.patch("builtins.input", return_value=""):
+            self.assertFalse(baton.setup_continuation({"partner": "dana"}, argparse.Namespace(continue_=None)))
+
+    def test_setup_outside_a_repo_says_the_key_isnt_published(self):
+        cory = self.clone("cory")
+        out = self.baton(cory.parent, "setup", "--name", "cory", "--partner", "dana", "--continue", "off", home=cory.parent)
+        self.assertIn("your encryption key isn't on a repo yet", out)
+
+    def test_setup_never_publishes_to_a_repo_that_isnt_confirmed_private(self):
+        with mock.patch.object(baton, "private_enough", return_value=False), \
+                mock.patch.object(baton, "publish_policy") as pub, mock.patch.object(baton, "say"), \
+                mock.patch.object(baton, "load_config", return_value=dict(baton.DEFAULTS, name="cory")), \
+                mock.patch.object(baton, "save_config"), mock.patch.object(baton, "install_claude"), \
+                mock.patch.object(baton, "connect_targets", return_value=[]), \
+                mock.patch.object(baton, "repos_with_sessions", return_value=[]), \
+                mock.patch.object(baton, "find_git_root", return_value=self.d), \
+                mock.patch.object(baton, "remote_url", return_value="https://github.com/a/b"), \
+                mock.patch.object(baton, "my_age_key", return_value="age1x"), \
+                mock.patch.object(baton, "pickup_link", return_value=None):
+            baton.cmd_setup(argparse.Namespace(name=None, partner=None, pickup=None, cloud=False, no_fix=True, yes=False,
+                                               continue_="off"))
+        pub.assert_not_called()
+
+    def test_a_second_machine_adds_its_key_and_keeps_the_published_rules(self):
+        dana, desk = self.clone("dana"), self.clone("dana-desk")
+        self.baton(dana, "setup", "--name", "dana", "--partner", "cory")
+        self.baton(dana, "lend", "cory", "--runs-per-day", "1")
+        self.baton(dana, "lend", "--pause")
+        self.baton(desk, "setup", "--name", "dana", "--partner", "cory", "--continue", "off")
+        p = self.policy("dana")
+        self.assertEqual((p["paused"], p["lend"]["cory"]["runs_per_day"], len(p["machines"])), (True, 1, 2))
+
+    def test_one_person_two_machines_is_not_encrypted_by_default(self):
+        """What the README and docs/REFERENCE.md say about your own two machines."""
+        laptop, desk = self.clone("laptop"), self.clone("desk")
+        for app in (laptop, desk):
+            self.baton(app, "setup", "--name", "sam")
+        self.work(laptop)
+        push = ("push", "--session", self.SID)
+        self.assertIn("NOT encrypted", self.baton(laptop, *push, "--preview"))
+        self.baton(laptop, "keys", "trust", "sam")
+        self.assertIn("NOT encrypted", self.baton(laptop, *push, "--preview"))
+        self.assertIn("encryption is required", self.baton(laptop, *push, "--yes", ok=False, BATON_ENCRYPT="required"))
+        self.assertIn("encrypted so only sam can read it", self.baton(laptop, *push, "--to", "sam", "--preview"))
+        self.baton(laptop, *push, "--to", "sam", "--yes")
+        self.assertNotIn("session.jsonl", self.session_files("sam"))
+        self.baton(desk, "pull", "--mine")
+        self.assertTrue(self.has_session(desk))
+
+
 class Try(unittest.TestCase):
     """`baton try`: the whole loop in a sandbox that never points at the user's own baton, git or AI setup."""
 

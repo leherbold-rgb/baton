@@ -5,8 +5,8 @@ your uncommitted code, on their machine, in Claude Code, Codex or Gemini CLI.**
 
 For people who code with an AI assistant and share a private Git repo with someone. When you have to
 leave mid-task, your teammate continues where you stopped instead of starting over.
-Everything travels through your own repo (there is no baton server), and the conversation is
-end-to-end encrypted when [age](https://age-encryption.org) is installed.
+Everything travels through your own repo (there is no baton server), and a conversation you hand to a
+teammate is end-to-end encrypted when you both set up with [age](https://age-encryption.org) installed.
 
 **Try the whole handoff alone, in about a minute.** A pretend teammate, a throwaway folder, no setup,
 no network, nothing of yours read or changed:
@@ -59,9 +59,9 @@ Two things that trip people up:
   ("set up as 'sam'"): their GitHub login if they have `gh`, otherwise the first word of their git
   `user.name`. Got it wrong? baton won't send to a name nobody on the repo uses; it tells you who does,
   and `baton init --partner <name>` fixes the default.
-- **Both of you run setup before the first handoff.** Setup publishes your encryption key to the
-  repo; until your teammate's key is there, a handoff to them can't be encrypted, and baton says so
-  in its receipt instead.
+- **Both of you run setup inside the shared repo before the first handoff.** With age installed, setup
+  publishes your encryption key to that repo, whatever you answer to its question. Until your teammate's
+  key is there, a handoff to them isn't encrypted; the preview and the receipt say so.
 
 **In Gemini CLI**, install the extension, then ask Gemini to "set up baton with <teammate>":
 
@@ -116,8 +116,9 @@ curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh
 
 Already have baton? `baton pull <link>` from any folder.
 
-Switching computers yourself? Hand off on one, run `baton pull --mine` on the other. Each machine
-keeps its own key; confirm the other one once with `baton keys trust <you>`.
+Switching computers yourself? Hand off on one, run `baton pull --mine` on the other. For one person with
+two machines the conversation is **not encrypted by default**: anyone who can read the repo can read it.
+[How to encrypt it](docs/REFERENCE.md#two-machines-one-person).
 
 Every pickup also says what baton checked for itself, so you don't have to take the note on trust:
 the last test run in the conversation (passed, failed, or edited since) and any changed file the
@@ -171,18 +172,19 @@ you're using Claude yourself, or while your computer is busy.
 
 ## Security and privacy, honestly
 
-- **Conversations are encrypted to the people you hand off to.** Repo access alone isn't enough
-  to read them. Encryption is post-quantum (age's ML-KEM-768 + X25519 hybrid) when age 1.3 or newer
-  is installed, so a recording of the repo today can't be decrypted by a future quantum computer;
-  older age falls back to classic X25519. The receipt says which one each handoff got; `baton keys
-  upgrade` moves an older key to post-quantum, and `baton init --encrypt pq-only` never sends a
-  classic copy. baton creates a key for each person; a teammate's key is pinned the first time
+- **Conversations are encrypted to the teammate you hand off to,** once their key is on the repo. Name
+  them with `--partner` at setup or `--to` when you push. Repo access alone isn't enough to read
+  them. Handoffs between your own two machines are not encrypted by default. Encryption is
+  post-quantum (age's ML-KEM-768 + X25519 hybrid) when age 1.3 or newer is installed, so a recording
+  of the repo today can't be decrypted by a future quantum computer; older age falls back
+  to classic X25519. The receipt says which one each handoff got; `baton keys upgrade` moves
+  an older key to post-quantum, and `baton init --encrypt pq-only` never sends a classic copy. baton creates a key for each person; a teammate's key is pinned the first time
   baton sees it, and baton refuses to send if it ever changes unexpectedly. This needs
   [age](https://age-encryption.org) (`brew install age`). Without it, baton tells you clearly that
   the conversation is readable by anyone with repo access.
-- **Your teammate needs a key before you hand off.** They get one by running `baton setup` with age
-  installed. Hand off before that, and the conversation goes unencrypted (the receipt and the
-  preview before sending say so). To refuse instead: `baton init --encrypt required`.
+- **Your teammate needs a key before you hand off.** They publish one by running `baton setup` inside
+  the shared repo with age installed. Hand off before that, and the conversation goes unencrypted
+  (the receipt and the preview before sending say so). To refuse instead: `baton init --encrypt required`.
 - **The code and the short brief are not encrypted.** Anyone who can read the repo can read your
   uncommitted code (just like a pushed branch) and the brief.
 - **Secrets are redacted before anything leaves your machine,** tested against 38 kinds of keys,

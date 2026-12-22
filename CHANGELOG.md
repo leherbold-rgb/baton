@@ -5,6 +5,12 @@
 - **The pickup warning no longer misses a file you've changed too.** `baton pull --preview` and the heads-up
   before a pull skipped the first file in `git status` when it was modified or deleted but not staged. Your
   version was stashed either way; now you're told first.
+- **Setup always publishes your encryption key to the private repo you run it in.** Answering "not now" to "keep
+  their work going?", or running setup with nobody there to answer, used to skip it, so a teammate's first handoff
+  to you went unencrypted. Run outside a repo, setup now says the key isn't published yet. Lending rules you
+  already published from another machine are kept.
+- The README and reference now say plainly that handoffs between your own two machines are not encrypted by
+  default, and how to encrypt them.
 
 ## 0.12.1
 
