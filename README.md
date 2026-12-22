@@ -6,7 +6,8 @@ your uncommitted code, on their machine, in Claude Code, Codex or Gemini CLI.**
 For people who code with an AI assistant and share a private Git repo with someone. When you have to
 leave mid-task, your teammate continues where you stopped instead of starting over.
 Everything travels through your own repo (there is no baton server), and a conversation you hand to a
-teammate is end-to-end encrypted when you both set up with [age](https://age-encryption.org) installed.
+teammate is end-to-end encrypted when you both run setup inside that repo with
+[age](https://age-encryption.org) installed.
 
 **Try the whole handoff alone, in about a minute.** A pretend teammate, a throwaway folder, no setup,
 no network, nothing of yours read or changed:

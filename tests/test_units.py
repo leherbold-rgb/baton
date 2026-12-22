@@ -1462,11 +1462,11 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.assertEqual(p.returncode == 0, ok, p.stdout + p.stderr)
         return p.stdout + p.stderr
 
-    def work(self, app):
+    def work(self, app, sid=SID):
         """A session and an uncommitted file to hand off."""
-        s = app.parent / ".claude" / "projects" / baton.encode_project(str(app)) / (self.SID + ".jsonl")
+        s = app.parent / ".claude" / "projects" / baton.encode_project(str(app)) / (sid + ".jsonl")
         s.parent.mkdir(parents=True)
-        s.write_text(json.dumps({"type": "user", "cwd": str(app), "sessionId": self.SID,
+        s.write_text(json.dumps({"type": "user", "cwd": str(app), "sessionId": sid,
                                  "message": {"role": "user", "content": "the secret plan"}}) + "\n", encoding="utf-8")
         (app / "wip.txt").write_text("wip\n")
 
@@ -1530,6 +1530,46 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.baton(desk, "setup", "--name", "dana", "--partner", "cory", "--continue", "off")
         p = self.policy("dana")
         self.assertEqual((p["paused"], p["lend"]["cory"]["runs_per_day"], len(p["machines"])), (True, 1, 2))
+
+    def pushed_without_setup(self, home, sid):
+        """dana on a machine whose key only ever travelled with a handoff."""
+        app = self.clone(home)
+        self.baton(app, "init", "--name", "dana", "--partner", "cory")
+        self.work(app, sid)
+        self.baton(app, "push", "--session", sid, "--yes")
+        return app
+
+    def test_a_second_machine_doesnt_hide_the_key_of_one_that_only_ever_pushed(self):
+        laptop = self.pushed_without_setup("dana", "22222222-0000-0000-0000-000000000200")
+        cory, desk = self.clone("cory"), self.clone("dana-desk")
+        self.baton(cory, "setup", "--name", "cory", "--partner", "dana")
+        self.work(cory)
+        push = ("push", "--session", self.SID, "--to", "dana", "--yes")
+        self.baton(cory, *push)                                 # cory now trusts the laptop's key
+        self.baton(desk, "setup", "--name", "dana", "--partner", "cory", "--continue", "off")
+        out = self.baton(cory, *push, BATON_ENCRYPT="required")
+        self.assertIn("dana has a new machine", out)
+        self.assertNotIn("CHANGED", out)
+        self.baton(laptop, "pull", "--from", "cory")
+        self.assertTrue(self.has_session(laptop))
+        eve = self.clone("eve")                                 # a teammate who never saw either key gets both
+        self.baton(eve, "setup", "--name", "eve", "--partner", "dana")
+        known = "33333333-0000-0000-0000-000000000300"
+        self.work(eve, known)
+        self.baton(eve, "push", "--session", known, "--yes")
+        for app in (laptop, desk):
+            self.baton(app, "pull", "--from", "eve")
+            self.assertTrue(list((app.parent / ".claude" / "projects").glob("*/%s.jsonl" % known)), app)
+        self.baton(laptop, "setup", "--name", "dana", "--partner", "cory")      # its key gets a proper entry
+        machines = self.policy("dana")["machines"]
+        self.assertEqual((len(machines), "legacy" in machines), (2, False))
+
+    def test_a_key_you_replaced_on_this_machine_isnt_published_as_another_machine(self):
+        app = self.pushed_without_setup("dana", self.SID)
+        key = app.parent / ".baton" / "age-key.txt"
+        key.rename(key.with_name("age-key-retired-20260101-000000.txt"))        # what `baton keys upgrade` does
+        self.baton(app, "setup", "--name", "dana", "--partner", "cory")
+        self.assertEqual(len(self.policy("dana")["machines"]), 1)
 
     def test_one_person_two_machines_is_not_encrypted_by_default(self):
         """What the README and docs/REFERENCE.md say about your own two machines."""

@@ -1290,6 +1290,12 @@ def my_age_key():
     return pub if AGE_PUB_RX.match(pub) else None
 
 
+def my_age_keys():
+    """The public halves of this machine's key and of the ones `baton keys upgrade` retired here."""
+    return [subprocess.run(["age-keygen", "-y", str(f)], capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=20).stdout.strip() for f in age_identity_files()]
+
+
 def known_keys_file():
     return BATON_HOME / "known-keys.json"
 
@@ -5038,18 +5044,25 @@ def publish_policy(root, cfg, key_only=False):
     try:
         store = store_for(root)
         try:    # keep the keys your other machines published; add or refresh this one's
-            fetch_sessions(root, cfg)
+            metas = fetch_sessions(root, cfg)[1]
             old = read_policy(store, cfg["name"]) or {}
         except BatonError:
             if key_only:
                 raise           # never replace rules we couldn't read
-            old = {}
+            metas, old = {}, {}
         prev = old.get("machines")
         if key_only:
             policy.update((k, old[k]) for k in ("paused", "lend", "default", "cloud_pr", "cloud_pr_from") if k in old)
         machines = {m: v for m, v in (prev.items() if isinstance(prev, dict) else ())
                     if isinstance(v, dict) and m != key_machine()}
         if policy["age"]:
+            # A machine that only ever pushed has its key in your latest handoff, which counts only while no machine
+            # is listed here: list it too, or this one would hide it. Unless it's a key this machine has or had.
+            earlier = published_keys(store, metas, cfg["name"]).get("legacy")
+            if earlier:
+                machines["legacy"] = {"age": earlier[0], "label": "earlier machine"}
+                if earlier[0] in my_age_keys():
+                    del machines["legacy"]
             machines[key_machine()] = {"age": policy["age"], "label": nodename()[:40]}
         policy["machines"] = machines
         commit = write_bundle_commit(store, root, {"policy.json": json.dumps(policy).encode()}, "baton policy")
