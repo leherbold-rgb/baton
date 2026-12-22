@@ -1291,9 +1291,20 @@ def my_age_key():
 
 
 def my_age_keys():
-    """The public halves of this machine's key and of the ones `baton keys upgrade` retired here."""
-    return [subprocess.run(["age-keygen", "-y", str(f)], capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=20).stdout.strip() for f in age_identity_files()]
+    """The public halves of this machine's key and of the ones `baton keys upgrade` retired here. None if any
+    of them can't be read."""
+    pubs = []
+    for f in age_identity_files():
+        try:
+            p = subprocess.run(["age-keygen", "-y", str(f)], capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        pub = p.stdout.strip()
+        if p.returncode != 0 or not AGE_PUB_RX.match(pub):
+            return None
+        pubs.append(pub)
+    return pubs
 
 
 def known_keys_file():
@@ -3336,7 +3347,7 @@ def incoming_preview(root, code):
     out = {"stat": "", "files": [], "collisions": [], "behind": None, "diverged": False}
     if not git_ok("cat-file", "-e", wip + "^{commit}", cwd=root):
         return out
-    out["files"] = [x for x in git("diff", "--name-only", "-z", base, wip, cwd=root).split("\0") if x]
+    out["files"] = [x for x in _untext(git_bytes("diff", "--name-only", "-z", base, wip, cwd=root)).split("\0") if x]
     out["stat"] = git("diff", "--stat", base, wip, cwd=root)
     mine = set()
     for line in _untext(git_bytes("status", "--porcelain", "-z", cwd=root)).split("\0"):     # git() would strip " M"
@@ -5045,7 +5056,11 @@ def publish_policy(root, cfg, key_only=False):
         store = store_for(root)
         try:    # keep the keys your other machines published; add or refresh this one's
             metas = fetch_sessions(root, cfg)[1]
-            old = read_policy(store, cfg["name"]) or {}
+            old = read_policy(store, cfg["name"])
+            if old is None and key_only and sgit(store, "for-each-ref", "refs/baton-remote/%s/policy" % cfg["name"]):
+                die("the lending rules you published there can't be read, so they were left alone (to replace them "
+                    "with this machine's: baton lend <teammate>)")
+            old = old or {}
         except BatonError:
             if key_only:
                 raise           # never replace rules we couldn't read
@@ -5061,7 +5076,8 @@ def publish_policy(root, cfg, key_only=False):
             earlier = published_keys(store, metas, cfg["name"]).get("legacy")
             if earlier:
                 machines["legacy"] = {"age": earlier[0], "label": "earlier machine"}
-                if earlier[0] in my_age_keys():
+                own = my_age_keys()
+                if own is None or earlier[0] in own:
                     del machines["legacy"]
             machines[key_machine()] = {"age": policy["age"], "label": nodename()[:40]}
         policy["machines"] = machines

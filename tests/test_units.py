@@ -395,6 +395,19 @@ class DataSafety(unittest.TestCase):
             (root / "todo.py").unlink()                     # " D todo.py"
             self.assertEqual(baton.incoming_preview(root, code)["collisions"], ["todo.py"])
 
+    def test_preview_keeps_a_leading_space_in_the_first_incoming_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            run = lambda *a: baton.git("-c", "user.name=t", "-c", "user.email=t@t", *a, cwd=root)
+            run("init", "-q")
+            run("commit", "-qm", "init", "--allow-empty")
+            base = run("rev-parse", "HEAD")
+            (root / " a.txt").write_text("theirs\n")
+            run("add", "-A")
+            run("commit", "-qm", "wip")
+            pv = baton.incoming_preview(root, {"head": base, "wip": run("rev-parse", "HEAD")})
+            self.assertEqual(pv["files"], [" a.txt"])
+
     def test_half_written_line_dropped(self):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "s.jsonl"
@@ -1563,6 +1576,39 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.baton(laptop, "setup", "--name", "dana", "--partner", "cory")      # its key gets a proper entry
         machines = self.policy("dana")["machines"]
         self.assertEqual((len(machines), "legacy" in machines), (2, False))
+
+    def test_setup_leaves_published_rules_it_cant_read_alone(self):
+        app = self.clone("dana")
+        bad = self.d / "bad"
+        self.git(self.d, "init", "-q", str(bad))
+        (bad / "policy.json").write_text('{"paused": true, "lend"')
+        self.git(bad, "add", "-A")
+        self.git(bad, "commit", "-qm", "x")
+        ref = "refs/baton/dana/policy"
+        self.git(bad, "push", "-q", str(self.remote), "HEAD:" + ref)
+        out = self.baton(app, "setup", "--name", "dana", "--partner", "cory")
+        self.assertIn("couldn't share your encryption key on app", out)
+        self.assertEqual(self.git(self.d, "--git-dir=" + str(self.remote), "rev-parse", ref),
+                         self.git(bad, "rev-parse", "HEAD"))
+
+    def test_an_earlier_key_isnt_listed_when_your_own_keys_cant_be_checked(self):
+        key = "age1" + "q" * 58
+        ok = subprocess.CompletedProcess([], 0, key + "\n", "")
+        for bad in (subprocess.TimeoutExpired("age-keygen", 20), subprocess.CompletedProcess([], 1, "", "broken")):
+            sent = {}
+            with mock.patch.object(baton, "private_enough", return_value=True), \
+                    mock.patch.object(baton, "store_for", return_value="/nowhere"), \
+                    mock.patch.object(baton, "fetch_sessions", return_value=(None, {"dana": ("ref", {"age": "age1" + "p" * 58})})), \
+                    mock.patch.object(baton, "read_policy", return_value={}), \
+                    mock.patch.object(baton, "my_age_key", return_value=key), \
+                    mock.patch.object(baton, "age_identity_files", return_value=[Path("now"), Path("retired")]), \
+                    mock.patch.object(baton.subprocess, "run", side_effect=[ok, bad]), \
+                    mock.patch.object(baton, "write_bundle_commit", side_effect=lambda s, r, blobs, m: sent.update(blobs)), \
+                    mock.patch.object(baton, "store_remote", return_value="origin"), \
+                    mock.patch.object(baton, "net_env", return_value={}), \
+                    mock.patch.object(baton, "sgit"), mock.patch.object(baton, "say"):
+                baton.publish_policy(Path("."), {"name": "dana", "remote": "origin"}, key_only=True)
+            self.assertEqual(list(json.loads(sent["policy.json"])["machines"]), [baton.key_machine()])
 
     def test_a_key_you_replaced_on_this_machine_isnt_published_as_another_machine(self):
         app = self.pushed_without_setup("dana", self.SID)
