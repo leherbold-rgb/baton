@@ -5074,11 +5074,17 @@ def publish_policy(root, cfg, key_only=False):
             # A machine that only ever pushed has its key in your latest handoff, which counts only while no machine
             # is listed here: list it too, or this one would hide it. Unless it's a key this machine has or had.
             earlier = published_keys(store, metas, cfg["name"]).get("legacy")
-            if earlier:
+            if earlier and earlier[0] == policy["age"]:
+                machines.pop("legacy", None)
+            elif earlier:
                 listed = (machines.get("legacy") or {}).get("age") == earlier[0]
                 machines["legacy"] = {"age": earlier[0], "label": "earlier machine"}
-                own = my_age_keys()     # None: can't tell, so add nothing, but never take a listed key away
-                if (earlier[0] in own) if own is not None else not listed:
+                own = my_age_keys()     # None: can't tell whose it is. Listed, it stays; if not, publishing would hide it
+                if own is None and not listed:
+                    die("a key file in %s can't be read, so the repo was left as it was. Try again; if that doesn't "
+                        "help, move the broken age-key-retired-*.txt out of that folder (`age-keygen -y <file>` finds it)"
+                        % BATON_HOME)
+                if own and earlier[0] in own:
                     del machines["legacy"]
             machines[key_machine()] = {"age": policy["age"], "label": nodename()[:40]}
         policy["machines"] = machines

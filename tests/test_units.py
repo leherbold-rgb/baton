@@ -1591,17 +1591,19 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.assertEqual(self.git(self.d, "--git-dir=" + str(self.remote), "rev-parse", ref),
                          self.git(bad, "rev-parse", "HEAD"))
 
-    def test_an_earlier_key_isnt_listed_when_your_own_keys_cant_be_checked(self):
-        """...unless it already was: a failed check never takes a published key away."""
+    def test_nothing_hides_an_earlier_key_when_your_own_keys_cant_be_checked(self):
+        """Already listed: it stays. Only in the latest handoff: nothing is published, since that would hide it."""
         key, first = "age1" + "q" * 58, "age1" + "p" * 58
         ok = subprocess.CompletedProcess([], 0, key + "\n", "")
         timeout, broken = subprocess.TimeoutExpired("age-keygen", 20), subprocess.CompletedProcess([], 1, "", "broken")
         listed = {"machines": {"legacy": {"age": first, "label": "earlier machine"}}}
-        for bad, policy, want in ((timeout, {}, []), (broken, {}, []), (timeout, listed, [first]), (broken, listed, [first])):
+        for bad, policy, pushed, want in ((timeout, {}, first, None), (broken, {}, first, None),
+                                          (timeout, listed, first, [first, key]), (broken, listed, first, [first, key]),
+                                          (broken, {}, key, [key])):       # the handoff came from this very machine
             sent = {}
             with mock.patch.object(baton, "private_enough", return_value=True), \
                     mock.patch.object(baton, "store_for", return_value="/nowhere"), \
-                    mock.patch.object(baton, "fetch_sessions", return_value=(None, {"dana": ("ref", {"age": first})})), \
+                    mock.patch.object(baton, "fetch_sessions", return_value=(None, {"dana": ("ref", {"age": pushed})})), \
                     mock.patch.object(baton, "read_policy", return_value=policy), \
                     mock.patch.object(baton, "my_age_key", return_value=key), \
                     mock.patch.object(baton, "age_identity_files", return_value=[Path("now"), Path("retired")]), \
@@ -1609,10 +1611,15 @@ class SetupPublishesYourKey(unittest.TestCase):
                     mock.patch.object(baton, "write_bundle_commit", side_effect=lambda s, r, blobs, m: sent.update(blobs)), \
                     mock.patch.object(baton, "store_remote", return_value="origin"), \
                     mock.patch.object(baton, "net_env", return_value={}), \
-                    mock.patch.object(baton, "sgit"), mock.patch.object(baton, "say"):
+                    mock.patch.object(baton, "sgit") as sgit, mock.patch.object(baton, "say") as say:
                 baton.publish_policy(Path("."), {"name": "dana", "remote": "origin"}, key_only=True)
-            machines = json.loads(sent["policy.json"])["machines"]
-            self.assertEqual([v["age"] for v in machines.values()], want + [key])
+            if want:
+                machines = json.loads(sent["policy.json"])["machines"]
+                self.assertEqual([v["age"] for v in machines.values()], want)
+            else:
+                self.assertEqual(sent, {})
+                self.assertFalse([c for c in sgit.call_args_list if "push" in c[0]])
+                self.assertIn("age-key-retired-*.txt", say.call_args[0][0])
 
     def test_a_key_you_replaced_on_this_machine_isnt_published_as_another_machine(self):
         app = self.pushed_without_setup("dana", self.SID)
