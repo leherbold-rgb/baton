@@ -23,6 +23,22 @@
 - **A running `baton watch` obeys rule changes right away.** It read your settings once, when it started. A pause,
   a resume or a new limit now counts from its next check, and so does a pause from your other machine. A run that
   has already started isn't stopped.
+- **Setup tells you when another machine already uses your name in that repo.** Its key is kept, so a laptop that
+  only ever pushed isn't shut out. If it isn't yours, you now know to pick another name.
+- **`baton export --check` no longer calls a package broken because you can't read its conversation.** For a handoff
+  encrypted to someone else it now says that part can't be checked.
+- **The webhook no longer gets a password saved in the remote's address.** The repo address it sends is now cleaned the
+  same way as everywhere else.
+- **If you were shown a teammate's test command, `baton verify --yes` won't run a different one.** When they pushed
+  another since `baton pull` or `baton verify` showed you theirs, it shows the new one and stops. If you weren't shown
+  one yet, `--yes` still runs it. A command with a `..` path (`tests/../x.sh`, `pytest "../tests"`) now always needs a
+  person to read it first.
+- **`baton export --package` never overwrites files it didn't write, or that you changed since.** Pick an empty folder,
+  or an earlier package you haven't edited.
+- **A `baton init --private` confirmation no longer covers other ports on the same host**, which can be another server.
+  Ports 22, 80 and 443 still count as the plain address. If your git server uses another port, run it once more.
+- **On Windows, running setup twice no longer puts baton's statusline inside itself** (if it already did, run setup once
+  more), and `baton setup --continue local` says the background watcher needs WSL instead of trying to install it.
 - **On Windows, setup run with no input no longer stops with an error at its question.** Windows reports "no input"
   as a terminal, so baton asked and got no answer. It now carries on as it does on macOS and Linux.
 - The README now says a teammate has to be named for encryption, how to check before sending, when a wrong

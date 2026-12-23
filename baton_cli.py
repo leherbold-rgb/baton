@@ -1217,12 +1217,13 @@ def real_host(host):
 
 
 def private_key(url):
-    """One spelling per remote (scheme, user, credentials, .git and case ignored) for `baton init --private`."""
+    """One spelling per remote (scheme, user, credentials, .git, case and default ports ignored) for
+    `baton init --private`. Another port can be another server, so it needs its own yes."""
     u = scrub_url(url or "").strip().lower()
     u = re.sub(r"^[a-z][a-z0-9+.\-]*://", "", u)
     u = re.sub(r"^[^/@:]+@", "", u)
     u = re.sub(r"^([^/:]+):(?!\d+/)", r"\1/", u)      # scp-like host:org/repo
-    u = re.sub(r"^([^/:]+):\d+/", r"\1/", u)          # an explicit port
+    u = re.sub(r"^([^/:]+):(?:22|80|443)/", r"\1/", u)    # a default port, written out
     return re.sub(r"(\.git)?/*$", "", u)
 
 
@@ -2610,7 +2611,7 @@ def post_webhook(cfg, event, meta, brief, root, extra=None):
         body = {"content": text}
     else:
         body = {"event": event, "text": text, "from": meta["from"], "to": meta.get("to"),
-                "repo": remote_url(root, cfg["remote"]) if root else None, "branch": code.get("branch"),
+                "repo": scrub_url(remote_url(root, cfg["remote"])) if root else None, "branch": code.get("branch"),
                 "headline": headline, "pull": "baton pull --from %s" % meta["from"], "link": link, "join": join}
     try:
         req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST",
@@ -3575,7 +3576,9 @@ def rerun_command(checks):
         return None, "the recorded command was cut short"
     if not TEST_CMD_RX.search(cmd):
         return None, "the recorded command doesn't look like a test run"
-    return cmd, not SIMPLE_TEST_RX.match(cmd) or bool(SHELL_META_RX.search(cmd))
+    # tests/../deploy.sh isn't in tests/, and the shell drops quotes: "../x" is ../x
+    goes_up = ".." in re.split(r"[\s/\\=]", re.sub("[\"']", "", cmd))
+    return cmd, not SIMPLE_TEST_RX.match(cmd) or bool(SHELL_META_RX.search(cmd)) or goes_up
 
 
 def proof_consent(cmd, compound, who, mode):
@@ -3681,6 +3684,22 @@ def comment_proof_on_pr(root, cfg, sender, proof):
     return pr.get("html_url")
 
 
+def shown_commands(root, who=None, cmd=None):
+    """{teammate: the test command of theirs you were last shown in this repo}; with who and cmd, note a new one.
+    Once there is one, `baton verify --yes` won't run a different one."""
+    f = BATON_HOME / "state" / ("verify-shown-%s.json" % project_key(root))
+    try:
+        shown = json.loads(f.read_text(encoding="utf-8"))
+        shown = shown if isinstance(shown, dict) else {}
+    except (OSError, ValueError):
+        shown = {}
+    if who and shown.get(who) != cmd:
+        shown[who] = cmd
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(shown), encoding="utf-8")
+    return shown
+
+
 def offer_proof(root, cfg, who, meta, cwd, mode):
     """After a pickup: offer to re-run the sender's last test command here, and tell them the result."""
     cmd, why = rerun_command(meta.get("checks"))
@@ -3688,6 +3707,7 @@ def offer_proof(root, cfg, who, meta, cwd, mode):
         if mode == "yes":
             tick("verify", "nothing re-run: %s" % why, mark="!")
         return None
+    shown_commands(root, who, cmd)          # every way on from here prints it
     if not proof_consent(cmd, why, who, mode):
         tick("prove it", "baton verify  (re-runs `%s` here and tells %s the result; asks first)" % (cmd, who), mark="→")
         return None
@@ -3744,10 +3764,14 @@ def cmd_verify(args):
     if not cmd:
         say("baton ▸ nothing to re-run: %s." % why)
         return 0
-    if not args.yes and not (tty() and sys.stdout.isatty()):
+    changed = args.yes and shown_commands(root).get(who) not in (None, cmd)     # they pushed again after you read it
+    if changed:
+        say("baton ▸ %s has pushed again since: the command isn't the one you were shown." % who)
+    if changed or not args.yes and not (tty() and sys.stdout.isatty()):
+        shown_commands(root, who, cmd)
         say("baton ▸ %s's last test command:\n      %s\n  It's their command, so baton only runs it when you say so:"
             "  baton verify --yes" % (who, cmd))
-        return 0
+        return 1 if changed else 0
     proof = offer_proof(root, cfg, who, meta, session_dest(root, meta), "yes" if args.yes else "ask")
     return 0 if proof is None or proof["result"] == "passed" else 1
 
@@ -3771,9 +3795,30 @@ def brief_sections(brief):
     return {k: v.strip() for k, v in out.items() if v.strip()}
 
 
+PACKAGE_FILES = ("handoff.json", "brief.md", "conversation.md", "changes.patch", "transcript.jsonl")
+
+
+def untouched_package_files(d):
+    """What an earlier `export --package` wrote in d and nobody changed since: a newer package may replace it."""
+    try:
+        pkg = json.loads((d / "handoff.json").read_text(encoding="utf-8"))
+        if not str(pkg.get("format")).startswith("baton.handoff/"):
+            return set()
+        digests = pkg.get("digests")        # none before 0.12: then the list has to do
+        return {"handoff.json"} | {f for f in PACKAGE_FILES if f in pkg.get("files", []) and (d / f).is_file()
+                                   and (digests is None or digests.get(f) == file_digest(d / f))}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return set()
+
+
 def write_package(root, store, ref, meta, who, brief, out_dir):
     """baton handoff package v1 (see FORMAT.md): readable by any agent or tool, not only Claude Code."""
     out = Path(out_dir)
+    old = untouched_package_files(out)
+    there = [n for n in PACKAGE_FILES if os.path.lexists(str(out / n)) and n not in old]
+    if there:
+        die("%s already has %s, which baton didn't write there or you changed since. Pick an empty folder: "
+            "baton export --package <folder>" % (out, ", ".join(there)))
     out.mkdir(parents=True, exist_ok=True)
     code = meta.get("code") or {}
     files = ["handoff.json", "brief.md", "conversation.md"]
@@ -3894,7 +3939,10 @@ def check_package(pkg_dir, root=None, store=None):
                 out.append((f, False, "handoff commit %s has no %s, so this file wasn't sent by %s" % (
                     at, "code changes" if f == "changes.patch" else "conversation", sender)))
         elif f not in files:
-            if f not in ("brief.md", "conversation.md"):   # those two are already reported above
+            if f == "transcript.jsonl" and want[f] is None:     # export leaves out what it can't read itself
+                out.append((f, None, "not in this package, and it can't be compared here: the conversation is encrypted "
+                                     "to someone else"))
+            elif f not in ("brief.md", "conversation.md"):   # those two are already reported above
                 out.append((f, False, "missing: handoff commit %s has one, and it was left out of the list" % at))
         elif f not in ok:
             continue
@@ -5152,6 +5200,7 @@ def publish_policy(root, cfg, key_only=False, tries=3, changed=None, retry=False
                     del machines["legacy"]
             machines[key_machine()] = {"age": policy["age"], "label": nodename()[:40]}
         policy["machines"] = machines
+        stranger = "legacy" in machines
         commit = write_bundle_commit(store, root, {"policy.json": json.dumps(policy).encode()}, "baton policy")
         ref = "refs/baton/%s/policy" % cfg["name"]      # no "+" on the refspec: it would switch the lease off
         sgit(store, "push", "-q", "--no-verify", "--force-with-lease=%s:%s" % (ref, seen),
@@ -5159,6 +5208,9 @@ def publish_policy(root, cfg, key_only=False, tries=3, changed=None, retry=False
         sgit(store, "update-ref", "refs/baton-remote/%s/policy" % cfg["name"], commit)      # what a fetch would now find
         say("  ✓ your encryption key is on %s, so handoffs to you can be encrypted" % root.name if key_only else
             "  ✓ shared with your teammates on %s" % root.name)
+        if stranger:
+            say("  · a machine that never ran setup already uses the name %s here, and new teammates will encrypt to its key "
+                "too. Not yours? Then someone else has your name: pick another with  baton setup --name <name>" % cfg["name"])
         if policy["paused"] and not cfg.get("lend_paused"):
             say("  · teammate runs are still paused on %s, set earlier or on another machine (baton lend --resume)" % root.name)
     except BatonError as e:
@@ -5960,8 +6012,7 @@ CURRENT_RUN = []        # the night run's claude process, so a dying watcher can
 def cmd_watch(args):
     import signal
     if ON_WINDOWS:      # it runs Claude unattended in process groups and installs as a launchd/systemd service
-        die("`baton watch` (the background watcher that picks up and runs handoffs for you) needs macOS or Linux; "
-            "on Windows, run it inside WSL. Everything else works here: push, inbox, pull, view, try.")
+        die(WATCH_ON_WINDOWS)
     cfg = load_config()
     if args.install or args.uninstall:
         return watch_service(cfg, args)
@@ -6125,8 +6176,14 @@ def watch_path_env():
     return os.pathsep.join(out)
 
 
+WATCH_ON_WINDOWS = ("`baton watch` (the background watcher that picks up and runs handoffs for you) needs macOS or Linux; "
+                    "on Windows, run it inside WSL. Everything else works here: push, inbox, pull, view, try.")
+
+
 def watch_service(cfg, args):
     """Run `baton watch` in the background at login (macOS launchd / Linux systemd user unit)."""
+    if ON_WINDOWS:
+        die(WATCH_ON_WINDOWS)
     repos = [str(find_git_root(Path(r).expanduser()) or Path(r).expanduser()) for r in (args.repo or [os.getcwd()])]
     names = [slug(n) for n in (args.frm or ([cfg["partner"]] if cfg.get("partner") else []))]
     if not args.uninstall:
@@ -6236,7 +6293,7 @@ If the user gave a pickup link (a handoff PR, a github.com/.../tree/baton/<name>
 
 def is_ours(cmd):
     return str(SELF) in (cmd or "") or bool(
-        re.search(r"(^|/)baton['\"]?\s+(statusline|snapshot|push|hook)\b", cmd or ""))
+        re.search(r"(^|[/\\])baton(\.exe)?['\"]?\s+(statusline|snapshot|push|hook)\b", cmd or "", re.I))
 
 
 def install_claude(cfg):
@@ -6249,6 +6306,8 @@ def install_claude(cfg):
     sl = data.get("statusLine") or {}
     if sl.get("command") and not is_ours(sl["command"]):
         cfg["chain_statusline"] = sl["command"]
+    if is_ours(cfg.get("chain_statusline")):        # saved by an older baton on Windows: it would start itself
+        cfg["chain_statusline"] = None
     data["statusLine"] = {"type": "command", "command": "%s statusline" % exe, "padding": 0}
 
     hooks = data.setdefault("hooks", {})
@@ -6416,7 +6475,7 @@ def setup_continuation(cfg, args):
         say("")
         say("  When %s runs out of Claude usage, should your Claude keep their work going (on your plan, within" % partner)
         say("  limits you can change: half your 5-hour window, a quarter of your week, 3 runs a day)?")
-        say("    1) yes, on this computer (it has to be on)")
+        say("    1) yes, on this computer (it has to be on%s)" % ("; on Windows only inside WSL" if ON_WINDOWS else ""))
         say("    2) yes, in the cloud (your computer can be off; only %s's own handoff PRs can start it)" % partner)
         say("    3) not now")
         ans = input("  choose 1, 2 or 3 [3]: ").strip()
