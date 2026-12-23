@@ -633,7 +633,18 @@ def rmtree(path):
 
 
 def tty():
-    return sys.stdin is not None and sys.stdin.isatty()
+    """Somebody is there to answer. Windows calls NUL (no input at all) a terminal too, so ask the console itself."""
+    if sys.stdin is None or not sys.stdin.isatty():
+        return False
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        import msvcrt
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(sys.stdin.fileno()))
+        return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(ctypes.c_ulong())))
+    except (OSError, ValueError):      # no real file behind stdin
+        return True
 
 
 def confirm(question, default=True):

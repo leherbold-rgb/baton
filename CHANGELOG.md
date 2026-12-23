@@ -23,6 +23,8 @@
 - **A running `baton watch` obeys rule changes right away.** It read your settings once, when it started. A pause,
   a resume or a new limit now counts from its next check, and so does a pause from your other machine. A run that
   has already started isn't stopped.
+- **On Windows, setup run with no input no longer stops with an error at its question.** Windows reports "no input"
+  as a terminal, so baton asked and got no answer. It now carries on as it does on macOS and Linux.
 - The README now says a teammate has to be named for encryption, how to check before sending, when a wrong
   partner name is caught, and the terminal commands for `/handoff` and `/pickup`.
 - The README and reference now say plainly that handoffs between your own two machines are not encrypted by
