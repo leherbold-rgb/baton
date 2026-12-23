@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1544,7 +1545,7 @@ class SetupPublishesYourKey(unittest.TestCase):
         p = self.policy("dana")
         self.assertEqual((p["paused"], p["lend"]["cory"]["runs_per_day"], len(p["machines"])), (True, 1, 2))
 
-    def publish_while(self, app, others, **kw):
+    def publish_while(self, app, others, lend_paused_at=0, **kw):
         """app's machine publishes dana's policy; each of `others` publishes just before one of its pushes lands."""
         others, real, said = list(others), baton.write_bundle_commit, []
 
@@ -1552,7 +1553,7 @@ class SetupPublishesYourKey(unittest.TestCase):
             if others:
                 others.pop(0)()
             return real(*a, **k)
-        cfg = dict(baton.DEFAULTS, name="dana", partner="cory")
+        cfg = dict(baton.DEFAULTS, name="dana", partner="cory", lend_paused_at=lend_paused_at)
         with mock.patch.dict(os.environ, baton.try_env(app.parent), clear=True), \
                 mock.patch.object(baton, "BATON_HOME", app.parent / ".baton"), \
                 mock.patch.object(baton, "write_bundle_commit", side_effect=write), \
@@ -1586,13 +1587,182 @@ class SetupPublishesYourKey(unittest.TestCase):
 
     def test_a_failed_fetch_doesnt_drop_your_other_machines_key(self):
         first, second = self.clone("dana"), self.clone("dana-desk")
-        for app in (second, first):
+        for app in (first, second):
             self.baton(app, "setup", "--name", "dana", "--partner", "cory", "--continue", "off")
         for want in ("couldn't share it on app", "shared with your teammates on app"):
             with mock.patch.object(baton, "fetch_sessions", side_effect=baton.BatonError("offline")):
                 self.assertIn(want, self.publish_while(first, []))      # its copy is out of date, then up to date
             self.assertEqual(len(self.policy("dana")["machines"]), 2)
             self.baton(first, "inbox")                                  # fetches
+
+    def two_machines_first_one_paused(self):
+        dana, desk = self.clone("dana"), self.clone("dana-desk")
+        self.baton(dana, "setup", "--name", "dana", "--partner", "cory", "--continue", "off")
+        self.baton(dana, "lend", "cory", "--weekly", "10", "--runs-per-day", "1")
+        self.baton(dana, "lend", "--pause")
+        self.baton(desk, "setup", "--name", "dana", "--partner", "cory", "--continue", "off")
+        return dana, desk
+
+    def test_only_resume_lifts_a_pause_set_on_another_machine(self):
+        dana, desk = self.two_machines_first_one_paused()
+        out = self.baton(desk, "lend", "cory", "--runs-per-day", "2")
+        self.assertTrue(self.policy("dana")["paused"])
+        self.assertIn("baton lend --resume", out)
+        for args in (("lend", "eve", "--off"), ("lend", "--ceiling", "80"), ("cloud", "announce", "--for", "cory"),
+                     ("cloud", "unannounce"), ("setup", "--name", "dana", "--partner", "cory", "--continue", "cloud")):
+            self.baton(desk, *args)
+            self.assertTrue(self.policy("dana")["paused"], args)
+        self.assertNotIn("still paused", self.baton(desk, "lend", "--resume"))
+        self.assertFalse(self.policy("dana")["paused"])
+
+    def test_a_command_changes_only_its_own_rule_when_another_machine_set_the_others(self):
+        dana, desk = self.two_machines_first_one_paused()
+        self.baton(desk, "lend", "cory", "--runs-per-day", "2")
+        self.assertEqual(self.policy("dana")["lend"], {"cory": {"seven_day": 10, "runs_per_day": 2}})
+        self.baton(desk, "cloud", "announce", "--for", "cory")
+        self.baton(dana, "lend", "eve", "--off")
+        self.baton(dana, "lend", "--resume")
+        p = self.policy("dana")
+        self.assertEqual(p["lend"], {"cory": {"seven_day": 10, "runs_per_day": 2},
+                                     "eve": {"five_hour": 0, "seven_day": 0, "runs_per_day": 0}})
+        self.assertEqual((p["paused"], p["cloud_pr"], p["cloud_pr_from"], len(p["machines"])), (False, True, ["cory"], 2))
+        self.baton(dana, "cloud", "unannounce")
+        self.assertEqual((self.policy("dana")["cloud_pr"], self.policy("dana")["cloud_pr_from"]), (False, []))
+
+    def test_a_pause_that_lands_while_you_publish_survives(self):
+        first, second = self.clone("dana"), self.clone("dana-desk")
+        for app in (first, second):
+            self.baton(app, "setup", "--name", "dana", "--partner", "cory", "--continue", "off")
+        self.publish_while(first, [lambda: self.baton(second, "lend", "--pause")],
+                           changed={"lend": {"cory": {"runs_per_day": 2}}})
+        p = self.policy("dana")
+        self.assertEqual((p["paused"], p["lend"]), (True, {"cory": {"runs_per_day": 2}}))
+
+    def test_the_newest_pause_or_resume_counts_whichever_machine_it_came_from(self):
+        dana, desk = self.two_machines_first_one_paused()
+        self.baton(desk, "lend", "--resume")
+        self.baton(dana, "cloud", "announce", "--for", "cory")      # dana's own config still says paused
+        self.assertFalse(self.policy("dana")["paused"])
+        self.assertIn("NOT shared", self.baton(dana.parent, "lend", "--pause", home=dana.parent))
+        self.baton(dana, "lend", "eve", "--off")                    # the pause that couldn't be shared goes along now
+        self.assertTrue(self.policy("dana")["paused"])
+
+    def test_resuming_after_an_older_baton_paused(self):
+        dana = self.clone("dana")
+        self.baton(dana, "setup", "--name", "dana", "--partner", "cory", "--continue", "off")
+        old = {"name": "dana", "ts": 1, "paused": True, "lend": {}, "default": {}, "machine": "0123456789"}
+        w = self.d / "older"
+        self.git(self.d, "init", "-q", str(w))
+        (w / "policy.json").write_text(json.dumps(old))
+        self.git(w, "add", "-A")
+        self.git(w, "commit", "-qm", "x")
+        self.git(w, "push", "-qf", str(self.remote), "HEAD:refs/baton/dana/policy")
+        self.assertIn("PAUSED", self.baton(dana, "lend", "eve", "--off"))
+        self.assertTrue(self.policy("dana")["paused"])
+        self.assertNotIn("PAUSED", self.baton(dana, "lend", "--resume"))
+        self.assertFalse(self.policy("dana")["paused"])
+
+    def test_a_pause_that_lands_while_you_resume_wins(self):
+        dana, desk = self.two_machines_first_one_paused()
+        resumed_at = time.time()
+
+        def pause_again():
+            self.baton(desk, "lend", "--pause")
+        out = self.publish_while(dana, [pause_again], changed={"paused": False}, lend_paused_at=resumed_at)
+        self.assertTrue(self.policy("dana")["paused"])
+        self.assertIn("still paused", out)
+        self.baton(dana, "lend", "--resume")
+        self.assertFalse(self.policy("dana")["paused"])
+
+    def test_rules_from_a_machine_without_an_encryption_key_are_kept_too(self):
+        dana, desk = self.clone("dana"), self.clone("dana-desk")
+        self.baton(dana, "setup", "--name", "dana", "--partner", "cory", "--continue", "off")
+        off = {"five_hour": 0, "seven_day": 0, "runs_per_day": 0}
+        with mock.patch.object(baton, "my_age_key", return_value=None):
+            self.publish_while(desk, [], changed={"lend": {"cory": off}})
+        for args in (("eve", "--off"), ("--ceiling", "80"), ("sam", "--weekly", "5")):
+            self.baton(dana, "lend", *args)
+            self.assertEqual(self.policy("dana")["lend"].get("cory"), off, args)
+
+    @unittest.skipIf(os.name == "nt", "baton watch needs macOS or Linux")
+    def test_the_watcher_obeys_a_pause_set_on_another_machine(self):
+        cory, dana, desk = self.clone("cory"), self.clone("dana"), self.clone("dana-desk")
+        for app, who, partner in ((cory, "cory", "dana"), (dana, "dana", "cory"), (desk, "dana", "cory")):
+            self.baton(app, "setup", "--name", who, "--partner", partner, "--continue", "off")
+        self.work(cory)
+        self.baton(cory, "push", "--session", self.SID, "--wake", "--yes")
+        watch = ("watch", "--once", "--dry-run", "--repo", str(desk))
+        self.assertIn("would start your Claude", self.baton(desk, *watch))
+        self.baton(dana, "lend", "--pause")
+        out = self.baton(desk, *watch)
+        self.assertIn("paused", out)
+        self.assertNotIn("would start", out)
+        self.baton(dana, "lend", "--resume")
+        self.assertIn("would start your Claude", self.baton(desk, *watch))
+        self.baton(desk, "lend", "--pause")                         # and the other way round
+        self.assertNotIn("would start", self.baton(desk, *watch))
+        self.baton(dana, "lend", "--resume")
+        self.assertIn("would start your Claude", self.baton(desk, *watch))
+        self.assertNotIn("PAUSED", self.baton(desk, "lend"))
+        self.baton(dana, "lend", "--pause")
+        self.baton(desk, "inbox")                                   # fetches
+        self.assertIn("PAUSED", self.baton(desk, "lend"))
+
+    @unittest.skipIf(os.name == "nt", "baton watch needs macOS or Linux")
+    def test_a_running_watcher_notices_a_changed_limit_and_a_resume(self):
+        cory, dana = self.clone("cory"), self.clone("dana")
+        self.baton(cory, "setup", "--name", "cory", "--partner", "dana", "--continue", "off")
+        self.baton(dana, "setup", "--name", "dana", "--partner", "cory", "--continue", "off")
+        self.work(cory)
+        self.baton(cory, "push", "--session", self.SID, "--wake", "--yes")
+        self.baton(dana, "lend", "--pause")
+        env = dict(baton.try_env(dana.parent, encrypt=True), PATH=self.path, BATON_TEST_FAST="1", PYTHONUNBUFFERED="1")
+        log = self.d / "watch.log"
+        with open(str(log), "w") as f:
+            p = subprocess.Popen([sys.executable, str(HERE.parent / "baton"), "watch", "--dry-run", "--interval", "1",
+                                  "--repo", str(dana)], cwd=str(dana), env=env, stdout=f, stderr=f, stdin=subprocess.DEVNULL)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+
+        def saw(text):
+            end = time.time() + 30
+            while time.time() < end and text not in log.read_text(encoding="utf-8"):
+                time.sleep(0.2)
+            self.assertIn(text, log.read_text(encoding="utf-8"))
+        saw("paused runs for teammates")
+        self.baton(dana, "lend", "cory", "--runs-per-day", "0")
+        self.baton(dana, "lend", "--resume")
+        saw("already had 0 run(s) today")
+        self.baton(dana, "lend", "cory", "--runs-per-day", "3")
+        saw("would start your Claude")
+
+    def test_with_one_machine_everything_set_on_it_is_shared(self):
+        """Also what was saved outside the repo, and so not shared at the time."""
+        dana = self.clone("dana")
+        self.baton(dana, "setup", "--name", "dana", "--partner", "cory", "--continue", "off")
+        self.assertIn("NOT shared", self.baton(dana.parent, "lend", "cory", "--weekly", "5", home=dana.parent))
+        self.assertIn("NOT shared", self.baton(dana.parent, "lend", "--pause", home=dana.parent))
+        self.baton(dana, "lend", "eve", "--off")
+        p = self.policy("dana")
+        self.assertEqual((p["paused"], p["lend"]["cory"], sorted(p["lend"])), (True, {"seven_day": 5}, ["cory", "eve"]))
+        self.baton(dana, "lend", "--resume")
+        self.assertFalse(self.policy("dana")["paused"])
+
+    def test_damaged_published_rules_are_replaced_not_kept(self):
+        mine = {"lend": {}, "default": {"seven_day": 25}, "cloud_pr": False, "cloud_pr_from": []}
+        old = {"lend": {"cory": "x"}, "default": ["x"], "cloud_pr_from": "cory"}
+        got = baton.rules_to_publish(old, mine, {"lend": {"cory": {"seven_day": 5}}}, True)
+        self.assertEqual(got, dict(mine, lend={"cory": {"seven_day": 5}}))
+
+    def test_pause_and_resume_order(self):
+        for here, at_here, there, at_there, want in (
+                (False, None, True, None, True), (True, None, False, None, True), (False, None, False, None, False),
+                (False, 5, True, 9, True), (False, 9, True, 5, False), (True, 5, False, 9, False), (True, 9, False, 5, True),
+                (False, None, True, float("nan"), True), (False, 9, True, None, True)):
+            # no time: an older baton wrote it, so a pause counts
+            cfg = {"lend_paused": here, "lend_paused_at": at_here}
+            got = baton.pause_now(cfg, {"paused": there, "paused_at": at_there})[0]
+            self.assertEqual(got, want, (here, at_here, there, at_there))
 
     def pushed_without_setup(self, home, sid):
         """dana on a machine whose key only ever travelled with a handoff."""

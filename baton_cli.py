@@ -144,6 +144,7 @@ DEFAULTS = {
                          "Bash(kubectl apply:*)", "Bash(terraform apply:*)"],   # enforced in night runs
     "lend_unknown_charge": 5,      # % charged per capped window when a run reports no usage (conservative)
     "lend_paused": False,          # baton lend --pause: no teammate runs at all (local or cloud) until --resume
+    "lend_paused_at": 0,           # when you last paused or resumed here: the newest one counts across your machines
     "continue_policy": {           # what an unattended agent running on YOUR usage may do (night shift + cloud)
         "continue": ["run the tests and fix what fails", "fix lint and type errors",
                      "investigate and fix bugs that are part of the task", "write docs and comments"],
@@ -4193,7 +4194,7 @@ def cmd_cloud(args):
         delete_legacy_cloud_token(cfg)
         repos = policy_repos(cfg)
         for root in repos:
-            publish_policy(root, cfg)
+            publish_policy(root, cfg, changed={"cloud_pr_from": who})
         if not repos:
             die("run this inside the repo you share with your teammate.")
         say("baton ▸ your cloud agent now takes %s's 'please continue' handoffs. Nothing secret was shared: their"
@@ -4204,7 +4205,7 @@ def cmd_cloud(args):
         save_config(cfg)
         delete_legacy_cloud_token(cfg)
         for root in policy_repos(cfg):
-            publish_policy(root, cfg)
+            publish_policy(root, cfg, changed={"cloud_pr_from": []})
         say("baton ▸ your cloud agent no longer takes teammates' handoffs. To stop it fully, delete its GitHub trigger "
             "(or the routine) at claude.ai/code/routines.")
         return 0
@@ -5046,16 +5047,47 @@ def private_enough(root, cfg):
 POLICY_MOVED_RX = re.compile(r"stale info|cannot lock ref|failed to update ref|incorrect old value|already exists", re.I)
 
 
-def publish_policy(root, cfg, key_only=False, tries=3):
+def pause_now(cfg, pol):
+    """(paused, since): this machine's own setting or the published one, whichever was set last.
+    A published pause with no time (an older baton wrote it) counts until the next --resume."""
+    here, there = (t if finite(t) else 0 for t in (cfg.get("lend_paused_at"), pol.get("paused_at")))
+    ours, theirs = bool(cfg.get("lend_paused")), bool(pol.get("paused"))
+    if here == there or (theirs and not there):
+        return ours or theirs, max(here, there)
+    return (ours, here) if here > there else (theirs, there)
+
+
+def paused_on(root, cfg):
+    """Are teammate runs paused here, as far as this machine knows without asking the remote?"""
+    return pause_now(cfg, read_policy(store_for(root), cfg["name"]) or {})[0]
+
+
+def rules_to_publish(old, mine, changed, elsewhere):
+    """Your lending rules (all but the pause) as they should stand on the repo. old: what's there; mine: this
+    machine's config. elsewhere: another machine of yours publishes too, so what's there may be newer than this
+    machine's config: keep it, apart from what this command `changed`."""
+    if not elsewhere:
+        return dict(mine)
+    rules = {k: old[k] if isinstance(old.get(k), type(mine[k])) else mine[k] for k in mine}
+    if "cloud_pr_from" in changed:
+        rules.update((k, mine[k]) for k in ("cloud_pr", "cloud_pr_from"))
+    rules["lend"] = {w: e for w, e in rules["lend"].items() if isinstance(e, dict)}
+    for who, caps in (changed.get("lend") or {}).items():
+        rules["lend"][who] = dict(rules["lend"].get(who) or {}, **caps)
+    return rules
+
+
+def publish_policy(root, cfg, key_only=False, tries=3, changed=None, retry=False):
     """Put your lending rules on the repo, so teammates' baton respects them before waking your cloud agent.
-    Your encryption key travels with them. key_only: rules you already published (maybe from another machine) stay."""
+    Your encryption key travels with them. key_only: rules you already published (maybe from another machine) stay.
+    changed: the rules this command set, see rules_to_publish. Its "paused" always takes effect."""
     if not private_enough(root, cfg):
         say("  · not shared on %s (baton only writes to repos it can confirm are private)" % root.name)
         return
-    policy = {"name": cfg["name"], "ts": time.time(), "paused": bool(cfg.get("lend_paused")),
-              "lend": cfg.get("lend") or {}, "default": cfg.get("lend_default") or {},
-              "cloud_pr": bool(cfg.get("cloud_pr_from")), "cloud_pr_from": cfg.get("cloud_pr_from") or [],
-              "age": my_age_key(), "machine": key_machine()}
+    changed = changed or {}
+    mine = {"lend": cfg.get("lend") or {}, "default": cfg.get("lend_default") or {},
+            "cloud_pr": bool(cfg.get("cloud_pr_from")), "cloud_pr_from": cfg.get("cloud_pr_from") or []}
+    policy = dict(mine, name=cfg["name"], ts=time.time(), age=my_age_key(), machine=key_machine())
     try:
         store = store_for(root)
         try:    # keep the keys your other machines published; add or refresh this one's
@@ -5072,10 +5104,25 @@ def publish_policy(root, cfg, key_only=False, tries=3):
                 "with this machine's: baton lend <teammate>)")
         old = old or {}
         prev = old.get("machines")
-        if key_only:
-            policy.update((k, old[k]) for k in ("paused", "lend", "default", "cloud_pr", "cloud_pr_from") if k in old)
         machines = {m: v for m, v in (prev.items() if isinstance(prev, dict) else ())
                     if isinstance(v, dict) and m != key_machine()}
+        # Every machine that ever published here, with or without a key ("machines" lists only those with one)
+        listed = old.get("publishers") if isinstance(old.get("publishers"), list) else []
+        others = set(machines) | {m for m in listed + [old.get("machine")] if isinstance(m, str)}
+        if old and not old.get("machine"):
+            others.add("earlier")       # written by a baton that didn't say which machine it was on
+        others = sorted(others - {key_machine()})
+        policy["publishers"] = others[:20] + [key_machine()]
+        if key_only:
+            policy.update((k, old[k]) for k in mine if k in old)
+        else:
+            policy.update(rules_to_publish(old, mine, changed, bool(others)))
+        policy["paused"], policy["paused_at"] = pause_now({} if key_only and old else cfg, old)
+        # This command's pause or resume counts, as the latest one even if the other machine's clock runs ahead. Only a
+        # pause that landed while we were publishing (so on a retry) beats a resume.
+        if "paused" in changed and not (retry and policy["paused"]):
+            before = old.get("paused_at") if finite(old.get("paused_at")) else 0
+            policy.update(paused=changed["paused"], paused_at=max(policy["paused_at"], before + 0.001))
         if policy["age"]:
             # A machine that only ever pushed has its key in your latest handoff, which counts only while no machine
             # is listed here: list it too, or this one would hide it. Unless it's a key this machine has or had.
@@ -5098,11 +5145,14 @@ def publish_policy(root, cfg, key_only=False, tries=3):
         ref = "refs/baton/%s/policy" % cfg["name"]      # no "+" on the refspec: it would switch the lease off
         sgit(store, "push", "-q", "--no-verify", "--force-with-lease=%s:%s" % (ref, seen),
              store_remote(store, root, cfg), "%s:%s" % (commit, ref), timeout=NET_TIMEOUT, env=net_env(root))
+        sgit(store, "update-ref", "refs/baton-remote/%s/policy" % cfg["name"], commit)      # what a fetch would now find
         say("  ✓ your encryption key is on %s, so handoffs to you can be encrypted" % root.name if key_only else
             "  ✓ shared with your teammates on %s" % root.name)
+        if policy["paused"] and not cfg.get("lend_paused"):
+            say("  · teammate runs are still paused on %s, set earlier or on another machine (baton lend --resume)" % root.name)
     except BatonError as e:
         if tries > 1 and POLICY_MOVED_RX.search(str(e)):    # another machine of yours published meanwhile: add to that
-            return publish_policy(root, cfg, key_only, tries - 1)
+            return publish_policy(root, cfg, key_only, tries - 1, changed, True)
         say("  ! couldn't share %s on %s: %s" % ("your encryption key" if key_only else "it", root.name,
                                                  str(e).splitlines()[0]), err=True)
 
@@ -5390,31 +5440,32 @@ class UsageMeter:
 
 
 def cmd_lend(args):
-    cfg = load_config()
+    cfg, changed = load_config(), {}
     if args.who:
         who = slug(args.who)
-        entry = dict((cfg.get("lend") or {}).get(who) or {})
-        if args.off:
-            entry = {"five_hour": 0, "seven_day": 0, "runs_per_day": 0}
+        caps = {"five_hour": 0, "seven_day": 0, "runs_per_day": 0} if args.off else {}
         for key, val in (("five_hour", args.session), ("seven_day", args.weekly), ("runs_per_day", args.runs_per_day)):
             if val is not None:
-                entry[key] = val
-        cfg.setdefault("lend", {})[who] = entry
+                caps[key] = val
+        cfg.setdefault("lend", {})[who] = dict((cfg.get("lend") or {}).get(who) or {}, **caps)
+        changed["lend"] = {who: caps}
     if args.ceiling is not None:
         cfg["lend_ceiling"] = args.ceiling
     if args.pause or args.resume:
-        cfg["lend_paused"] = bool(args.pause)
+        cfg["lend_paused"] = changed["paused"] = bool(args.pause)
+        cfg["lend_paused_at"] = time.time()
     if args.who or args.ceiling is not None or args.pause or args.resume:
         save_config(cfg)
         repos = policy_repos(cfg)
         for root in repos:
-            publish_policy(root, cfg)
+            publish_policy(root, cfg, changed=changed)
         if not repos:
             say("  ! saved here only, NOT shared with teammates: run this inside your shared repo "
                 "(or start `baton watch` there first, so baton knows which repos to share it on).")
     ledger, usage = load_ledger(), latest_usage()
     say("baton ▸ how much of your Claude usage teammates' night runs may use (baton watch)")
-    if cfg.get("lend_paused"):
+    repos = policy_repos(cfg)
+    if any(paused_on(r, cfg) for r in repos) if repos else cfg.get("lend_paused"):
         say("  PAUSED    no teammate runs at all, local or cloud (baton lend --resume)")
     say("  ceiling   never run while your own usage is at %s%% or more" % cfg.get("lend_ceiling"))
     if usage:
@@ -5934,6 +5985,10 @@ def _watch_loop(args, cfg, roots, names, claude_bin):
     watch_names = names + ["%s-ask" % n for n in names]
     last_beacon, last_busy, deferred_msg = 0, None, {}
     while True:
+        try:
+            cfg = load_config()     # `baton lend` while we run: a pause, a resume or a new limit counts from now on
+        except BatonError:          # caught halfway through being saved: next time
+            pass
         busy = system_busy(cfg)
         busy_key = (busy or "").split(" (")[0]          # "CPU is busy (load 0.91)" -> "CPU is busy"
         if not args.dry_run and (time.time() - last_beacon > 600 or busy_key != last_busy):
@@ -5999,7 +6054,8 @@ def _watch_loop(args, cfg, roots, names, claude_bin):
                         wait(who, "meant for your cloud agent; running it here if that didn't happen in 10 minutes")
                         continue
                     say("baton ▸ %s's cloud wake never happened, so your machine takes it" % base)
-                why = lend_refusal(cfg, base) or system_busy(cfg)      # fresh checks right before running
+                mine = dict(cfg, lend_paused=paused_on(root, cfg))     # maybe paused or resumed on your other machine
+                why = lend_refusal(mine, base) or system_busy(cfg)      # fresh checks right before running
                 if why:
                     wait(who, why)
                     continue
@@ -6021,7 +6077,7 @@ def _watch_loop(args, cfg, roots, names, claude_bin):
                 if ask and not last and base in metas:
                     run_meta, run_who = metas[base][1], base      # no conversation yet: start from their latest
                 try:
-                    result = run_night_shift(root, cfg, run_who, run_meta, claude_bin, message=ask,
+                    result = run_night_shift(root, mine, run_who, run_meta, claude_bin, message=ask,
                                              resume=last if ask else None,
                                              ref=metas[run_who][0] if run_who in metas else None)
                 except BatonError as e:

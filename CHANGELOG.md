@@ -15,6 +15,14 @@
 - **Two of your machines publishing at the same moment no longer drop each other's key.** The last one used to
   replace what the other had just written. baton now replaces only the version it read; if that changed, it
   reads again and adds to it.
+- **A pause set on one machine is no longer lifted by another.** `baton lend <name>`, `baton cloud announce`,
+  `baton keys upgrade` and turning on "keep their work going" shared all of that machine's rules, so they could undo
+  a `baton lend --pause` and the limits you had set elsewhere. Now a command changes only its own setting, and the
+  newest `--pause` or `--resume` counts, whichever machine it came from. Update baton on all your machines: an older
+  one still shares everything it has.
+- **A running `baton watch` obeys rule changes right away.** It read your settings once, when it started. A pause,
+  a resume or a new limit now counts from its next check, and so does a pause from your other machine. A run that
+  has already started isn't stopped.
 - The README now says a teammate has to be named for encryption, how to check before sending, when a wrong
   partner name is caught, and the terminal commands for `/handoff` and `/pickup`.
 - The README and reference now say plainly that handoffs between your own two machines are not encrypted by
