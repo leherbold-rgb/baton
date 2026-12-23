@@ -6,8 +6,9 @@ your uncommitted code, on their machine, in Claude Code, Codex or Gemini CLI.**
 For people who code with an AI assistant and share a private Git repo with someone. When you have to
 leave mid-task, your teammate continues where you stopped instead of starting over.
 Everything travels through your own repo (there is no baton server), and a conversation you hand to a
-teammate is end-to-end encrypted when you both run setup inside that repo with
-[age](https://age-encryption.org) installed.
+teammate you've named (`--partner` at setup, or `--to`) is end-to-end encrypted when you've both run setup
+inside that repo with [age](https://age-encryption.org) installed. To check, `baton push --preview` says
+whether it will be, and sends nothing.
 
 **Try the whole handoff alone, in about a minute.** A pretend teammate, a throwaway folder, no setup,
 no network, nothing of yours read or changed:
@@ -58,8 +59,10 @@ Two things that trip people up:
 
 - **`<the other person's name>` is the name baton uses for them**, which their own setup prints
   ("set up as 'sam'"): their GitHub login if they have `gh`, otherwise the first word of their git
-  `user.name`. Got it wrong? baton won't send to a name nobody on the repo uses; it tells you who does,
-  and `baton init --partner <name>` fixes the default.
+  `user.name`. Got it wrong? With age installed, and once someone else is known on the repo (they've run
+  setup there or handed off), baton won't send to a name nobody there uses unless you confirm it. It
+  tells you who does, and `baton init --partner <name>` fixes the default. Before that it can't tell, so
+  check the name.
 - **Both of you run setup inside the shared repo before the first handoff.** With age installed, setup
   publishes your encryption key to that repo, whatever you answer to its question. Until your teammate's
   key is there, a handoff to them isn't encrypted; the preview and the receipt say so.
@@ -97,6 +100,7 @@ then `baton setup --partner <name>`.
 Claude writes a short brief (goal, decisions, what's half done, next steps) and hands over your
 conversation and uncommitted code. This also happens **on its own** when your 5-hour or weekly usage
 runs out. Before anything leaves your machine, baton shows exactly what's being sent.
+In a terminal, run `baton push --note "what's next"` instead: your note stands in for the brief.
 
 ## Receive work
 
@@ -106,7 +110,8 @@ runs out. Before anything leaves your machine, baton shows exactly what's being 
 
 You get your teammate's branch, their uncommitted changes and their conversation, ready for
 `claude --resume`, with paths fixed for your machine. Changed your mind? `baton undo` puts
-everything back. When you're done, `/handoff` sends it back to them.
+everything back. When you're done, `/handoff` sends it back to them. In a terminal, `/pickup` is
+`baton pull`.
 
 **Never used baton?** Your teammate's message has one line for you. It installs baton, clones the
 repo if you don't have it, and picks up their work:

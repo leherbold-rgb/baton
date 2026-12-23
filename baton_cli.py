@@ -5042,7 +5042,11 @@ def private_enough(root, cfg):
         return False
 
 
-def publish_policy(root, cfg, key_only=False):
+# git's words for "the ref isn't what you expected": from the lease check, or from a server that got two pushes at once
+POLICY_MOVED_RX = re.compile(r"stale info|cannot lock ref|failed to update ref|incorrect old value|already exists", re.I)
+
+
+def publish_policy(root, cfg, key_only=False, tries=3):
     """Put your lending rules on the repo, so teammates' baton respects them before waking your cloud agent.
     Your encryption key travels with them. key_only: rules you already published (maybe from another machine) stay."""
     if not private_enough(root, cfg):
@@ -5056,15 +5060,17 @@ def publish_policy(root, cfg, key_only=False):
         store = store_for(root)
         try:    # keep the keys your other machines published; add or refresh this one's
             metas = fetch_sessions(root, cfg)[1]
-            old = read_policy(store, cfg["name"])
-            if old is None and key_only and sgit(store, "for-each-ref", "refs/baton-remote/%s/policy" % cfg["name"]):
-                die("the lending rules you published there can't be read, so they were left alone (to replace them "
-                    "with this machine's: baton lend <teammate>)")
-            old = old or {}
         except BatonError:
             if key_only:
                 raise           # never replace rules we couldn't read
-            metas, old = {}, {}
+            metas = {}
+        # The version we build on, noted before reading it: the push below only replaces exactly this one.
+        seen = sgit(store, "for-each-ref", "--format=%(objectname)", "refs/baton-remote/%s/policy" % cfg["name"])
+        old = read_policy(store, cfg["name"])
+        if old is None and key_only and seen:
+            die("the lending rules you published there can't be read, so they were left alone (to replace them "
+                "with this machine's: baton lend <teammate>)")
+        old = old or {}
         prev = old.get("machines")
         if key_only:
             policy.update((k, old[k]) for k in ("paused", "lend", "default", "cloud_pr", "cloud_pr_from") if k in old)
@@ -5089,11 +5095,14 @@ def publish_policy(root, cfg, key_only=False):
             machines[key_machine()] = {"age": policy["age"], "label": nodename()[:40]}
         policy["machines"] = machines
         commit = write_bundle_commit(store, root, {"policy.json": json.dumps(policy).encode()}, "baton policy")
-        sgit(store, "push", "-q", "--no-verify", store_remote(store, root, cfg),
-             "+%s:refs/baton/%s/policy" % (commit, cfg["name"]), timeout=NET_TIMEOUT, env=net_env(root))
+        ref = "refs/baton/%s/policy" % cfg["name"]      # no "+" on the refspec: it would switch the lease off
+        sgit(store, "push", "-q", "--no-verify", "--force-with-lease=%s:%s" % (ref, seen),
+             store_remote(store, root, cfg), "%s:%s" % (commit, ref), timeout=NET_TIMEOUT, env=net_env(root))
         say("  ✓ your encryption key is on %s, so handoffs to you can be encrypted" % root.name if key_only else
             "  ✓ shared with your teammates on %s" % root.name)
     except BatonError as e:
+        if tries > 1 and POLICY_MOVED_RX.search(str(e)):    # another machine of yours published meanwhile: add to that
+            return publish_policy(root, cfg, key_only, tries - 1)
         say("  ! couldn't share %s on %s: %s" % ("your encryption key" if key_only else "it", root.name,
                                                  str(e).splitlines()[0]), err=True)
 

@@ -12,6 +12,11 @@
 - **A second machine no longer hides the first one's key.** If your first machine had only ever pushed, publishing
   a key from another one made teammates' baton stop sending, or encrypt to the new machine only. Both keys are
   now published, and teammates keep using the one they already trust.
+- **Two of your machines publishing at the same moment no longer drop each other's key.** The last one used to
+  replace what the other had just written. baton now replaces only the version it read; if that changed, it
+  reads again and adds to it.
+- The README now says a teammate has to be named for encryption, how to check before sending, when a wrong
+  partner name is caught, and the terminal commands for `/handoff` and `/pickup`.
 - The README and reference now say plainly that handoffs between your own two machines are not encrypted by
   default, and how to encrypt them.
 

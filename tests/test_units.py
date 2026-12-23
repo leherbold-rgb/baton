@@ -1544,6 +1544,56 @@ class SetupPublishesYourKey(unittest.TestCase):
         p = self.policy("dana")
         self.assertEqual((p["paused"], p["lend"]["cory"]["runs_per_day"], len(p["machines"])), (True, 1, 2))
 
+    def publish_while(self, app, others, **kw):
+        """app's machine publishes dana's policy; each of `others` publishes just before one of its pushes lands."""
+        others, real, said = list(others), baton.write_bundle_commit, []
+
+        def write(*a, **k):
+            if others:
+                others.pop(0)()
+            return real(*a, **k)
+        cfg = dict(baton.DEFAULTS, name="dana", partner="cory")
+        with mock.patch.dict(os.environ, baton.try_env(app.parent), clear=True), \
+                mock.patch.object(baton, "BATON_HOME", app.parent / ".baton"), \
+                mock.patch.object(baton, "write_bundle_commit", side_effect=write), \
+                mock.patch.object(baton, "say", side_effect=lambda m="", err=False: said.append(m)):
+            baton.publish_policy(app, cfg, **kw)
+        return "\n".join(said)
+
+    def test_two_machines_publishing_at_once_both_keep_their_key(self):
+        setup = ("setup", "--name", "dana", "--partner", "cory", "--continue", "off")
+        first, second, third = self.clone("dana"), self.clone("dana-desk"), self.clone("dana-mini")
+        # Nothing published yet, then an existing policy that changes, with the other machine's new rules
+        out = self.publish_while(first, [lambda: self.baton(second, *setup)], key_only=True)
+        self.assertIn("your encryption key is on app", out)
+        self.assertEqual(len(self.policy("dana")["machines"]), 2)
+
+        def third_joins_and_pauses():
+            self.baton(third, *setup)
+            self.baton(third, "lend", "--pause")
+        self.publish_while(first, [third_joins_and_pauses], key_only=True)
+        p = self.policy("dana")
+        self.assertEqual((len(p["machines"]), p["paused"]), (3, True))
+
+    def test_a_policy_that_keeps_changing_is_left_alone_and_you_are_told(self):
+        first, second = self.clone("dana"), self.clone("dana-desk")
+        self.baton(second, "setup", "--name", "dana", "--partner", "cory", "--continue", "off")
+        other = [lambda n=n: self.baton(second, "lend", "cory", "--runs-per-day", str(n)) for n in (1, 2, 3)]
+        out = self.publish_while(first, other)
+        self.assertIn("couldn't share it on app", out)
+        p = self.policy("dana")
+        self.assertEqual((len(p["machines"]), p["lend"]["cory"]["runs_per_day"]), (1, 3))
+
+    def test_a_failed_fetch_doesnt_drop_your_other_machines_key(self):
+        first, second = self.clone("dana"), self.clone("dana-desk")
+        for app in (second, first):
+            self.baton(app, "setup", "--name", "dana", "--partner", "cory", "--continue", "off")
+        for want in ("couldn't share it on app", "shared with your teammates on app"):
+            with mock.patch.object(baton, "fetch_sessions", side_effect=baton.BatonError("offline")):
+                self.assertIn(want, self.publish_while(first, []))      # its copy is out of date, then up to date
+            self.assertEqual(len(self.policy("dana")["machines"]), 2)
+            self.baton(first, "inbox")                                  # fetches
+
     def pushed_without_setup(self, home, sid):
         """dana on a machine whose key only ever travelled with a handoff."""
         app = self.clone(home)
@@ -1627,6 +1677,16 @@ class SetupPublishesYourKey(unittest.TestCase):
         key.rename(key.with_name("age-key-retired-20260101-000000.txt"))        # what `baton keys upgrade` does
         self.baton(app, "setup", "--name", "dana", "--partner", "cory")
         self.assertEqual(len(self.policy("dana")["machines"]), 1)
+
+    def test_a_key_replaced_on_another_machine_goes_once_that_machine_publishes(self):
+        """Until then nothing on the repo says it was replaced, and the latest handoff still names it."""
+        laptop, desk = self.pushed_without_setup("dana", self.SID), self.clone("dana-desk")
+        key = laptop.parent / ".baton" / "age-key.txt"
+        key.rename(key.with_name("age-key-retired-20260101-000000.txt"))
+        for app, legacy in ((desk, True), (laptop, False)):
+            self.baton(app, "setup", "--name", "dana", "--partner", "cory", "--continue", "off")
+            machines = self.policy("dana")["machines"]
+            self.assertEqual((len(machines), "legacy" in machines), (2, legacy))
 
     def test_one_person_two_machines_is_not_encrypted_by_default(self):
         """What the README and docs/REFERENCE.md say about your own two machines."""
