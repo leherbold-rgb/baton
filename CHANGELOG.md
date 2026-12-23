@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The README's `baton try` demo is re-recorded: its last step shows today's install command,
+  `pipx install baton-handover`, instead of a git URL.
+- Corrected the 0.10.0 note on the weekly format check: only Gemini CLI can fail it; Codex gets a warning.
+
 ## 0.12.1
 
 Handoff package checks now cover every file: a dropped file or an edited conversation is caught too.
@@ -186,8 +192,9 @@ Any AI, Claude optional: work moves between people and between tools.
 - **No AI needed.** Handoffs from tools that can't write a brief get an automatic one, written from
   the conversation and labelled as such (`--auto-brief` for Claude when you're out of usage).
   `baton view` opens any handoff as one readable page: brief, diff and conversation.
-- **Format drift is watched.** CI installs the newest Gemini CLI and Codex every Monday and checks
-  that they open the sessions baton writes (`tests/compat.sh`).
+- **Format drift is watched.** Every Monday CI installs the newest Gemini CLI and Codex and tries them on
+  sessions baton wrote (`tests/compat.sh`). It fails if Gemini CLI doesn't list the session. For Codex it
+  only prints a warning when the session doesn't seem to load, because Codex can't list sessions offline.
 - **Post-quantum encryption.** New baton keys are post-quantum (age's ML-KEM-768 + X25519 hybrid,
   `age1pq1…`) wherever age 1.3+ is installed, so handoffs recorded today stay private even against a
   future quantum computer. Older age falls back to classic keys, and keys made before 0.10 are kept.

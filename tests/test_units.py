@@ -1439,6 +1439,7 @@ class Try(unittest.TestCase):
             home.mkdir()
             tmp.mkdir()
             env = dict(os.environ, HOME=str(home), BATON_HOME=str(home / ".baton"), TMPDIR=str(tmp))
+            env.pop("UV", None)      # under `uv run`, the install line would say uv instead of pipx
             if path:
                 env["PATH"] = path
             if user:
@@ -1505,7 +1506,7 @@ class Try(unittest.TestCase):
             shutil.rmtree(bindir)
         headings = [line for line in out.splitlines() if line[:1].isdigit() and line[1:4] == "/5 "]
         self.assertEqual(len(headings), 5, out)
-        for line in headings + [line for line in out.splitlines() if line.startswith(("  1. ", "  2. ", "  3. "))]:
+        for line in headings + [line for line in out.splitlines() if line.startswith(("  0. ", "  1. ", "  2. ", "  3. "))]:
             self.assertIn(line, recorded, "baton try's output changed; re-record docs/demo (see this test's docstring)")
 
 
