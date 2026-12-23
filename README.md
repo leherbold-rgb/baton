@@ -60,9 +60,9 @@ Two things that trip people up:
 - **`<the other person's name>` is the name baton uses for them**, which their own setup prints
   ("set up as 'sam'"): their GitHub login if they have `gh`, otherwise the first word of their git
   `user.name`. Got it wrong? With age installed, and once someone else is known on the repo (they've run
-  setup there or handed off), baton won't send to a name nobody there uses unless you confirm it. It
-  tells you who does, and `baton init --partner <name>` fixes the default. Before that it can't tell, so
-  check the name.
+  setup there or handed off), baton won't send your conversation to a name nobody there uses unless you
+  confirm it. It tells you who does, and `baton init --partner <name>` fixes the default. Before that it
+  can't tell, so check the name.
 - **Both of you run setup inside the shared repo before the first handoff.** With age installed, setup
   publishes your encryption key to that repo, whatever you answer to its question. Until your teammate's
   key is there, a handoff to them isn't encrypted; the preview and the receipt say so.
