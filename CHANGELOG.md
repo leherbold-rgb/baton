@@ -9,6 +9,9 @@
 - **An automatic handoff no longer wakes a cloud agent you added with `baton cloud add --no-auto`.** If that teammate
   had also run `baton cloud announce`, baton still started their agent through your handoff PR. `baton push --wake`
   still wakes it.
+- **You're told when an automatic handoff is held back.** If encryption is required and your teammate has no key, their
+  key changed, or nobody on the repo uses that name, nothing was sent and only a log file said so. On macOS and Linux
+  a notification now says why. The conversation is still backed up locally.
 - **The pickup warning no longer misses a file you've changed too.** `baton pull --preview` and the heads-up
   before a pull skipped the first file in `git status` when it was modified or deleted but not staged. Your
   version was stashed either way; now you're told first.

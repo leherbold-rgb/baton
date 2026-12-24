@@ -485,8 +485,9 @@ changed files.
   Context re-arms after a compaction; plan limits fire once per reset window. The `PreCompact` hook
   does the same just before Claude Code compacts a conversation on its own, whatever `--threshold` and
   `--watch` say. Both follow `baton init --auto`: `push` hands off, `snapshot` only keeps a local
-  backup, `off` does nothing. It runs detached, never blocks the statusline, skips the push when
-  nothing changed, and every git call has a timeout.
+  backup, `off` does nothing. An automatic handoff runs in the background, never blocks the statusline,
+  skips the push when nothing changed, and every git call has a timeout. If it isn't sent because
+  encryption is required and your teammate has no key yet, macOS and Linux show a notification.
 
 ## Caveats
 

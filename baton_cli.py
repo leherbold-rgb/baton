@@ -2372,8 +2372,13 @@ def cmd_push(args, push=True):
             enc_keys, enc_info, enc_classic = plan_encryption(root, cfg, to)
             if not enc_keys and (cfg.get("encrypt") in ("required", "pq-only") or "CHANGED" in (enc_info or "")
                                  or "NEW machine" in (enc_info or "")):
+                if args.auto:
+                    notify("baton couldn't hand off", "Not sent, only saved locally: %s." % enc_info)
                 die("not sent: encryption is required and %s.\n  The conversation is backed up: %s" % (enc_info, local))
             if not enc_keys and not unknown_recipient_ok(enc_info, to, args):
+                if args.auto:
+                    notify("baton couldn't hand off", "Not sent, only saved locally: %s."
+                           % enc_info[enc_info.index(UNKNOWN_RECIPIENT):])
                 die("not sent: %s.\n  If %s really is a new teammate, they run `baton setup` in this repo first; then "
                     "your handoff is encrypted to them.\n  The conversation is backed up: %s" % (enc_info, to, local))
             meta["encrypted"] = ({"to": enc_info, "format": "age/v1", "pq": not enc_classic}

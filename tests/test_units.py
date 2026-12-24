@@ -2168,6 +2168,40 @@ class SetupPublishesYourKey(unittest.TestCase):
         return json.loads(self.git(self.d, "--git-dir=" + str(self.remote), "cat-file", "blob",
                                    "refs/baton/%s/session:meta.json" % who))
 
+    def test_an_automatic_handoff_that_isnt_sent_tells_you(self):
+        """Nobody is watching the terminal then, so a refusal has to be a notification."""
+        cory, dana = self.clone("cory"), self.clone("dana")
+        self.baton(cory, "setup", "--name", "cory", "--partner", "dana", "--continue", "off")
+        self.work(cory)
+        seen = ("import sys; sys.path.insert(0, %r); import baton_cli as b; "
+                "b.notify = lambda title, msg: print('NOTIFIED', title, '|', msg); sys.exit(b.main(sys.argv[1:]))"
+                % str(HERE.parent))
+        auto = ("push", "--auto", "--reason", "pre-compact", "--session", self.SID)
+
+        def push(*args, **env):
+            shutil.rmtree(str(cory.parent / ".baton" / "state"), ignore_errors=True)   # not "ran <2 min ago"
+            p = subprocess.run([sys.executable, "-c", seen] + list(args), cwd=str(cory), stdin=subprocess.DEVNULL,
+                               env=dict(baton.try_env(cory.parent), PATH=self.path, **env), capture_output=True,
+                               text=True, encoding="utf-8", timeout=120)
+            told = [line for line in p.stdout.splitlines() if line.startswith("NOTIFIED")]
+            return p.returncode, told, p.stdout + p.stderr
+
+        code, told, out = push(*auto, BATON_ENCRYPT="required")
+        self.assertNotEqual(code, 0, out)
+        self.assertEqual(len(told), 1, out)
+        self.assertIn("dana hasn't published", told[0])
+        self.assertIn("saved locally", told[0])
+        code, told, out = push("push", "--session", self.SID, "--yes", BATON_ENCRYPT="required")
+        self.assertNotEqual(code, 0, out)
+        self.assertEqual(told, [], out)                 # you're there: the error itself says so
+        self.baton(dana, "setup", "--name", "erin", "--partner", "cory", "--continue", "off")
+        code, told, out = push(*auto)                   # a partner name nobody uses, while erin does use baton
+        self.assertNotEqual(code, 0, out)
+        self.assertEqual(len(told), 1, out)
+        self.assertIn("Nobody called dana", told[0])
+        self.assertNotIn("refs/baton/cory/session",
+                         self.git(self.d, "--git-dir=" + str(self.remote), "for-each-ref", "--format=%(refname)"))
+
 
 class Try(unittest.TestCase):
     """`baton try`: the whole loop in a sandbox that never points at the user's own baton, git or AI setup."""
