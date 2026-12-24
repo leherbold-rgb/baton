@@ -2294,6 +2294,18 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.baton(cory, *self.WAKE, "--to", "dana-cloud")
         self.assertIn("go cory", self.gate(run))
 
+    def test_a_newer_handoff_from_someone_not_allowed_doesnt_block_an_allowed_one(self):
+        cory, dana, run = self.join("cory", "dana"), self.join("dana", "cory"), self.cloud_run("run")
+        eve = self.join("eve", "dana")
+        self.baton(dana, "cloud", "announce", "--for", "cory")
+        self.baton(eve, *self.WAKE)
+        self.assertIn("stop: dana hasn't allowed eve", self.gate(run))
+        self.baton(cory, *self.WAKE)
+        self.baton(eve, "ask", "dana", "me first")
+        out = self.gate(run)
+        self.assertIn("go cory", out)
+        self.assertNotIn("me first", out)
+
     def test_a_handoff_that_names_nobody_still_runs(self):
         sam, dana, run = self.join("sam"), self.join("dana", "sam"), self.cloud_run("run")
         self.baton(sam, *self.WAKE)
@@ -2374,6 +2386,14 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.assertIn("check the docs", args)
         self.assertNotIn("--resume", args)
         self.assertFalse(self.has_session(eve))
+        said.unlink()                                   # a second message, once the first run's worktree is gone
+        shutil.rmtree(str(eve.parent / ".baton" / "worktrees"))
+        self.baton(cory, "ask", "eve", "and the examples")
+        self.assertIn("handed back as eve-night", self.baton(eve, "watch", "--once", "--repo", str(eve)))
+        self.assertIn("and the examples", said.read_text(encoding="utf-8"))
+        self.assertFalse(self.has_session(eve))
+        log = max((eve.parent / ".baton" / "runs").glob("*.log"), key=lambda p: p.stat().st_mtime)
+        self.assertIn("cory-ask", log.read_text(encoding="utf-8"))
 
     def fake_claude(self):
         said, exe = self.d / "claude.args", self.bin / "claude"
@@ -2417,6 +2437,18 @@ class SetupPublishesYourKey(unittest.TestCase):
         dana = self.join("dana", "cory")
         self.baton(dana, "cloud", "announce", "--for", "cory")
         self.assertIn("NOT shared", self.baton(dana.parent, "cloud", "unannounce", home=dana.parent, ok=False))
+        self.assertTrue(self.policy("dana")["cloud_pr"])
+        self.baton(dana, "setup", "--continue", "off")          # saying no again, inside the repo, shares it
+        self.assertEqual((self.policy("dana")["cloud_pr"], self.policy("dana")["cloud_pr_from"]), (False, [baton.NOBODY]))
+
+    def test_a_typo_at_the_question_is_asked_again(self):
+        for answers, stops in ((["x", "yes", "2"], 0), (["33", "3"], 1), (["q", ""], 1)):
+            with self.subTest(answers=answers), mock.patch.object(baton, "tty", return_value=True), \
+                    mock.patch.object(baton, "say"), mock.patch.object(baton, "find_git_root", return_value=None), \
+                    mock.patch.object(baton, "stop_continuing") as stop, \
+                    mock.patch("builtins.input", side_effect=answers) as asked:
+                baton.setup_continuation({"partner": "dana"}, argparse.Namespace(continue_=None))
+                self.assertEqual((asked.call_count, stop.call_count), (len(answers), stops))
 
 
 class Try(unittest.TestCase):

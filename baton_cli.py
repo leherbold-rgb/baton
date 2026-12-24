@@ -4189,16 +4189,6 @@ def cmd_gate(args):
     if not cands:
         print("stop: no 'please continue' handoff waiting for %s" % owner)
         return 0
-    _, newest = max(cands)
-    who = base_name(newest)                  # an ask is a message for <who>'s latest handoff
-    if who in metas and not meant_for(metas[who][1], owner):
-        who = newest                         # ...unless that one is someone else's: then just the message and its code
-    message = None
-    if newest.endswith("-ask"):
-        try:
-            message = sgit(store, "cat-file", "blob", metas[newest][0] + ":HANDOFF.md")
-        except BatonError:
-            message = None
     pol = read_policy(store, owner)
     if pol is None and git_ok("--git-dir=%s" % store, "rev-parse", "-q", "--verify", "refs/baton-remote/%s/policy" % owner):
         print("stop: %s's rules on the repo can't be read" % owner)
@@ -4211,9 +4201,20 @@ def cmd_gate(args):
         print("stop: %s turned this off (baton cloud unannounce)" % owner)
         return 0
     allowed = pol.get("cloud_pr_from") or []
-    if allowed and base_name(who) not in allowed:
-        print("stop: %s hasn't allowed %s to start this agent" % (owner, base_name(who)))
+    ok = [c for c in cands if not allowed or base_name(c[1]) in allowed]
+    if not ok:
+        print("stop: %s hasn't allowed %s to start this agent" % (owner, base_name(max(cands)[1])))
         return 0
+    _, newest = max(ok)
+    who = base_name(newest)                  # an ask is a message for <who>'s latest handoff
+    if who in metas and not meant_for(metas[who][1], owner):
+        who = newest                         # ...unless that one is someone else's: then just the message and its code
+    message = None
+    if newest.endswith("-ask"):
+        try:
+            message = sgit(store, "cat-file", "blob", metas[newest][0] + ":HANDOFF.md")
+        except BatonError:
+            message = None
     caps = dict(pol.get("default") or {})
     caps.update((pol.get("lend") or {}).get(base_name(who)) or {})
     ref = "refs/heads/claude/baton/%s-cloud-runs" % owner
@@ -6193,6 +6194,8 @@ def _watch_loop(args, cfg, roots, names, claude_bin):
                 say("baton ▸ %s %s: starting your Claude on it" % (
                     base, "sent a message" if ask else "handed off and asked to keep going"))
                 last = (st.get("last_night") or {}).get(base)
+                if last and not Path(last["wt"]).exists():
+                    last = None                         # its worktree is gone: nothing to continue, so pull afresh
                 run_meta, run_who, pull_from = meta, who, None
                 if ask and not last and base in metas:
                     if meant_for(metas[base][1], cfg["name"]):
@@ -6263,7 +6266,7 @@ def stop_continuing(cfg):
     else:
         say("  ! a `baton watch` is still running on this computer (process %d) and can start your Claude: stop it with "
             "Ctrl-C in its window" % pid)
-    if cfg.get("cloud_pr_from") and not cloud_turned_off(cfg):
+    if cfg.get("cloud_pr_from"):        # also when already unannounced here: that may never have reached the repo
         try:
             cmd_cloud(argparse.Namespace(action="unannounce"))
         except BatonError as e:
@@ -6577,8 +6580,8 @@ def setup_continuation(cfg, args):
         say("    1) yes, on this computer (it has to be on%s)" % ("; on Windows only inside WSL" if ON_WINDOWS else ""))
         say("    2) yes, in the cloud (your computer can be off; only %s's own handoff PRs can start it)" % partner)
         say("    3) not now%s" % (" (this stops what you turned on before)" if on else ""))
-        ans = input("  choose 1, 2 or 3 [3]: ").strip()
-        choice = {"1": "local", "2": "cloud"}.get(ans, "off")
+        while not choice:       # a typo is no answer: "off" would stop what's running
+            choice = {"1": "local", "2": "cloud", "3": "off", "": "off"}.get(input("  choose 1, 2 or 3 [3]: ").strip())
         if choice == "off":
             stop_continuing(cfg)
     if not choice or choice == "off":
