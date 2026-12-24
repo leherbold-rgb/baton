@@ -1484,6 +1484,23 @@ class SafeDefaults(unittest.TestCase):
                     self.assertIn(name, str(e.exception))
                     self.assertEqual((Path(d) / name).read_text(encoding="utf-8"), "my work")
 
+    def test_export_over_an_earlier_package_leaves_nothing_of_it_behind(self):
+        meta = {"from": "leo", "code": {"head": "a" * 40, "wip": "b" * 40}, "session": {"id": "s1"}}
+        with mock.patch.object(baton, "briefing_markdown", return_value="talk"), \
+                mock.patch.object(baton, "git_ok", side_effect=lambda *a, **k: self.first), \
+                mock.patch.object(baton, "session_text", side_effect=lambda *a: "the talk\n" if self.first else None), \
+                mock.patch.object(baton, "git_bytes", return_value=b"their patch"), \
+                mock.patch.object(baton, "sgit", return_value="c" * 40), mock.patch.object(baton, "setup_hints", return_value=[]), \
+                mock.patch.object(baton, "load_config", return_value={"remote": "origin"}), \
+                mock.patch.object(baton, "remote_url", return_value=None), tempfile.TemporaryDirectory() as d:
+            for self.first in (True, False):        # then one with no code changes, whose conversation you can't read
+                (Path(d) / "notes.txt").write_text("mine", encoding="utf-8")
+                baton.write_package(Path(d), "store", "ref", meta, "leo", "hi", d)
+                there = {x.name for x in Path(d).iterdir()} - {"notes.txt"}
+                self.assertEqual(there, set(json.loads((Path(d) / "handoff.json").read_text(encoding="utf-8"))["files"]))
+                self.assertEqual("transcript.jsonl" in there, self.first)
+            self.assertEqual((Path(d) / "notes.txt").read_text(encoding="utf-8"), "mine")
+
     def test_setup_on_windows_repairs_a_statusline_that_already_chains_baton(self):
         with tempfile.TemporaryDirectory() as d:
             with mock.patch.object(baton, "CLAUDE_HOME", Path(d)), mock.patch.object(baton, "BATON_HOME", Path(d) / ".baton"), \
@@ -2635,6 +2652,123 @@ class SetupPublishesYourKey(unittest.TestCase):
                     mock.patch("builtins.input", side_effect=answers) as asked:
                 baton.setup_continuation({"partner": "dana"}, argparse.Namespace(continue_=None))
                 self.assertEqual((asked.call_count, stop.call_count), (len(answers), stops))
+
+    def everyone_sees(self):
+        """All that repo access alone can read: every commit message and file of every handoff on the remote."""
+        p = subprocess.run(["git", "--git-dir=" + str(self.remote), "log", "--all", "-p", "--text", "--format=%B"],
+                           check=True, capture_output=True)
+        return p.stdout.decode("utf-8", "replace")      # encrypted files are in there too, and aren't text
+
+    def sent(self, who, name="meta.json"):
+        text = self.git(self.d, "--git-dir=" + str(self.remote), "cat-file", "blob", "refs/baton/%s/session:%s" % (who, name))
+        return json.loads(text) if name.endswith(".json") else text
+
+    def test_an_encrypted_handoff_keeps_its_title_and_last_prompt_to_the_recipient(self):
+        cory, dana = self.join("cory", "dana"), self.join("dana", "cory")
+        self.work(cory)
+        f = next((cory.parent / ".claude" / "projects").glob("*/%s.jsonl" % self.SID))
+        with open(str(f), "a", encoding="utf-8") as s:
+            s.write(json.dumps({"type": "ai-title", "sessionId": self.SID, "aiTitle": "Buying Initech"}) + "\n")
+            s.write(json.dumps({"type": "last-prompt", "sessionId": self.SID, "lastPrompt": "keep Initech quiet"}) + "\n")
+        out = self.baton(cory, "push", "--session", self.SID, "--note", "first one", "--yes")
+        self.assertIn('"Buying Initech"', out)          # your own receipt still names it
+        self.assertNotIn("Initech", self.everyone_sees())
+        self.assertEqual(self.sent("cory")["session"]["id"], self.SID)
+        self.assertIn('"Buying Initech"', self.baton(dana, "pull", "--from", "cory"))
+
+    def codex_work(self, app, *said):
+        f = app.parent / ".codex" / "sessions" / "2026" / "01" / "01" / ("rollout-2026-01-01T00-00-00-%s.jsonl" % self.SID)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        turns = [{"role": "assistant" if i % 2 else "user", "text": t, "tools": [], "ts": None} for i, t in enumerate(said)]
+        f.write_text(baton.codex_session_text(turns, self.SID, str(app)), encoding="utf-8")
+
+    def test_an_automatic_brief_doesnt_copy_an_encrypted_conversation(self):
+        cory, dana = self.join("cory", "dana"), self.join("dana", "cory")
+        push = ("push", "--agent", "codex", "--yes")
+        self.codex_work(cory, "plan the Initech deal", "Initech is drafted")
+        out = self.baton(cory, *push)
+        self.assertIn("Automatic brief", self.sent("cory", "HANDOFF.md"))
+        self.assertNotIn("Initech", self.everyone_sees())
+        self.assertIn('--note "..."', out)              # how to tell someone who can't open the conversation
+        self.codex_work(cory, "plan the Initech deal", "Initech is drafted", "now the Initech price", "Initech: done")
+        self.baton(cory, *push)
+        self.assertNotIn("Initech", self.everyone_sees())
+        out = self.baton(dana, "pull", "--from", "cory")
+        self.assertIn('"plan the Initech deal"', out)
+        self.assertIn("now the Initech price", next((dana.parent / ".claude" / "projects").glob("*/*.jsonl")).read_text(
+            encoding="utf-8"))
+
+    def test_an_automatic_brief_sent_before_encryption_isnt_copied_into_an_encrypted_handoff(self):
+        cory, _dana = self.join("cory", "dana"), self.join("dana", "cory")
+        self.codex_work(cory, "plan the Initech deal", "Initech is drafted")
+        self.baton(cory, "push", "--agent", "codex", "--yes", BATON_ENCRYPT="off")
+        self.assertIn("Initech", self.sent("cory", "HANDOFF.md"))       # not encrypted: it says all it can
+        self.assertIn("Initech", self.sent("cory")["session"]["title"])
+        self.baton(cory, "push", "--agent", "codex", "--yes")
+        self.assertIn("Automatic brief", self.sent("cory", "HANDOFF.md"))
+        self.assertNotIn("Initech", self.sent("cory", "HANDOFF.md") + json.dumps(self.sent("cory")))
+
+    def test_the_preview_shows_the_test_command_everyone_can_read(self):
+        cory, _dana = self.join("cory", "dana"), self.join("dana", "cory")
+        s = cory.parent / ".claude" / "projects" / baton.encode_project(str(cory)) / (self.SID + ".jsonl")
+        s.parent.mkdir(parents=True)
+        s.write_text(baton.try_claude_rows([("user", "test it", None), ("assistant", "ok", ("pytest -q -k initech", "1 passed"))],
+                                           str(cory), self.SID), encoding="utf-8")
+        out = self.baton(cory, "push", "--session", self.SID, "--note", "x", "--preview")
+        line = next((x for x in out.splitlines() if "pytest -q -k initech" in x), "")
+        self.assertIn("readable by anyone who can read the repo", line)
+
+    def relay_to_dana(self):
+        """cory's relay is at dana's step, eve is next, and dana (whose partner is cory) has picked it up."""
+        cory, dana, eve = self.join("cory", "dana"), self.join("dana", "cory"), self.join("eve", "cory")
+        self.baton(cory, "push", "--no-session", "--yes", "--note", "go", "--relay", "human:dana:write it",
+                   "--relay", "human:eve:review it")
+        self.baton(dana, "pull", "--from", "cory")
+        return cory, dana, eve
+
+    def test_to_someone_else_doesnt_take_your_relay_step(self):
+        _cory, dana, _eve = self.relay_to_dana()
+        plain = ("push", "--no-session", "--yes", "--note")
+        out = self.baton(dana, *plain, "a question", "--to", "cory")
+        self.assertEqual((self.sent("dana")["to"], self.sent("dana")["relay"]), ("cory", None))
+        self.assertIn("relay step", out)                # still yours to do, and it says so
+        for who in ("cory", "eve"):
+            self.baton(dana, "ask", who, "are you there?")
+            self.assertEqual((self.sent("dana-ask")["to"], self.sent("dana-ask")["relay"]), (who, None))
+        out = self.baton(dana, *plain, "written")
+        self.assertEqual(self.sent("dana")["to"], "eve")
+        self.assertEqual([s["status"] for s in self.sent("dana")["relay"]], ["done", "active"])
+        self.assertIn("goes to eve", out)               # not to your partner, and it says why
+        self.baton(dana, *plain, "another thing")
+        self.assertEqual((self.sent("dana")["to"], self.sent("dana")["relay"]), ("cory", None))
+
+    def test_naming_the_next_person_completes_your_relay_step(self):
+        _cory, dana, _eve = self.relay_to_dana()
+        self.baton(dana, "push", "--no-session", "--yes", "--note", "written", "--to", "eve")
+        self.assertEqual([s["status"] for s in self.sent("dana")["relay"]], ["done", "active"])
+
+    def test_a_relay_step_is_used_up_only_by_a_handoff_that_went_out(self):
+        _cory, dana, _eve = self.relay_to_dana()
+        push = ("push", "--no-session", "--note", "written")
+        self.assertIn("send to eve", self.baton(dana, *push, "--preview"))
+        self.baton(dana, "snapshot", "--no-session", "--note", "a copy")
+        hook = self.remote / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        self.baton(dana, *push, "--yes", ok=False)      # the remote refuses it
+        hook.unlink()
+        self.baton(dana, *push, "--yes")
+        self.assertEqual(self.sent("dana")["to"], "eve")
+
+    @unittest.skipIf(os.name == "nt", "baton watch needs macOS or Linux")
+    def test_a_watcher_passes_an_agents_relay_step_on(self):
+        cory, dana, _eve = self.join("cory", "dana"), self.join("dana", "cory"), self.join("eve", "cory")
+        self.fake_claude()
+        self.baton(cory, "push", "--no-session", "--yes", "--note", "go", "--relay", "agent:dana:write it",
+                   "--relay", "human:eve:review it")
+        self.assertIn("handed back as dana-night", self.baton(dana, "watch", "--once", "--repo", str(dana)))
+        self.assertEqual((self.sent("dana-night")["to"], [s["status"] for s in self.sent("dana-night")["relay"]]),
+                         ("eve", ["done", "active"]))
 
 
 class Try(unittest.TestCase):

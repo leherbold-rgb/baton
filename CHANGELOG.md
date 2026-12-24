@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **An encrypted handoff no longer shows its title or your last prompt to everyone with repo access.** They were
+  readable next to the encrypted conversation (the title in the commit message too). Your teammate's `baton pull`
+  reads the title from the conversation. Before that, and in a baton older than this one, it says "untitled";
+  `baton log` shows the brief's first line. Handoffs already sent stay as they were.
+- **An automatic brief no longer repeats an encrypted conversation.** Handing off from Codex or Gemini CLI without a
+  brief (or with `--auto-brief`) copied your requests and the last reply into a brief anyone with repo access can read.
+  Next to an encrypted conversation it now leaves them out, and the receipt says so. A teammate's cloud agent can't
+  open the conversation, so add a `--note` for it. Without encryption nothing changes.
+- **The preview now shows the last test command too**, because it isn't encrypted: your teammate's baton offers to
+  re-run it. The reference now lists what is encrypted and what anyone with repo access can read.
+- **`--to` and `baton ask` no longer use up your relay step.** After you picked one up, your next push in that repo went
+  to the relay's next person even if you named someone else, and so did `baton ask`. Now naming someone else leaves the
+  step open. A push that names nobody still finishes the step, and the preview and receipt now say who it goes to and why.
+- **A relay step is done only once its handoff has gone out.** A preview, a "no" at "Send it?" or a push that failed used
+  to end it, so the real push went to your default partner.
+- **`baton export --package` into an earlier package's folder leaves nothing of the old one behind.** The earlier
+  conversation or patch stayed there when the new handoff had none.
 - **A handoff for someone else no longer starts your Claude.** With three people on a repo, `baton ask eli` could also
   start Sam's, if Sam's `baton watch` or cloud agent takes work from the same person. Both now skip handoffs addressed
   to someone else; one that names nobody still runs. They go by the name in your baton, so your teammate's `--partner`

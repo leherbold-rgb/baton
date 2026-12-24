@@ -2243,6 +2243,7 @@ def cmd_push(args, push=True):
         except BatonError:
             pass
 
+    quoted = brief if brief and AUTO_BRIEF_RX.search(brief) and not (args.brief or args.note) else None
     if not brief and transcript and (SESSION_AGENT[0] != "claude" or getattr(args, "auto_brief", False)):
         try:
             brief = auto_brief(read_turns(FORMAT_OF[SESSION_AGENT[0]], read_session_raw(transcript)), None, SESSION_AGENT[0])
@@ -2250,6 +2251,7 @@ def cmd_push(args, push=True):
             brief = None
         if brief and cfg["redact"]:
             brief = redact(brief, cfg)[0]
+        quoted = brief          # the conversation's own words: they can't go next to an encrypted conversation
 
     del CONTINUE_FLAG[:]
     # Only "my AI is out of usage" means "please keep going": not context-full or pre-compact handoffs,
@@ -2257,21 +2259,27 @@ def cmd_push(args, push=True):
     usage_out = args.auto and re.match(r"^(five-hour|seven-day)", reason or "")
     if getattr(args, "wake", False) or (usage_out and cfg.get("auto_continue", True)):
         CONTINUE_FLAG.append(True)
-    relay = relay_id = relay_owner = None
+    relay = relay_id = relay_owner = relay_said = None
+    relay_done = False
     if getattr(args, "relay", None):
         relay = parse_relay(args.relay)
         relay_id, relay_owner = "%s-%s" % (base_name(cfg["name"]), snap_stamp()), base_name(cfg["name"])
         to = relay[0]["who"]
-    elif root and not args.auto:
+    elif root and not args.auto and not cfg["name"].endswith("-ask"):       # `baton ask` is a message, not your step
         try:
             carry = json.loads(relay_carry_file(root).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             carry = None
         active = next((x for x in (carry or {}).get("steps") or [] if x.get("status") == "active"), None)
         if active and active.get("who") == base_name(cfg["name"]):
-            relay, to, _agent = advance_relay(carry["steps"], carry.get("owner"))
-            relay_id, relay_owner = carry.get("id"), carry.get("owner")
-            relay_carry_file(root).unlink()
+            steps, then, _agent = advance_relay(carry["steps"], carry.get("owner"))
+            # A run by your watcher always names who asked for it, so there the relay decides.
+            if not args.to or base_name(slug(args.to)) == base_name(then) or os.environ.get("BATON_NIGHT"):
+                relay, to, relay_done = steps, then, True
+                relay_id, relay_owner = carry.get("id"), carry.get("owner")
+                relay_said = "this finishes your relay step, so it goes to %s" % then
+            else:
+                relay_said = "your relay step is still open. When it's done: baton push --to %s" % then
     if relay:
         nxt = next((x for x in relay if x.get("status") == "active"), None)
         if nxt and nxt["kind"] == "agent" and not CONTINUE_FLAG:
@@ -2387,8 +2395,20 @@ def cmd_push(args, push=True):
                                  if enc_keys else None)
             meta_bytes = (json.dumps(meta, indent=2) + "\n").encode("utf-8")
             (local / "meta.json").write_bytes(meta_bytes)
+        title, full_brief = (meta["session"] or {}).get("title"), brief
+        if enc_keys:            # what's said in the conversation goes only inside it; your local backup has it all
+            title = None
+            shared = dict(meta, session=dict(meta["session"], title=None, last_prompt=None))
+            if quoted:
+                brief = brief.replace(quoted, AUTO_BRIEF_ENCRYPTED)
+                if "unmentioned" in (meta.get("checks") or {}):
+                    shared["checks"] = dict(meta["checks"], unmentioned=handoff_checks(brief, code["changed"], None)["unmentioned"])
+            meta_bytes = (json.dumps(shared, indent=2) + "\n").encode("utf-8")
         if push and root:
-            pf = preflight_lines(cfg, code, red_stats, nbytes, transcript, brief, enc_keys, enc_info, to, enc_classic)
+            pf = preflight_lines(cfg, code, red_stats, nbytes, transcript, brief, enc_keys, enc_info, to, enc_classic,
+                                 (meta.get("checks") or {}).get("test"))
+            if relay_said:
+                pf.append("  relay         " + relay_said + (" (for someone else: --to <name>)" if relay_done else ""))
             (local / "preflight.txt").write_text("\n".join(pf) + "\n", encoding="utf-8")
             if getattr(args, "preview", False):
                 say("baton ▸ preview: this is what `baton push` would send%s (nothing sent)" % (" to " + to if to else ""))
@@ -2404,7 +2424,7 @@ def cmd_push(args, push=True):
         if push and root:
             try:
                 check_visibility(root, cfg)
-                msg = "baton: %s -> %s | %s | %s" % (cfg["name"], to or "?", (meta["session"] or {}).get("title") or sid, reason)
+                msg = "baton: %s -> %s | %s | %s" % (cfg["name"], to or "?", title or sid, reason)
                 store = store_for(root)
                 parent, length, prev_bytes = chain_parent(store, sid)
                 blobs = {"meta.json": meta_bytes}
@@ -2436,6 +2456,11 @@ def cmd_push(args, push=True):
                 if args.auto:
                     notify("baton couldn't hand off", "Push failed; conversation saved locally. Run `baton doctor`.")
                 die("%s\n  The conversation itself is backed up: %s" % (e, local))
+            if relay_done:
+                try:
+                    relay_carry_file(root).unlink()         # only now: a step is done once its handoff went out
+                except FileNotFoundError:
+                    pass
         st = load_state(sid)
         st.update({"last_backup": time.time(), "to": to, "last_reason": reason, "last_error": None, "error": None,
                    "held_by": None})
@@ -2458,6 +2483,11 @@ def cmd_push(args, push=True):
         tick("encrypted", "only %s can read the conversation (%s)" % (" and ".join(enc_info), enc_strength(
                  enc_info, enc_classic, base_name(cfg["name"]))) if enc_keys else
              "NO - %s. Anyone who can read the repo can read this conversation." % enc_info, mark="✓" if enc_keys else "!")
+    if pushed and enc_keys and quoted:
+        tick("brief", "automatic, without what was said: that's only in the encrypted conversation. For someone who "
+             "can't open it (a cloud agent), add --note \"...\"", mark="·")
+    if pushed and relay_said:
+        tick("relay", relay_said, mark="→")
     if redactions:
         tick("redacted", ", ".join("%s ×%d" % (k, v) for k, v in sorted(red_stats.items(), key=lambda kv: -kv[1])))
     if code:
@@ -2502,7 +2532,7 @@ def cmd_push(args, push=True):
                     tick("woke", "didn't wake %s's cloud agent: %s" % (name, why_not), mark="!")
                     continue
                 try:
-                    url = fire_routine(cfg, name, wake_text(cfg, meta, brief, root, reason, getattr(args, "wake_note", None)))
+                    url = fire_routine(cfg, name, wake_text(cfg, meta, full_brief, root, reason, getattr(args, "wake_note", None)))
                     count_cloud_wake(name)
                     mark_cloud_fired(root, cfg, meta["created_ts"])
                     tick("woke", "%s's cloud agent%s" % (name, ": " + url if url else ""))
@@ -2526,7 +2556,7 @@ def first_handoff_to(root, to):
     return not refs.strip() and base_name(to) not in load_known_keys()
 
 
-def preflight_lines(cfg, code, stats, nbytes, transcript, brief, enc_keys, enc_info, to, enc_classic=()):
+def preflight_lines(cfg, code, stats, nbytes, transcript, brief, enc_keys, enc_info, to, enc_classic=(), test=None):
     """Exactly what's about to leave this machine."""
     out = []
     if code:
@@ -2545,6 +2575,8 @@ def preflight_lines(cfg, code, stats, nbytes, transcript, brief, enc_keys, enc_i
     if brief:
         first = next((l.strip("#*- ").strip() for l in brief.splitlines() if l.strip("#*- ").strip()), "")
         out.append("  brief         %s (readable by anyone who can read the repo)" % first[:80])
+    if test:
+        out.append("  last test     %s (readable by anyone who can read the repo)" % " ".join(test["cmd"].split()))
     return out
 
 
@@ -3205,10 +3237,14 @@ def cmd_pull(args):
         return hand_to_other_agent(root, store, ref, meta, who, brief, notes + hints, target,
                                    launch=not getattr(args, "no_launch", False))
     sid = dest_cwd = None
-    if meta.get("session") and meta.get("encrypted") and session_text(store, ref) is None:
-        notes.append("the conversation is encrypted for %s, not you: you got the code and brief only"
-                     % " and ".join(meta["encrypted"].get("to") or ["someone else"]))
-        meta = dict(meta, session=None)
+    if meta.get("session") and meta.get("encrypted"):
+        talk = session_text(store, ref)
+        if talk is None:
+            notes.append("the conversation is encrypted for %s, not you: you got the code and brief only"
+                         % " and ".join(meta["encrypted"].get("to") or ["someone else"]))
+            meta = dict(meta, session=None)
+        elif not meta["session"].get("title"):      # it travels only inside the conversation
+            meta["session"]["title"] = clean(conversation_title(session_format(meta), talk))
     if meta.get("session"):
         sid = meta["session"]["id"]
         dest_cwd = session_dest(root, meta)
@@ -3846,6 +3882,8 @@ def write_package(root, store, ref, meta, who, brief, out_dir):
         write_lf(out / "transcript.jsonl", convo)
         transcript = {"format": session_format(meta), "file": "transcript.jsonl", "session_id": meta["session"]["id"]}
         files.append("transcript.jsonl")
+    for f in old - set(files):          # an earlier package's conversation or patch isn't part of this one
+        (out / f).unlink()
     pkg = {"format": "baton.handoff/v1", "from": meta.get("from"), "to": meta.get("to"),
            "created_at": meta.get("created_at"), "agent": meta.get("agent") or "claude-code",
            "repo": scrub_url(remote_url(root, load_config()["remote"]) or ""),
@@ -7878,6 +7916,22 @@ def agent_session_info(agent, path):
     return info
 
 
+def conversation_title(fmt, raw):
+    """A handed-over conversation's title, found the way agent_session_info finds it in your own session files."""
+    title = None
+    if fmt == "gemini-chat-jsonl":
+        title = gemini_parse(raw)[0].get("summary")
+    elif fmt != "codex-rollout-jsonl":
+        rows = list(_jsonl_rows(raw))
+        found = [r["aiTitle"] for r in rows if r.get("type") == "ai-title" and r.get("aiTitle")][-1:] or \
+                [r["summary"] for r in rows if r.get("type") == "summary" and r.get("summary")][:1]
+        return found[0][:200] if found and isinstance(found[0], str) else None
+    if not title:
+        said = next((t["text"].strip() for t in read_turns(fmt, raw) if t["role"] == "user"), "")
+        title = said.splitlines()[0][:80] if said else None
+    return title[:200] if isinstance(title, str) else None
+
+
 def detect_agent():
     """Which tool is running baton, from the environment each one sets."""
     if os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CLAUDECODE"):
@@ -7889,6 +7943,15 @@ def detect_agent():
     if os.environ.get("CURSOR_AGENT") or os.environ.get("CURSOR_TRACE_ID"):
         return "cursor"
     return None
+
+
+AUTO_BRIEF_RX = re.compile(r"(?m)^_Automatic brief: baton wrote this from the conversation")
+AUTO_BRIEF_ENCRYPTED = """_Automatic brief: baton wrote this without an AI. Anyone who can read the repo can read a brief, so what was said is only in the conversation._
+
+## Next steps
+
+Not written down. Read the end of the conversation, then continue from the latest request.
+"""
 
 
 def auto_brief(turns, code=None, agent=None):

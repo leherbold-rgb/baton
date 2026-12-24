@@ -175,7 +175,8 @@ pull-request label**. No API token is created, shared or stored.
   delete the trigger or run `baton cloud unannounce` (this also stops runs started with a token, below).
   To stop sharing, you close the PR.
 
-The run starts from your PR's head commit, gets your brief and the end of your conversation, works
+The run starts from your PR's head commit, gets your brief (and the end of your conversation if that isn't
+encrypted: a cloud agent can't open one that is), works
 within their policy, and pushes the result to `claude/baton/<them>-cloud`. Then
 `baton pull --from <them>-cloud`.
 
@@ -211,6 +212,11 @@ The handoff goes to the first step. Agent steps run on the person's night shift 
 with the step's task in their prompt. When a step hands back, baton forwards it to the next step,
 and human steps show up in that person's inbox as "your step". When the last step is done, it comes
 back to you.
+
+After you pick up a step that's yours, your next `baton push` or `/handoff` in that repo finishes it and goes to the
+next person, not to your partner; the preview and the receipt say so. To send someone else something first, name them:
+`--to <name>` leaves your step open, and so does `baton ask`. A step is done once its handoff has gone out: a preview,
+a "no" at "Send it?" or a push that failed leaves it open.
 
 ## Why is this line here? (the record of agent work)
 
@@ -271,7 +277,7 @@ instead of installing Claude hooks, and pickups open in your tool by default.
 
 **No AI needed.** A handoff from a tool that can't write a brief gets an **automatic brief** written
 from the conversation itself (labelled as such); `baton push --auto-brief` does the same for Claude
-when you're out of usage. **`baton view`** turns any handoff into one readable page (the brief, the
+when you're out of usage. If the conversation is encrypted, that brief leaves out what was said. **`baton view`** turns any handoff into one readable page (the brief, the
 diff and the whole conversation) for a reviewer, a manager or a cofounder who doesn't use an AI.
 
 **Formats change.** Codex and Gemini CLI store sessions in internal formats that change without
@@ -435,8 +441,33 @@ age makes classic X25519 keys.
   locally.
 - `baton keys` shows whether your key and each trusted key is post-quantum.
 
-What is and isn't covered: only the conversation is encrypted. The code and the brief travel like
-a pushed branch, protected by your git host's TLS and access control.
+## What is and isn't encrypted
+
+When the receipt says `only … can read the conversation`, this is **encrypted**: the conversation, with its title,
+your prompts, the replies, tool calls and their output, and its side files (subagents, big tool results).
+
+Everything else travels like a pushed branch, protected by your git host's TLS and access control. **Anyone who
+can read the repo can read:**
+
+- your code, uncommitted changes included;
+- the brief, `--note`, the tasks of a `--relay`, and messages sent with `baton ask`;
+- **the last test command** run in the conversation (up to 120 characters) and whether it passed, because your
+  teammate's baton offers to re-run it. The preview shows it. If they do re-run it, their result is there too;
+- the handoff's details: who, to whom, when and why; the names of changed files and of files kept back because
+  they look like secrets; the branch; the folder paths of your repo, your home folder and the session; the variable
+  names (never values) in your `.env` files; which AI, the session's id, size and number of messages; how many
+  secrets were redacted; your plan usage in percent, your GitHub login and your public key;
+- what a teammate's watcher shows live (`baton follow`, `baton chat`): what their Claude says and the tools it runs;
+- what you publish once: your public key with your computer's name, your lending rules, and your watcher's status.
+
+A brief your AI writes, or you do, is sent as written, so keep out of it what only your teammate should read. An
+**automatic brief** next to an encrypted conversation repeats nothing from it. Someone who can't open the
+conversation, a cloud agent for instance, then has only your `--note` to go on. (A cloud agent you start with a token,
+`baton cloud add`, still gets the longer automatic brief, sent to it directly and not through the repo.)
+
+baton 0.12.1 and older also left the conversation's title and the start of your last prompt readable, and copied
+requests and replies into automatic briefs. Handoffs already sent stay as they were, and a new handoff of the same
+session can keep earlier ones in its history. The same goes for a handoff you sent before encryption was on.
 
 ## Threat model
 

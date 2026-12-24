@@ -194,8 +194,11 @@ you're using Claude yourself, or while your computer is busy.
 - **Your teammate needs a key before you hand off.** They publish one by running `baton setup` inside
   the shared repo with age installed. Hand off before that, and the conversation goes unencrypted
   (the receipt and the preview before sending say so). To refuse instead: `baton init --encrypt required`.
-- **The code and the short brief are not encrypted.** Anyone who can read the repo can read your
-  uncommitted code (just like a pushed branch) and the brief.
+- **The code, the brief and the handoff's details are not encrypted.** Anyone who can read the repo can read your
+  uncommitted code (just like a pushed branch), the brief or `--note`, `baton ask` messages, the last test
+  command from the conversation, and details such as file names, folder paths and times. A teammate's AI working
+  for you while you watch also reports there in plain text. The conversation itself, its title included, stays
+  encrypted. [The full list](docs/REFERENCE.md#what-is-and-isnt-encrypted).
 - **Secrets are redacted before anything leaves your machine,** tested against 38 kinds of keys,
   tokens and passwords plus a detector for random-looking strings. It's pattern-based, so it
   **can't guarantee** it catches everything. Look over the preview (`baton push --preview`), and
