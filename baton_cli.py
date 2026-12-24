@@ -2152,9 +2152,12 @@ def cmd_push(args, push=True):
     if args.hook and os.environ.get("BATON_NIGHT"):
         return 0                                # inside a night run: the watcher hands back, not the hooks
     if args.hook:
-        # Called from a Claude Code hook: grab the payload and get out of Claude's way.
+        # Called from a Claude Code hook: grab the payload and get out of Claude's way. Nobody asked for this one, so
+        # `baton init --auto` decides, and only a plain "push" may send anything.
+        if cfg["auto_action"] not in ("push", "snapshot"):
+            return 0
         data = read_hook_stdin()
-        argv = ["push" if push else "snapshot", "--auto", "--reason",
+        argv = ["push" if push and cfg["auto_action"] == "push" else "snapshot", "--auto", "--reason",
                 args.reason or data.get("hook_event_name", "hook").lower()]
         for flag, key in (("--session", "session_id"), ("--transcript", "transcript_path"), ("--cwd", "cwd")):
             if data.get(key):
@@ -6382,7 +6385,11 @@ def cmd_setup(args):
                                        ", partner '%s'" % cfg["partner"] if cfg.get("partner") else ""))
     if with_claude:
         say("  ✓ Claude Code statusline, PreCompact + SessionStart hooks, /handoff and /pickup")
-        say("  ✓ auto handoff at %s%% of %s" % (cfg["threshold"], ", ".join(cfg["watch"])))
+        if cfg["auto_action"] == "off":
+            say("  · automatic handoffs are off (baton init --auto push turns them on)")
+        else:
+            say("  ✓ auto %s at %s%% of %s" % ("handoff" if cfg["auto_action"] == "push" else "snapshot (local backup only)",
+                                               cfg["threshold"], ", ".join(cfg["watch"])))
     if others:
         exe = baton_command()
         for agent, path, kind, skills in connect_targets():

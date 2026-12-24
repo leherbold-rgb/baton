@@ -482,9 +482,11 @@ changed files.
   `~/.claude/projects/<your clone>/`.
 - **Auto.** Claude Code passes the statusline `context_window.used_percentage` and, for Pro and
   Max plans, `rate_limits.five_hour` and `rate_limits.seven_day`. baton fires once per crossing.
-  Context re-arms after a compaction; plan limits fire once per reset window. It runs detached,
-  never blocks the statusline, skips the push when nothing changed, and every git call has a
-  timeout.
+  Context re-arms after a compaction; plan limits fire once per reset window. The `PreCompact` hook
+  does the same just before Claude Code compacts a conversation on its own, whatever `--threshold` and
+  `--watch` say. Both follow `baton init --auto`: `push` hands off, `snapshot` only keeps a local
+  backup, `off` does nothing. It runs detached, never blocks the statusline, skips the push when
+  nothing changed, and every git call has a timeout.
 
 ## Caveats
 

@@ -3,7 +3,9 @@ import argparse
 import importlib.machinery
 import json
 import importlib.util
+import io
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -2082,6 +2084,62 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.assertNotIn("session.jsonl", self.session_files("sam"))
         self.baton(desk, "pull", "--mine")
         self.assertTrue(self.has_session(desk))
+
+    def run_automatic(self, app, sid):
+        """Claude Code at 96% usage, about to compact: runs the statusline and every hook setup installed, then what
+        they start in the background. Returns {event: [what it started]}."""
+        s = next((app.parent / ".claude" / "projects").glob("*/%s.jsonl" % sid))
+        settings = json.loads((app.parent / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        commands = [(event, h["command"]) for event, groups in settings["hooks"].items() for g in groups for h in g["hooks"]]
+        self.assertIn("PreCompact", dict(commands))
+        started = {}
+        for event, command in commands + [("statusline", settings["statusLine"]["command"])]:
+            words = shlex.split(command)
+            args = words[1 + next(i for i, w in enumerate(words) if os.path.basename(w) in ("baton", "baton.exe")):]
+            payload = {"session_id": sid, "transcript_path": str(s), "cwd": str(app), "hook_event_name": event,
+                       "context_window": {"used_percentage": 96},
+                       "rate_limits": {"five_hour": {"used_percentage": 96, "resets_at": int(time.time()) + 600}}}
+            started[event] = []
+            with mock.patch.dict(os.environ, dict(baton.try_env(app.parent), PATH=self.path), clear=True), \
+                    mock.patch.object(baton, "BATON_HOME", app.parent / ".baton"), \
+                    mock.patch.object(baton, "spawn_detached", side_effect=started[event].append), \
+                    mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                    mock.patch.object(sys, "stdout", io.StringIO()):
+                self.assertEqual(baton.main(args), 0, command)
+            for argv in started[event]:
+                self.baton(app, *argv)
+        return started
+
+    def test_automatic_handoffs_do_what_init_auto_says(self):
+        dana = self.clone("dana")
+        self.baton(dana, "setup", "--name", "dana", "--partner", "cory", "--continue", "off")
+        for n, mode, sent, kept in ((1, "push", True, True), (2, "snapshot", False, True), (3, "off", False, False)):
+            with self.subTest(mode=mode):
+                # a session of their own: a shared one is held back as soon as the first person has sent it
+                who, sid = "cory-" + mode, "44444444-0000-0000-0000-00000000040%d" % n
+                app = self.clone(who)
+                self.baton(app, "setup", "--name", who, "--partner", "dana", "--continue", "off")
+                self.baton(app, "init", "--auto", mode)
+                self.work(app, sid)
+                started = self.run_automatic(app, sid)
+                refs = self.git(self.d, "--git-dir=" + str(self.remote), "for-each-ref", "--format=%(refname)").split()
+                self.assertEqual([r for r in refs if r in ("refs/baton/%s/session" % who, "refs/heads/baton/" + who)],
+                                 ["refs/baton/%s/session" % who, "refs/heads/baton/" + who] if sent else [])
+                self.assertEqual(bool(list((app.parent / ".baton" / "backups").glob("*/*/meta.json"))), kept)
+                for event in ("PreCompact", "statusline"):
+                    self.assertEqual([a[0] for a in started[event]], [mode] if kept else [], event)
+                self.baton(app, "push", "--session", sid, "--yes")              # handing off yourself always works
+                self.assertIn("meta.json", self.session_files(who))
+
+    def test_setup_doesnt_promise_automatic_handoffs_you_turned_off(self):
+        cory = self.clone("cory")
+        setup = ("setup", "--name", "cory", "--partner", "dana", "--continue", "off")
+        self.assertIn("auto handoff at 95%", self.baton(cory, *setup))
+        for mode, want in (("off", "automatic handoffs are off"), ("snapshot", "local backup only")):
+            self.baton(cory, "init", "--auto", mode)
+            out = self.baton(cory, *setup)
+            self.assertIn(want, out)
+            self.assertNotIn("auto handoff at", out)
 
 
 class Try(unittest.TestCase):

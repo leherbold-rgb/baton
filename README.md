@@ -98,9 +98,12 @@ then `baton setup --partner <name>`.
 ```
 
 Claude writes a short brief (goal, decisions, what's half done, next steps) and hands over your
-conversation and uncommitted code. This also happens **on its own** when your 5-hour or weekly usage
-runs out. Before anything leaves your machine, baton shows exactly what's being sent.
+conversation and uncommitted code. Before you send, baton shows exactly what's going.
 In a terminal, run `baton push --note "what's next"` instead: your note stands in for the brief.
+
+This also happens **on its own**, without asking first, when your 5-hour or weekly usage or the
+conversation's context is nearly full, and before Claude Code compacts a conversation. `baton init --auto off`
+stops that; `--auto snapshot` keeps a local backup instead.
 
 ## Receive work
 
