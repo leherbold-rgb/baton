@@ -102,6 +102,9 @@ baton watch --install --from <your-name>     # on the teammate's machine; starts
 
 - **Zero credits until there's work.** It checks the remote every 2 minutes with `git ls-remote`.
   No AI runs until a "please continue" handoff arrives.
+- **Only what's meant for them.** A handoff addressed to someone else is skipped; one that names nobody runs.
+- **Off again** with `baton watch --uninstall`, or `baton setup --continue off`, which also unannounces a cloud
+  agent (below) they announced from that computer.
 - **Their checkout is never touched.** The run happens in a separate worktree, on a
   `baton/night-<you>-<time>` branch, resuming *your exact conversation* with
   `claude -p --resume --permission-mode auto`.
@@ -166,10 +169,11 @@ pull-request label**. No API token is created, shared or stored.
   [Claude GitHub App](https://github.com/apps/claude) on the repo). Then `baton cloud announce`
   tells your baton it exists. That announcement is public policy and holds no secrets.
 - **Their limits, checked twice.** Your baton checks before labeling, and the cloud run's first step
-  is `baton gate`, which reads their rules (pause, runs per day) from the repo and stops itself if
-  they say so.
+  is `baton gate`, which reads their rules (pause, unannounce, runs per day) from the repo and stops
+  itself if they say so. It takes only handoffs addressed to them, or to nobody.
 - **Only your own PRs can start it,** because the trigger filters on PR author. To stop it, they
-  delete the trigger or run `baton cloud unannounce`. To stop sharing, you close the PR.
+  delete the trigger or run `baton cloud unannounce` (this also stops runs started with a token, below).
+  To stop sharing, you close the PR.
 
 The run starts from your PR's head commit, gets your brief and the end of your conversation, works
 within their policy, and pushes the result to `claude/baton/<them>-cloud`. Then

@@ -23,7 +23,7 @@ their conversation and uncommitted code, so baton refuses public repos and any h
    - 1: run `~/.baton/app/baton setup --continue local`.
    - 2: follow `/baton:cloud` (it creates their cloud routine with `/schedule`, triggered by the teammate's handoff PR
      label, so no token is ever shared).
-   - 3: nothing.
+   - 3: run `~/.baton/app/baton setup --continue off` (it stops what an earlier yes started on this computer).
 4. Only if it applies, and only if they agree:
    - no git repo or GitHub remote yet: `~/.baton/app/baton repo create --invite <teammate's GitHub username> --handoff`
    - the setup output lists repos stuck in iCloud: `~/.baton/app/baton doctor --fix --path <repo>`

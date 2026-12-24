@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **A handoff for someone else no longer starts your Claude.** With three people on a repo, `baton ask eli` could also
+  start Sam's, if Sam's `baton watch` or cloud agent takes work from the same person. Both now skip handoffs addressed
+  to someone else; one that names nobody still runs. They go by the name in your baton, so your teammate's `--partner`
+  or `--to` has to match it; if it doesn't, the watcher's log says who the handoff was for. `baton wake <name>` says so
+  when your last handoff was for someone else.
+- **`baton cloud unannounce` now stops your cloud agent.** Your teammates' baton stopped starting it, but its own check
+  let a run through if the `baton-continue` label was put on a PR by hand. It also stops runs started with a token
+  you gave a teammate. If you unannounced with an older baton, run it once more. It now says when it couldn't be shared
+  because you're outside the repo.
+- **Answering "not now" to "keep their work going?" stops what an earlier yes started on that computer**: the background
+  watcher (for every teammate it covers) and your announced cloud agent. `baton setup --continue off` does the same.
+  Before, both kept running. If you started a `baton watch` yourself, setup tells you it's still on.
+- **Two cloud runs at once can't both use the last run of the day.** Each run is now counted before it starts, one at a
+  time, and one that can't be counted doesn't start. Damaged rules on the repo stop a cloud run too.
+- A cloud agent uses the baton version named in its prompt: after updating, paste `baton cloud prompt` into your routine
+  again to get these checks there. (`unannounce` works without that, if the prompt already has the `baton gate` step.)
 - **`baton init --auto off` now stops every automatic handoff of your sessions.** The one just before Claude Code
   compacts a conversation ignored the setting and still sent the conversation and code; with `--auto snapshot` it
   sent them too. Now `off` sends nothing and `snapshot` only keeps a local backup. Once updated, there's nothing to
