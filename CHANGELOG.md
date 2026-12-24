@@ -14,14 +14,15 @@
 - **Answering 3, "not now", to "keep their work going?" stops what an earlier yes started on that computer**: the
   background watcher (for every teammate it covers) and your announced cloud agent. `baton setup --continue off` does the
   same. Before, both kept running. Pressing Enter turns nothing on or off. If something is on, setup says so instead of
-  saying their work won't continue, also when an earlier `unannounce` didn't get through. If you started a `baton watch`
+  saying their work won't continue, also when an earlier `unannounce` didn't get through. A cloud agent you announced
+  only from another machine stays on, and you're told where and how to turn it off. If you started a `baton watch`
   yourself, you're told it's still running. A typo is asked again.
 - **Two cloud runs at once can't both use the last run of the day.** Each run is now counted before it starts, one at a
   time, and one that can't be counted doesn't start. A damaged count, or damaged rules on the repo, stop a cloud run too.
 - **A newer handoff from someone you haven't allowed no longer keeps your cloud agent from an allowed one.**
 - **A message to a watcher whose last worktree was deleted now starts from the sender's work.** It used to carry on in a
   new worktree without their code. If that worktree is there but can't be opened, or the message itself can't be
-  read, it waits instead of being dropped or run without its text.
+  read or is empty, it waits instead of being dropped or run without its text.
 - A cloud agent uses the baton version named in its prompt: after updating, paste `baton cloud prompt` into your routine
   again to get these checks there. (`unannounce` works without that, if the prompt already has the `baton gate` step.)
 - **`baton init --auto off` now stops every automatic handoff of your sessions.** The one just before Claude Code

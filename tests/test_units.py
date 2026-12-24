@@ -2441,24 +2441,31 @@ class SetupPublishesYourKey(unittest.TestCase):
     def test_a_message_that_cant_be_read_waits(self):
         cory, eve = self.join("cory", "eve"), self.join("eve", "cory")
         said = self.fake_claude()
+        self.baton(eve, "lend", "cory", "--runs-per-day", "50")
         self.baton(cory, *self.WAKE)
         self.assertIn("handed back as eve-night", self.baton(eve, "watch", "--once", "--repo", str(eve)))
         said.unlink()
-        self.baton(cory, "ask", "eve", "and the examples")
         ref, w = "refs/baton/cory-ask/session", self.d / "damage"
         self.git(self.d, "clone", "-q", str(self.remote), str(w))
-        self.git(w, "fetch", "-q", "origin", ref)
-        self.git(w, "checkout", "-q", "FETCH_HEAD")
-        whole = self.git(w, "rev-parse", "HEAD").strip()
-        self.git(w, "rm", "-q", "HANDOFF.md")
-        self.git(w, "commit", "-qm", "x")
-        self.git(w, "push", "-qf", "origin", "HEAD:" + ref)
-        out = self.baton(eve, "watch", "--once", "--repo", str(eve))
-        self.assertIn("cory's handoff is waiting", out)
-        self.assertFalse(said.exists())
-        self.git(w, "push", "-qf", "origin", whole + ":" + ref)
-        self.assertIn("handed back as eve-night", self.baton(eve, "watch", "--once", "--repo", str(eve)))
-        self.assertIn("and the examples", said.read_text(encoding="utf-8"))
+        for text in (None, "", " \n\n"):                # the file is gone, empty, or blank
+            with self.subTest(text=text):
+                self.baton(cory, "ask", "eve", "and the examples")
+                self.git(w, "fetch", "-q", "origin", ref)
+                self.git(w, "checkout", "-q", "FETCH_HEAD")
+                whole = self.git(w, "rev-parse", "HEAD").strip()
+                if text is None:
+                    self.git(w, "rm", "-q", "HANDOFF.md")
+                else:
+                    (w / "HANDOFF.md").write_text(text, encoding="utf-8")
+                self.git(w, "commit", "-qam", "x")
+                self.git(w, "push", "-qf", "origin", "HEAD:" + ref)
+                out = self.baton(eve, "watch", "--once", "--repo", str(eve))
+                self.assertIn("cory's handoff is waiting: can't read their message", out)
+                self.assertFalse(said.exists())
+                self.git(w, "push", "-qf", "origin", whole + ":" + ref)
+                self.assertIn("handed back as eve-night", self.baton(eve, "watch", "--once", "--repo", str(eve)))
+                self.assertIn("and the examples", said.read_text(encoding="utf-8"))
+                said.unlink()
 
     def fake_claude(self):
         said, exe = self.d / "claude.args", self.bin / "claude"
@@ -2520,6 +2527,29 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.baton(dana, "cloud", "announce", "--for", "cory")
         self.baton(desk, "setup", "--continue", "off")
         self.assertEqual(self.policy("dana")["cloud_pr_from"], ["cory"])
+
+    def test_a_machine_that_never_announced_says_another_ones_cloud_agent_is_still_on(self):
+        dana, desk = self.join("dana", "cory"), self.join("dana", "cory", home="dana-desk")
+        self.baton(dana, "cloud", "announce", "--for", "cory")
+        before = self.policy("dana")["cloud_pr_from"]
+        for say_no in (lambda: self.baton(desk, "setup"),       # nobody there to answer; not fetched since the announcement
+                       lambda: self.baton(desk, "setup", "--continue", "off"), lambda: self.baton(desk, "setup"),
+                       lambda: self.answer(desk, "3")):
+            out = say_no()
+            self.assertNotIn("won't continue", out)
+            self.assertIn("your cloud agent still takes teammates' handoffs on %s" % self.remote, out)
+            self.assertIn("baton cloud unannounce", out)
+            self.assertEqual(self.policy("dana")["cloud_pr_from"], before)
+        self.assertNotIn("won't continue", self.answer(desk, ""))
+        self.assertEqual(self.policy("dana")["cloud_pr_from"], before)
+        self.baton(dana, "cloud", "unannounce")                 # off on the other machine: off here too
+        out = self.baton(desk, "setup")
+        self.assertIn("won't continue", out)
+        self.assertNotIn("still takes", out)
+        self.baton(dana, "cloud", "announce", "--for", "cory")
+        self.baton(desk, "cloud", "unannounce")                 # what the message says to run works from here
+        self.assertFalse(self.policy("dana")["cloud_pr"])
+        self.assertIn("won't continue", self.baton(desk, "setup"))
 
     def test_enter_never_undoes_an_announcement_from_another_machine(self):
         dana, desk = self.join("dana", "cory"), self.join("dana", "cory", home="dana-desk")

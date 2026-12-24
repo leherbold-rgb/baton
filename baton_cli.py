@@ -6220,6 +6220,8 @@ def _watch_loop(args, cfg, roots, names, claude_bin):
                 if who.endswith("-ask"):
                     try:
                         ask = sgit(store, "cat-file", "blob", metas[who][0] + ":HANDOFF.md")
+                        if not ask.strip():
+                            die("it's empty")
                     except BatonError as e:
                         wait(who, "can't read their message (%s)" % str(e).splitlines()[0])
                         continue
@@ -6302,6 +6304,24 @@ def continuing_here(cfg):
     return " and ".join(on)
 
 
+def announced_elsewhere(cfg):
+    """If this computer never announced your cloud agent but your rules on a repo do (you did, on another machine), say
+    so and how to turn it off. That one isn't this computer's to turn off unasked. True if so."""
+    if cfg.get("cloud_pr_from") is not None:
+        return False
+    root = find_git_root(Path(os.getcwd()))
+    if root and private_enough(root, cfg):
+        try:
+            fetch_sessions(root, cfg)           # the rules as they are now
+        except BatonError:
+            pass                                # as last fetched, then
+    where = still_announced(cfg, [])
+    if where:
+        say("  ! your cloud agent still takes teammates' handoffs on %s: you turned that on from another machine. To turn "
+            "it off, run `baton cloud unannounce` inside your clone of it." % ", ".join(scrub_url(u) for u in where))
+    return bool(where)
+
+
 def stop_continuing(cfg):
     """"Not now" also stops what an earlier yes on this computer started: the background watcher and the cloud agent."""
     if watch_service_file().exists():
@@ -6320,6 +6340,8 @@ def stop_continuing(cfg):
             cmd_cloud(argparse.Namespace(action="unannounce"))
         except BatonError as e:
             say("  ! %s" % e)
+    else:
+        announced_elsewhere(cfg)
 
 
 def watch_service(cfg, args):
@@ -6629,7 +6651,7 @@ def setup_continuation(cfg, args):
         say("    1) yes, on this computer (it has to be on%s)" % ("; on Windows only inside WSL" if ON_WINDOWS else ""))
         say("    2) yes, in the cloud (your computer can be off; only %s's own handoff PRs can start it)" % partner)
         say("    3) not now%s" % (" (stops what baton started; on now: %s)" % on if on else ""))
-        while not choice:       # only a typed 3 is "off": it also turns off what another machine turned on
+        while not choice:       # only a typed 3 is "off": Enter must never turn off what's on
             choice = {"1": "local", "2": "cloud", "3": "off", "": "keep"}.get(
                 input("  choose 1, 2 or 3 [Enter: leave it as it is]: ").strip())
         if choice == "off":
@@ -6637,7 +6659,7 @@ def setup_continuation(cfg, args):
     if choice in (None, "off", "keep"):
         if on and choice != "off":
             say("  · %s stays on. To change that: baton setup --continue local|cloud|off" % on)
-        elif choice is None:
+        if choice is None and not announced_elsewhere(cfg) and not on:
             say("  · %s's work won't continue on your plan. Change your mind any time: baton setup --continue local|cloud"
                 % partner)
         return
