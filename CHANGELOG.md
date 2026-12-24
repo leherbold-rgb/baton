@@ -6,6 +6,9 @@
   compacts a conversation ignored the setting and still sent the conversation and code; with `--auto snapshot` it
   sent them too. Now `off` sends nothing and `snapshot` only keeps a local backup. Once updated, there's nothing to
   set up again, and `baton push` works as before. Setup no longer says "auto handoff at 95%" when you've turned it off.
+- **An automatic handoff no longer wakes a cloud agent you added with `baton cloud add --no-auto`.** If that teammate
+  had also run `baton cloud announce`, baton still started their agent through your handoff PR. `baton push --wake`
+  still wakes it.
 - **The pickup warning no longer misses a file you've changed too.** `baton pull --preview` and the heads-up
   before a pull skipped the first file in `git status` when it was modified or deleted but not staged. Your
   version was stashed either way; now you're told first.

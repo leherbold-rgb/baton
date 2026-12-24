@@ -1656,10 +1656,11 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.git(self.d, "clone", "-q", "-b", "main", str(self.remote), str(app))
         return app
 
-    def baton(self, cwd, *args, home=None, ok=True, **extra):
+    def baton(self, cwd, *args, home=None, ok=True, input=None, **extra):
         env = dict(baton.try_env(home or cwd.parent, encrypt=True), PATH=self.path, **extra)
+        stdin = {"input": input} if input else {"stdin": subprocess.DEVNULL}
         p = subprocess.run([sys.executable, str(HERE.parent / "baton")] + list(args), cwd=str(cwd), env=env,
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=120)
+                           capture_output=True, text=True, encoding="utf-8", timeout=120, **stdin)
         if ok is not None:
             self.assertEqual(p.returncode == 0, ok, p.stdout + p.stderr)
         return p.stdout + p.stderr
@@ -2140,6 +2141,32 @@ class SetupPublishesYourKey(unittest.TestCase):
             out = self.baton(cory, *setup)
             self.assertIn(want, out)
             self.assertNotIn("auto handoff at", out)
+
+    def test_no_auto_keeps_a_cloud_agent_out_of_automatic_handoffs(self):
+        """It can be reached two ways, a stored token and a label on your handoff PR; --no-auto rules out both."""
+        dana = self.clone("dana")
+        self.baton(dana, "setup", "--name", "dana", "--partner", "cory", "--continue", "off")
+        self.baton(dana, "cloud", "announce", "--for", "cory", "--for", "cora")
+        nowhere = {"BATON_ALLOW_ANY_FIRE_URL": "1"}
+        for n, who, no_auto in ((1, "cora", False), (2, "cory", True)):
+            with self.subTest(no_auto=no_auto):
+                sid = "55555555-0000-0000-0000-00000000050%d" % n
+                app = self.clone(who)
+                self.baton(app, "setup", "--name", who, "--partner", "dana", "--continue", "off")
+                if no_auto:
+                    out = self.baton(app, "cloud", "add", "dana", "--url", "http://127.0.0.1:1/fire", "--token-stdin",
+                                     "--no-auto", input="tok\n", **nowhere)
+                    self.assertIn("only when you ask", out)
+                self.work(app, sid)
+                auto = self.baton(app, "push", "--auto", "--reason", "five-hour-96%", "--session", sid, **nowhere)
+                self.assertEqual("dana's cloud agent" in auto, not no_auto, auto)
+                self.assertEqual(self.sent_meta(who)["route"], "local" if no_auto else "cloud")
+                self.baton(app, "push", "--wake", "--session", sid, "--yes", **nowhere)       # asking always works
+                self.assertEqual(self.sent_meta(who)["route"], "cloud")
+
+    def sent_meta(self, who):
+        return json.loads(self.git(self.d, "--git-dir=" + str(self.remote), "cat-file", "blob",
+                                   "refs/baton/%s/session:meta.json" % who))
 
 
 class Try(unittest.TestCase):

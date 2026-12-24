@@ -2348,7 +2348,8 @@ def cmd_push(args, push=True):
             eligible = [n for n in wake_targets(cfg, to, auto_only=args.auto and not getattr(args, "wake", False))]
             try:
                 rstore, _ = fetch_sessions(root, cfg)
-                if to not in eligible and pr_agent(rstore, cfg, to):
+                only_when_asked = to not in eligible and to in wake_targets(cfg, to)    # `baton cloud add --no-auto`
+                if to not in eligible and not only_when_asked and pr_agent(rstore, cfg, to):
                     eligible.append(to)
                     pr_wake = True
                 refused = {n: cloud_wake_refusal(root, cfg, n) for n in eligible}
