@@ -24,8 +24,8 @@ their conversation and uncommitted code, so baton refuses public repos and any h
    - 1: run `~/.baton/app/baton setup --continue local`.
    - 2: follow `/baton:cloud` (it creates their cloud routine with `/schedule`, triggered by the teammate's handoff PR
      label, so no token is ever shared).
-   - 3: nothing, unless something was on: if you told them 3 stops it and they chose 3, run
-     `~/.baton/app/baton setup --continue off`.
+   - 3: run `~/.baton/app/baton setup --continue off`, also when nothing seemed to be on. If it says something can still
+     run, tell them.
    - leave it as it is: nothing.
 4. Only if it applies, and only if they agree:
    - no git repo or GitHub remote yet: `~/.baton/app/baton repo create --invite <teammate's GitHub username> --handoff`

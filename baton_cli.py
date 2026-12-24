@@ -6209,6 +6209,8 @@ def _watch_loop(args, cfg, roots, names, claude_bin):
                 try:
                     if last:
                         os.stat(last["wt"])
+                        if who.endswith("-ask") and not os.access(last["wt"], os.R_OK | os.W_OK | os.X_OK):
+                            raise PermissionError("no permission: %s" % last["wt"])     # a message runs in that folder
                 except (FileNotFoundError, NotADirectoryError):
                     last = None                         # its worktree is gone: nothing to continue, so pull afresh
                 except OSError as e:                    # it's there but can't be read now: keep the handoff for later
@@ -6218,8 +6220,9 @@ def _watch_loop(args, cfg, roots, names, claude_bin):
                 if who.endswith("-ask"):
                     try:
                         ask = sgit(store, "cat-file", "blob", metas[who][0] + ":HANDOFF.md")
-                    except BatonError:
-                        ask = "(empty message)"
+                    except BatonError as e:
+                        wait(who, "can't read their message (%s)" % str(e).splitlines()[0])
+                        continue
                 if args.dry_run:
                     say("baton ▸ %s %s (dry run: would start your Claude now)" % (
                         base, "sent a message" if ask else "handed off and asked to keep going"))
@@ -6293,7 +6296,8 @@ def continuing_here(cfg):
     """What an earlier yes on this computer left on, in words; "" if nothing."""
     on = ["the background watcher"] if watch_service_file().exists() else \
          ["a `baton watch` you started (only Ctrl-C in its window stops that)"] if watcher_pid() else []
-    if cfg.get("cloud_pr_from") is not None and not cloud_turned_off(cfg):
+    # Unannounced here, but a repo still announces it: that never got there, or another machine announced it since
+    if cfg.get("cloud_pr_from") is not None and (not cloud_turned_off(cfg) or still_announced(cfg, [])):
         on.append("your cloud agent")
     return " and ".join(on)
 
@@ -6625,9 +6629,9 @@ def setup_continuation(cfg, args):
         say("    1) yes, on this computer (it has to be on%s)" % ("; on Windows only inside WSL" if ON_WINDOWS else ""))
         say("    2) yes, in the cloud (your computer can be off; only %s's own handoff PRs can start it)" % partner)
         say("    3) not now%s" % (" (stops what baton started; on now: %s)" % on if on else ""))
-        while not choice:       # a typo is no answer: "off" would stop what's running
-            choice = {"1": "local", "2": "cloud", "3": "off", "": "keep" if on else "off"}.get(
-                input("  choose 1, 2 or 3 [%s]: " % ("Enter: leave it as it is" if on else "3")).strip())
+        while not choice:       # only a typed 3 is "off": it also turns off what another machine turned on
+            choice = {"1": "local", "2": "cloud", "3": "off", "": "keep"}.get(
+                input("  choose 1, 2 or 3 [Enter: leave it as it is]: ").strip())
         if choice == "off":
             stop_continuing(cfg)
     if choice in (None, "off", "keep"):
