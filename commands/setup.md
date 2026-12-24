@@ -18,12 +18,15 @@ their conversation and uncommitted code, so baton refuses public repos and any h
 2. Ask one question, in these words: "When <partner> runs out of Claude usage, should your Claude keep their work going
    on your plan? 1) on this computer (it has to be on)  2) in the cloud (your computer can be off; nothing secret is shared)  3) not now."
    Mention the default limits in one line: up to half of their 5-hour window, a quarter of their week, 3 runs a day,
-   all changeable later.
+   all changeable later. If step 1's output says something "stays on", tell them what it is, that 3 stops it, and that
+   they can also leave it as it is.
 3. Do what they chose, from inside the project folder they share with their teammate:
    - 1: run `~/.baton/app/baton setup --continue local`.
    - 2: follow `/baton:cloud` (it creates their cloud routine with `/schedule`, triggered by the teammate's handoff PR
      label, so no token is ever shared).
-   - 3: run `~/.baton/app/baton setup --continue off` (it stops what an earlier yes started on this computer).
+   - 3: nothing, unless something was on: if you told them 3 stops it and they chose 3, run
+     `~/.baton/app/baton setup --continue off`.
+   - leave it as it is: nothing.
 4. Only if it applies, and only if they agree:
    - no git repo or GitHub remote yet: `~/.baton/app/baton repo create --invite <teammate's GitHub username> --handoff`
    - the setup output lists repos stuck in iCloud: `~/.baton/app/baton doctor --fix --path <repo>`

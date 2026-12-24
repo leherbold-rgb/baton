@@ -136,7 +136,8 @@ DEFAULTS = {
     "lend": {},                    # per teammate: {"leo": {"five_hour": 50, "seven_day": 50, "runs_per_day": 3}}
     "lend_default": {"five_hour": 50, "seven_day": 25, "runs_per_day": 3},   # for teammates not listed
     "lend_ceiling": 90,            # never start or continue a night run once YOUR usage is at this %
-    "cloud_pr_from": [],           # teammates whose 'please continue' handoffs may start your PR-triggered cloud agent
+    "cloud_pr_from": None,         # teammates whose 'please continue' handoffs may start your PR-triggered cloud agent
+                                   # (None: never announced from this computer; []: announced, naming nobody)
     "github_login": None,          # your GitHub login, published in handoffs so teammates can filter their trigger
     "night_disallowed": ["Bash(git push:*)", "Bash(git merge:*)", "Bash(git rebase:*)", "Bash(gh pr merge:*)",
                          "Bash(gh release:*)", "Bash(npm publish:*)", "Bash(vercel:*)", "Bash(netlify deploy:*)",
@@ -4221,22 +4222,26 @@ def cmd_gate(args):
     url = store_remote(store, root, cfg)
     local = "refs/baton-runs/%s" % owner
     for tries_left in (4, 3, 2, 1, 0):
-        _run_git(["--git-dir=%s" % store, "update-ref", "-d", local], None, None, None, None, True)
-        _run_git(["--git-dir=%s" % store, "fetch", "-q", url, "+%s:%s" % (ref, local)],
-                 None, net_env(root), None, NET_TIMEOUT, True)
-        seen = sgit(store, "for-each-ref", "--format=%(objectname)", local)     # "": no run counted yet
-        try:
-            ledger = json.loads(sgit(store, "cat-file", "blob", local + ":runs.json"))
-        except (BatonError, ValueError):
-            ledger = {}
         today = dt.date.today().isoformat()
-        done = int(((ledger.get(today) or {}) if isinstance(ledger, dict) else {}).get(base_name(who), 0))
+        try:
+            seen, ledger = "", {}               # no such branch: no run counted yet
+            if sgit(store, "ls-remote", url, ref, timeout=NET_TIMEOUT, env=net_env(root)).strip():
+                sgit(store, "fetch", "-q", url, "+%s:%s" % (ref, local), timeout=NET_TIMEOUT, env=net_env(root))
+                seen = sgit(store, "rev-parse", local)
+                ledger = json.loads(sgit(store, "cat-file", "blob", local + ":runs.json"))
+            counts = ledger.get(today, {})
+            done = counts.get(base_name(who), 0)
+            if type(done) is not int or done < 0:
+                raise ValueError("not a count")
+        except (BatonError, ValueError, AttributeError):
+            print("stop: can't read how many runs %s's cloud agent did today (if this keeps happening, delete the branch %s "
+                  "to start the count again)" % (owner, ref[len("refs/heads/"):]))
+            return 0
         limit = caps.get("runs_per_day")
         if isinstance(limit, (int, float)) and done >= limit:
             print("stop: %s's %d cloud run(s) for today are used" % (base_name(who), int(limit)))
             return 0
-        ledger = {today: dict((ledger.get(today) or {}) if isinstance(ledger, dict) else {})}
-        ledger[today][base_name(who)] = done + 1
+        ledger = {today: dict(counts, **{base_name(who): done + 1})}
         # Unique, or two runs in the same second would write the same commit and both count as the one that got in.
         commit = write_bundle_commit(store, root, {"runs.json": json.dumps(ledger).encode()},
                                      "baton cloud runs %s" % uuid.uuid4().hex)
@@ -4297,13 +4302,21 @@ def cmd_cloud(args):
         save_config(cfg)
         delete_legacy_cloud_token(cfg)
         repos = policy_repos(cfg)
-        for root in repos:
-            publish_policy(root, cfg, changed={"cloud_pr_from": [NOBODY]})
+        shared = [r for r in repos if publish_policy(r, cfg, changed={"cloud_pr_from": [NOBODY]})]
+        if shared:
+            say("baton ▸ your cloud agent no longer takes teammates' handoffs on %s. To stop it fully, delete its GitHub "
+                "trigger (or the routine) at claude.ai/code/routines." % ", ".join(r.name for r in shared))
+        missed = [r.name for r in repos if r not in shared]
+        if missed:
+            say("  ! it can still take them on %s: this couldn't be shared there. Run it again once that works."
+                % ", ".join(missed))
+        elsewhere = still_announced(cfg, [remote_url(r, cfg["remote"]) for r in repos])
+        if elsewhere:
+            say("  ! as far as this computer knows it still takes them on %s: run this inside your clone of it too."
+                % ", ".join(scrub_url(u) for u in elsewhere))
         if not repos:
             die("saved here only, NOT shared, so your cloud agent still takes them: run this inside the repo you share.")
-        say("baton ▸ your cloud agent no longer takes teammates' handoffs. To stop it fully, delete its GitHub trigger "
-            "(or the routine) at claude.ai/code/routines.")
-        return 0
+        return 1 if missed else 0
     if args.action == "remove":
         cfg.get("wake", {}).pop(slug(args.name or ""), None)
         save_config(cfg)
@@ -5179,7 +5192,8 @@ def rules_to_publish(old, mine, changed, elsewhere):
 def publish_policy(root, cfg, key_only=False, tries=3, changed=None, retry=False):
     """Put your lending rules on the repo, so teammates' baton respects them before waking your cloud agent.
     Your encryption key travels with them. key_only: rules you already published (maybe from another machine) stay.
-    changed: the rules this command set, see rules_to_publish. Its "paused" always takes effect."""
+    changed: the rules this command set, see rules_to_publish. Its "paused" always takes effect.
+    True if they're on the repo now."""
     if not private_enough(root, cfg):
         say("  · not shared on %s (baton only writes to repos it can confirm are private)" % root.name)
         return
@@ -5254,11 +5268,22 @@ def publish_policy(root, cfg, key_only=False, tries=3, changed=None, retry=False
                 "too. Not yours? Then someone else has your name: pick another with  baton setup --name <name>" % cfg["name"])
         if policy["paused"] and not cfg.get("lend_paused"):
             say("  · teammate runs are still paused on %s, set earlier or on another machine (baton lend --resume)" % root.name)
+        return True
     except BatonError as e:
         if tries > 1 and POLICY_MOVED_RX.search(str(e)):    # another machine of yours published meanwhile: add to that
             return publish_policy(root, cfg, key_only, tries - 1, changed, True)
         say("  ! couldn't share %s on %s: %s" % ("your encryption key" if key_only else "it", root.name,
                                                  str(e).splitlines()[0]), err=True)
+
+
+def still_announced(cfg, covered):
+    """Remotes, apart from `covered`, where your rules as last fetched here announce your cloud agent."""
+    out = []
+    for store in sorted((BATON_HOME / "stores").glob("*.git")):
+        url = _run_git(["--git-dir=%s" % store, "config", "--get", "remote.origin.url"], None, None, None, None, True).stdout.strip()
+        if url and url not in covered and url not in out and (read_policy(store, cfg["name"]) or {}).get("cloud_pr"):
+            out.append(url)
+    return out
 
 
 def cloud_turned_off(rules):
@@ -6180,6 +6205,15 @@ def _watch_loop(args, cfg, roots, names, claude_bin):
                 if why:
                     wait(who, why)
                     continue
+                last = (st.get("last_night") or {}).get(base)
+                try:
+                    if last:
+                        os.stat(last["wt"])
+                except (FileNotFoundError, NotADirectoryError):
+                    last = None                         # its worktree is gone: nothing to continue, so pull afresh
+                except OSError as e:                    # it's there but can't be read now: keep the handoff for later
+                    wait(who, "can't open the folder of the last run for them (%s)" % e)
+                    continue
                 ask = None
                 if who.endswith("-ask"):
                     try:
@@ -6193,9 +6227,6 @@ def _watch_loop(args, cfg, roots, names, claude_bin):
                 done()                                   # recorded before the run: a crash never re-runs it
                 say("baton ▸ %s %s: starting your Claude on it" % (
                     base, "sent a message" if ask else "handed off and asked to keep going"))
-                last = (st.get("last_night") or {}).get(base)
-                if last and not Path(last["wt"]).exists():
-                    last = None                         # its worktree is gone: nothing to continue, so pull afresh
                 run_meta, run_who, pull_from = meta, who, None
                 if ask and not last and base in metas:
                     if meant_for(metas[base][1], cfg["name"]):
@@ -6249,24 +6280,38 @@ def watch_service_file():
                    ".config/systemd/user/baton-watch.service")
 
 
+def watcher_pid():
+    """The process of the `baton watch` running on this computer, or None."""
+    try:
+        pid = int(Lock("watcher").path.read_text(encoding="utf-8").strip() or 0)
+    except (OSError, ValueError):
+        return None
+    return pid if pid and Lock._alive(pid) else None
+
+
+def continuing_here(cfg):
+    """What an earlier yes on this computer left on, in words; "" if nothing."""
+    on = ["the background watcher"] if watch_service_file().exists() else \
+         ["a `baton watch` you started (only Ctrl-C in its window stops that)"] if watcher_pid() else []
+    if cfg.get("cloud_pr_from") is not None and not cloud_turned_off(cfg):
+        on.append("your cloud agent")
+    return " and ".join(on)
+
+
 def stop_continuing(cfg):
     """"Not now" also stops what an earlier yes on this computer started: the background watcher and the cloud agent."""
     if watch_service_file().exists():
         watch_service(cfg, argparse.Namespace(install=False, uninstall=True, repo=None, frm=None, interval=120))
         say("  turn it back on with: baton setup --continue local")
-    lock, pid = Lock("watcher").path, 0
     for _ in range(25):                         # a watcher that was just stopped needs a moment to go
-        try:
-            pid = int(lock.read_text(encoding="utf-8").strip() or 0)
-        except (OSError, ValueError):
-            pid = 0
-        if not pid or not Lock._alive(pid):
+        pid = watcher_pid()
+        if not pid:
             break
         time.sleep(0.2)
     else:
         say("  ! a `baton watch` is still running on this computer (process %d) and can start your Claude: stop it with "
             "Ctrl-C in its window" % pid)
-    if cfg.get("cloud_pr_from"):        # also when already unannounced here: that may never have reached the repo
+    if cfg.get("cloud_pr_from") is not None:    # also when unannounced here: that may never have reached the repo
         try:
             cmd_cloud(argparse.Namespace(action="unannounce"))
         except BatonError as e:
@@ -6572,20 +6617,23 @@ def setup_continuation(cfg, args):
     if not partner:
         return
     root = find_git_root(Path(os.getcwd()))
+    on = "" if choice else continuing_here(cfg)
     if not choice and tty():
-        on = watch_service_file().exists() or (cfg.get("cloud_pr_from") and not cloud_turned_off(cfg))
         say("")
         say("  When %s runs out of Claude usage, should your Claude keep their work going (on your plan, within" % partner)
         say("  limits you can change: half your 5-hour window, a quarter of your week, 3 runs a day)?")
         say("    1) yes, on this computer (it has to be on%s)" % ("; on Windows only inside WSL" if ON_WINDOWS else ""))
         say("    2) yes, in the cloud (your computer can be off; only %s's own handoff PRs can start it)" % partner)
-        say("    3) not now%s" % (" (this stops what you turned on before)" if on else ""))
+        say("    3) not now%s" % (" (stops what baton started; on now: %s)" % on if on else ""))
         while not choice:       # a typo is no answer: "off" would stop what's running
-            choice = {"1": "local", "2": "cloud", "3": "off", "": "off"}.get(input("  choose 1, 2 or 3 [3]: ").strip())
+            choice = {"1": "local", "2": "cloud", "3": "off", "": "keep" if on else "off"}.get(
+                input("  choose 1, 2 or 3 [%s]: " % ("Enter: leave it as it is" if on else "3")).strip())
         if choice == "off":
             stop_continuing(cfg)
-    if not choice or choice == "off":
-        if choice is None:
+    if choice in (None, "off", "keep"):
+        if on and choice != "off":
+            say("  · %s stays on. To change that: baton setup --continue local|cloud|off" % on)
+        elif choice is None:
             say("  · %s's work won't continue on your plan. Change your mind any time: baton setup --continue local|cloud"
                 % partner)
         return
