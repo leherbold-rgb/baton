@@ -2142,6 +2142,20 @@ class SetupPublishesYourKey(unittest.TestCase):
             self.assertIn(want, out)
             self.assertNotIn("auto handoff at", out)
 
+    def test_the_guide_doesnt_promise_automatic_handoffs_you_turned_off(self):
+        cory = self.clone("cory")
+        self.baton(cory, "init", "--name", "cory", "--partner", "dana")
+        for mode, promised in (("push", True), ("snapshot", False), ("off", False)):
+            self.baton(cory, "init", "--auto", mode)
+            for page, promise in ((("guide",), "this also happens on its own"), (("guide", "--all"), "hands off on its own")):
+                with self.subTest(mode=mode, page=page):
+                    out = self.baton(cory, *page)
+                    self.assertEqual(promise in out, promised, out)
+                    if page[1:]:
+                        self.assertEqual("asks dana's agent to keep going" in out, promised, out)
+                    self.assertEqual("local backup" in out, mode == "snapshot", out)
+                    self.assertEqual("automatic handoffs are off" in out.lower(), mode == "off", out)
+
     def test_no_auto_keeps_a_cloud_agent_out_of_automatic_handoffs(self):
         """It can be reached two ways, a stored token and a label on your handoff PR; --no-auto rules out both."""
         dana = self.clone("dana")

@@ -12,6 +12,8 @@
 - **You're told when an automatic handoff is held back.** If encryption is required and your teammate has no key, their
   key changed, or nobody on the repo uses that name, nothing was sent and only a log file said so. On macOS and Linux
   a notification now says why. The conversation is still backed up locally.
+- **`baton guide` follows `baton init --auto`.** It said baton hands off on its own even when you had set `off` or
+  `snapshot`.
 - **The pickup warning no longer misses a file you've changed too.** `baton pull --preview` and the heads-up
   before a pull skipped the first file in `git status` when it was modified or deleted but not staged. Your
   version was stashed either way; now you're told first.

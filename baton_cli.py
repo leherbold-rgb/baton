@@ -6537,8 +6537,7 @@ EVERYDAY
   baton try                    the whole loop in a minute with a pretend teammate, in a sandbox (rehearse it here)
 
 AUTOMATIC
-  At {threshold}% of your context, 5-hour or weekly usage, baton hands off on its own (see the statusline).
-  When your 5-hour or weekly usage runs out, the handoff also asks {partner}'s agent to keep going.
+{automatic}
 
 WHEN YOU'RE AWAY: their agent continues your work
   {partner} turns it on once in their own setup (baton setup --continue cloud|local); you do nothing.
@@ -6611,7 +6610,7 @@ def cmd_policy(args):
 SHORT_GUIDE = """baton: what you'll actually use
 
   /handoff              hand this work to {partner}; Claude writes the brief
-                        (this also happens on its own when your usage runs out)
+                        ({automatic})
   /pickup               take over {partner}'s latest handoff: same code, same conversation
   baton inbox           everything waiting for you, running or done, across all your repos
   {chat}when you're out of credits: watch {partner}'s Claude work on it, and talk to it
@@ -6622,15 +6621,31 @@ Rehearse it alone first:  baton try  (a pretend teammate, in a sandbox, about a 
 """
 
 
+# What each `baton init --auto` setting does, for the short guide and for `baton guide --all`.
+GUIDE_AUTO = {
+    "push": ("this also happens on its own when your usage runs out",
+             "  At {threshold}% of your context, 5-hour or weekly usage, baton hands off on its own (see the statusline).\n"
+             "  When your 5-hour or weekly usage runs out, the handoff also asks {partner}'s agent to keep going."),
+    "snapshot": ("when your usage runs out, baton only keeps a local backup",
+                 "  At {threshold}% of your context, 5-hour or weekly usage, baton only keeps a local backup; it sends nothing.\n"
+                 "  To hand off then instead:  baton init --auto push"),
+    "off": ("automatic handoffs are off; baton init --auto push turns them on",
+            "  Automatic handoffs are off. To turn them on:  baton init --auto push"),
+}
+
+
 def cmd_guide(args):
     cfg = load_config()
+    brief_auto, full_auto = GUIDE_AUTO.get(cfg["auto_action"], GUIDE_AUTO["off"])
     if not getattr(args, "all", False):
         mate = cfg.get("partner")
-        say(SHORT_GUIDE.format(partner=mate or "your teammate",
+        say(SHORT_GUIDE.format(partner=mate or "your teammate", automatic=brief_auto,
                                chat=("baton chat %s" % (mate or "<teammate>")).ljust(21) + " ").rstrip())
         return 0
-    say(GUIDE.format(version=VERSION, name=cfg["name"], partner=cfg.get("partner") or "your teammate",
-                     threshold=cfg["threshold"], remind=cfg.get("brief_reminder_at") or 75).rstrip())
+    mate = cfg.get("partner") or "your teammate"
+    say(GUIDE.format(version=VERSION, name=cfg["name"], partner=mate,
+                     automatic=full_auto.format(threshold=cfg["threshold"], partner=mate),
+                     remind=cfg.get("brief_reminder_at") or 75).rstrip())
     return 0
 
 
