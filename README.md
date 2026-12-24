@@ -152,10 +152,11 @@ handoff as one readable page: the brief, the diff and the whole conversation.
 
 - **See everything in one place:** `baton inbox` shows what's waiting for you, running, finished,
   or needing you.
-- **Proven pickup, not "tests pass" on trust:** after `baton pull`, baton offers to re-run the sender's
-  last test command on your machine (it shows the exact command and asks; `baton pull --verify` or
-  `baton verify --yes` is your yes). The result, its duration and the commit it ran on go back to the
-  sender's `baton inbox` and `baton status`, and onto their handoff PR. Never in watch, night or cloud runs.
+- **Proven pickup, not "tests pass" on trust:** after a pickup into Claude Code, baton offers to re-run
+  the sender's last test command on your machine (it shows the exact command and asks; `baton pull --verify`
+  is your yes). After a pickup into another tool, run `baton verify` yourself. The result, its duration and
+  the commit it ran on go back to the sender's `baton inbox` and `baton status`, and onto their handoff PR.
+  Never in watch, night or cloud runs.
 - **Let their AI continue.** When you can't continue (you're away, or out of usage), your teammate's
   Claude can pick up where you stopped: on their computer, or in the cloud with their computer off.
 - **Watch it and talk to it, without spending your own credits:** `baton chat <them>`.
@@ -174,7 +175,7 @@ When someone else's handoff runs on **your** Claude plan, you decide everything:
 | **Off switch** | pause every teammate run, local and cloud, at once | `baton lend --pause` |
 | **Safe to do** | run and fix tests, lint, bugs that are part of the task, docs | `baton policy` |
 | **Stop and ask** | new dependencies, migrations, architecture changes, anything needing a secret | `baton policy --add-stop "..."` |
-| **Never** | push to shared branches, merge, deploy, publish, delete data (blocked outright) | built in |
+| **Never** | push to shared branches, merge, deploy, publish, delete data. The agent is told not to; runs on your computer also block common commands like `git push` and `npm publish` | `baton policy --add-never "..."` |
 
 Runs happen in a separate working copy, so your own checkout is never touched. They wait while
 you're using Claude yourself, or while your computer is busy.
@@ -196,10 +197,13 @@ you're using Claude yourself, or while your computer is busy.
   (the receipt and the preview before sending say so). To refuse instead: `baton init --encrypt required`.
 - **The code and the short brief are not encrypted.** Anyone who can read the repo can read your
   uncommitted code (just like a pushed branch) and the brief.
-- **Secrets are redacted before anything leaves your machine,** tested against 38 kinds of keys,
-  tokens and passwords plus a detector for random-looking strings. It's pattern-based, so it
-  **can't guarantee** it catches everything. Look over the preview (`baton push --preview`), and
-  keep the repo private.
+- **Secrets are redacted from the conversation and the brief before they leave your machine,** tested
+  against 38 kinds of keys, tokens and passwords plus a detector for random-looking strings. It's
+  pattern-based, so it **can't guarantee** it catches everything. Look over the preview
+  (`baton push --preview`), and keep the repo private.
+- **Your code isn't redacted.** A key written in a source file, or in a `.env` that git tracks, goes to the
+  repo as it is, just like a pushed branch. So does the text of a `--relay` step. New files whose names look
+  like secrets (`.env`, `*.pem`, `*.key`) stay on your machine until you commit them.
 - **Nothing is ever lost.** Everything baton replaces is backed up first. Pushes and pulls are
   tested by killing baton at every step, and `baton undo` reverses a pickup.
 

@@ -34,11 +34,11 @@ runs `baton setup`, which:
 - prints the one line to send your teammate (`baton invite` prints it again).
 
 Restart Claude Code or reload the VS Code window afterwards. Both of you need push access to the
-project repo. Requires git and Python 3.8+ (both ship with macOS's command line tools), plus the GitHub CLI
-(`gh`, logged in) for GitHub remotes: baton uses it to confirm a repo is private before pushing,
-and won't push if it can't. baton can't ask GitLab, Bitbucket or other hosts, so for those run
-`baton init --private` inside the repo once to confirm its remote is private (only that remote is
-trusted; `baton init --private off` takes it back). To push anywhere without checking, set
+project repo. Requires git and Python 3.8+ (both ship with macOS's command line tools). The GitHub CLI
+(`gh`, logged in) is optional: before pushing to GitHub, baton confirms the repo is private with `gh`, or
+else with GitHub's public API, and won't push if it can't. baton can't ask GitLab, Bitbucket or other
+hosts, so for those run `baton init --private` inside the repo once to confirm its remote is private (only
+that remote is trusted; `baton init --private off` takes it back). To push anywhere without checking, set
 `"allow_unverified": true` in `~/.baton/config.json`.
 
 ## Use
@@ -105,8 +105,9 @@ baton watch --install --from <your-name>     # on the teammate's machine; starts
 - **Their checkout is never touched.** The run happens in a separate worktree, on a
   `baton/night-<you>-<time>` branch, resuming *your exact conversation* with
   `claude -p --resume --permission-mode auto`.
-- **Safe by default.** The run never pushes to main, merges, deploys or touches data, and it
-  stops to ask instead of guessing. When it's done it hands back as `<them>-night`, with a brief.
+- **Safe by default.** The run is told never to push to main, merge, deploy or delete data, and to stop and
+  explain instead of guessing. Common commands for that (`git push`, `git merge`, `npm publish` and others)
+  are also blocked. When it's done it hands back as `<them>-night`, with a brief.
 - **Doesn't fry the machine.** It waits while they're using Claude themselves, while the CPU is
   busy, or while memory is low, then runs once it's free. Only one run happens at a time.
 - **Usage caps.** The teammate decides how much of their usage your runs may use. These caps
@@ -122,7 +123,7 @@ baton watch --install --from <your-name>     # on the teammate's machine; starts
 - **Policy.** What an unattended agent on their usage may do goes into both the night-shift prompt
   and the cloud routine prompt. By default it may fix tests, lint, bugs and docs. It stops and
   reports before dependencies, migrations, architecture changes or anything needing a secret. It
-  never pushes to shared branches, merges, deploys or deletes data. Change it with
+  is told never to push to shared branches, merge, deploy or delete data. Change it with
   `baton policy --add-stop "changing the public API"`.
 
   baton reads live usage from the run's own rate-limit events, stops the run the moment a cap is
@@ -339,7 +340,7 @@ so `/handoff` goes straight back to them.
 | `baton init --repo PATH` | hand off sessions that aren't inside a repo through this one |
 | `baton init --private [off]` | confirm this repo's remote is private, for hosts baton can't check (GitLab, Bitbucket) |
 | `baton init --webhook URL` | tell Slack, Discord or any webhook about handoffs |
-| `baton guide` (or `/baton:help`) | a tour of every command, with your names filled in |
+| `baton guide [--all]` (or `/baton:help`) | the few commands you'll use most, with your names filled in (`--all`: every command) |
 | `baton update` | pull the latest baton |
 | `baton init --threshold 90 --watch context,five_hour --auto push\|snapshot\|off` | tune the auto-handoff |
 | `baton uninstall` | remove hooks, statusline and skills (config and backups stay) |
@@ -442,12 +443,13 @@ treats every handoff as untrusted input:
 - metadata is validated before anything is written;
 - text from a teammate is stripped of terminal control characters, and framed as teammate text
   when it's shown to Claude;
-- files that can run code (`.claude/`, `.github/`, `package.json`, hooks and so on) are listed on
-  every pull for you to review.
+- changed files that can run code (`.claude/`, `.github/`, `package.json`, hooks and so on) are listed when
+  you pick up into Claude Code. A pickup into another tool or a cloud agent doesn't list them, so check the
+  changes yourself.
 
-Secrets are redacted before anything leaves your machine, and transcripts only go to repos baton
-can confirm are private. Redaction is pattern-based, so only use private repos with people you
-trust.
+Secrets are redacted from the conversation and the brief before they leave your machine; code and the text
+of a `--relay` step are sent as they are. Transcripts only go to repos baton can confirm are private.
+Redaction is pattern-based, so only use private repos with people you trust.
 
 ## What a handoff costs
 

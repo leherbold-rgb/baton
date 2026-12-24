@@ -19,14 +19,15 @@ their conversation and uncommitted code, so baton refuses public repos and any h
    on your plan? 1) on this computer (it has to be on)  2) in the cloud (your computer can be off; nothing secret is shared)  3) not now."
    Mention the default limits in one line: up to half of their 5-hour window, a quarter of their week, 3 runs a day,
    all changeable later.
-3. Do what they chose, from inside the project folder they share with their teammate:
-   - 1: run `~/.baton/app/baton setup --continue local`.
+3. Do what they chose, from inside the project folder they share with their teammate. Below, `baton` means `baton` if
+   it's on PATH, otherwise `~/.baton/app/baton`:
+   - 1: run `baton setup --continue local`.
    - 2: follow `/baton:cloud` (it creates their cloud routine with `/schedule`, triggered by the teammate's handoff PR
      label, so no token is ever shared).
    - 3: nothing.
 4. Only if it applies, and only if they agree:
-   - no git repo or GitHub remote yet: `~/.baton/app/baton repo create --invite <teammate's GitHub username> --handoff`
-   - the setup output lists repos stuck in iCloud: `~/.baton/app/baton doctor --fix --path <repo>`
+   - no git repo or GitHub remote yet: `baton repo create --invite <teammate's GitHub username> --handoff`
+   - the setup output lists repos stuck in iCloud: `baton doctor --fix --path <repo>`
 5. End with three short lines:
    - day to day they only need `/handoff`, `/pickup` and `baton chat <partner>` (`baton guide` shows them);
    - the one line to send their teammate (from the output);
