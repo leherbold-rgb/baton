@@ -79,7 +79,7 @@ baton brief                 # this session's brief
 baton brief --set notes.md  # replace it (Claude does this itself; `baton brief --template` shows the headings)
 ```
 
-## When you're away: your teammate's agent keeps going (no credits on your side)
+## When you're away: your teammate's agent keeps going
 
 When your 5-hour or weekly usage runs out, or you hand off with `--wake`, the handoff carries a
 "please continue" flag. Your teammate's agent picks it up on **their** plan. There are two ways,
@@ -137,7 +137,7 @@ Context-full and pre-compaction handoffs never ask anyone to continue, because y
 yourself after a compaction.
 
 **Watching and talking to it while you're out of usage.** Everything here works from a plain
-terminal (git only), so it costs you no Claude credits. Open it in a second window:
+terminal and only uses git. Open it in a second window:
 
 ```bash
 baton follow <them>                                  # watch their Claude work, live: what it says, the tools it runs
@@ -337,7 +337,7 @@ so `/handoff` goes straight back to them.
 | `baton push --wake` | hand off and start it in one go |
 | `baton watch [--install]` | run teammates' "please continue" handoffs with your own Claude |
 | `baton lend [who] --weekly N --session N` | cap how much of your usage teammates' runs may use |
-| `baton ask <who> "..."` | send an instruction to a teammate's agent (no credits on your side) |
+| `baton ask <who> "..."` | send an instruction to a teammate's agent |
 | `baton team` | who's on this repo: watchers online, busy or idle, usage |
 | `baton follow <who>` / `baton chat <who>` | watch a teammate's night run live / and keep prompting it |
 | `baton brief [--set FILE]` | this session's living brief |

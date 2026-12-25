@@ -162,7 +162,7 @@ handoff as one readable page: the brief, the diff and the whole conversation.
   Never in watch, night or cloud runs.
 - **Let their AI continue.** When you can't continue (you're away, or out of usage), your teammate's
   Claude can pick up where you stopped: on their computer, or in the cloud with their computer off.
-- **Watch it and talk to it, without spending your own credits:** `baton chat <them>`.
+- **Watch it and talk to it from any terminal:** `baton chat <them>`.
 - **Chain people and agents:** `baton push --relay "agent:eli:write the tests" --relay "human:eli:review"`.
 - **Ask why a line is there:** `baton why src/net.py:42` finds the handoff that brought that line (who,
   when, which AI), its brief, and the turn whose edit wrote it, if your key can read that conversation.
@@ -170,7 +170,8 @@ handoff as one readable page: the brief, the diff and the whole conversation.
 
 ## Your agent, your usage, your rules
 
-When someone else's handoff runs on **your** Claude plan, you decide everything:
+Everyone uses their own Claude login; baton never asks for it or shares it. When someone else's handoff
+runs on **your** Claude plan, you decide everything:
 
 | | default | change it |
 |---|---|---|
