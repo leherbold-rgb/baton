@@ -20,16 +20,17 @@ their conversation and uncommitted code, so baton refuses public repos and any h
    Mention the default limits in one line: up to half of their 5-hour window, a quarter of their week, 3 runs a day,
    all changeable later. If step 1's output says something "stays on", tell them what it is, that 3 stops it, and that
    they can also leave it as it is.
-3. Do what they chose, from inside the project folder they share with their teammate:
-   - 1: run `~/.baton/app/baton setup --continue local`.
+3. Do what they chose, from inside the project folder they share with their teammate. Below, `baton` means `baton` if
+   it's on PATH, otherwise `~/.baton/app/baton`:
+   - 1: run `baton setup --continue local`.
    - 2: follow `/baton:cloud` (it creates their cloud routine with `/schedule`, triggered by the teammate's handoff PR
      label, so no token is ever shared).
-   - 3: run `~/.baton/app/baton setup --continue off`, also when nothing seemed to be on. If it says something can still
+   - 3: run `baton setup --continue off`, also when nothing seemed to be on. If it says something can still
      run, tell them.
    - leave it as it is: nothing.
 4. Only if it applies, and only if they agree:
-   - no git repo or GitHub remote yet: `~/.baton/app/baton repo create --invite <teammate's GitHub username> --handoff`
-   - the setup output lists repos stuck in iCloud: `~/.baton/app/baton doctor --fix --path <repo>`
+   - no git repo or GitHub remote yet: `baton repo create --invite <teammate's GitHub username> --handoff`
+   - the setup output lists repos stuck in iCloud: `baton doctor --fix --path <repo>`
 5. End with three short lines:
    - day to day they only need `/handoff`, `/pickup` and `baton chat <partner>` (`baton guide` shows them);
    - the one line to send their teammate (from the output);
