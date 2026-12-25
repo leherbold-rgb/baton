@@ -2807,7 +2807,7 @@ class SetupPublishesYourKey(unittest.TestCase):
 
     def test_the_setup_command_turns_it_off_on_every_3(self):
         text = (HERE.parent / "commands" / "setup.md").read_text(encoding="utf-8")
-        self.assertRegex(text, r"- 3: run `~/\.baton/app/baton setup --continue off`")
+        self.assertRegex(text, r"- 3: run `baton setup --continue off`")
 
     def test_unannounce_says_which_repos_it_didnt_reach(self):
         dana = self.join("dana", "cory")
@@ -3203,7 +3203,8 @@ class SetupPublishesYourKey(unittest.TestCase):
                     s.write_text(text, encoding="utf-8")
                     if agent == "gemini":
                         (s.parent.parent / ".project_root").write_text(str(app), encoding="utf-8")
-                self.baton(app, "push", "--agent", agent, "--session", sid, "--yes", "--auto-brief")
+                # unencrypted: otherwise the last prompt isn't in what others can read, and a leak couldn't be seen here
+                self.baton(app, "push", "--agent", agent, "--session", sid, "--yes", "--auto-brief", BATON_ENCRYPT="off")
                 sent, meta = self.sent_text(agent), self.sent_meta(agent)
                 self.assertEqual([name for name, text in sent.items() if self.KEY[:4] in text], [])
                 self.assertIn("Automatic brief", sent["HANDOFF.md"])
