@@ -68,6 +68,15 @@
 - **Without git, baton now says so and how to install it.** `baton try`, `push`, `pull` and other commands that need git
   ended in a Python traceback, and setup stopped halfway. On a Mac without the command line tools, some said you weren't
   in a project repo. Now setup checks first, and a push still keeps a local backup of the conversation.
+- **A password in double quotes in a conversation is now redacted like one without quotes.** `DB_PASSWORD="..."`,
+  `API_KEY: "..."` and `--password "..."` were caught in a brief or note but not in the conversation itself. If one
+  was in a conversation you handed off, change it. A comma or an escaped quote in the password no longer leaves part
+  of it behind, and `os.environ["API_KEY"] = "..."` and `--token "..."` are caught too.
+- **`mysql -p...`, `sshpass -p ...`, `docker login` and `Bearer ...` at the start of a line in a conversation are now
+  redacted.** They were only caught further into a line.
+- **Redaction no longer damages lines of a conversation.** A random-looking token at the start of a line, a quoted
+  `-----BEGIN ... PRIVATE KEY-----` or a token count in the millions could leave that line of the session file
+  unreadable, so the message could be missing for your teammate. Token counts and limits now stay as they are.
 - The README, reference and guide now say what redaction covers (the conversation, brief, notes and relay steps, not
   your code) and when a handoff can go to a repo baton can't confirm is private.
 - **`baton guide` follows `baton init --auto`.** It said baton hands off on its own even when you had set `off` or

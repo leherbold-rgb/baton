@@ -3141,6 +3141,36 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.assertIn("x x", text)
         self.assertNotIn(self.KEY[:4], text)
 
+    def test_a_conversation_with_quoted_passwords_arrives_whole_without_them(self):
+        cory, dana, pw = self.clone("cory"), self.clone("dana"), "hunter22xyz"
+        for app, partner in ((cory, "dana"), (dana, "cory")):
+            self.baton(app, "setup", "--name", app.parent.name, "--partner", partner, "--continue", "off")
+        self.work(cory)
+        said = [{"role": "user", "content": 'use DB_PASSWORD="%s" and API_KEY: "%s"' % (pw, pw)},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {
+                    "command": 'login --password "%s" && grep "-----BEGIN RSA PRIV%s" key.txt' % (pw, "ATE KEY-----")}}],
+                 "usage": {"output_tokens": 12345678}},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content":
+                    json.dumps({"password": pw, "log": json.dumps({"db_password": pw})}) + "\nXq7Lm2Pz9Rt4Vk8Wn3Bc6Hd1Jf5Gs0Ny7Q"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": 'done: password = input("Password: ")'}]}]
+        mine = next((cory.parent / ".claude" / "projects").glob("*/*.jsonl"))
+        with open(str(mine), "a", encoding="utf-8") as f:
+            for i, m in enumerate(said):
+                row = {"type": m["role"], "uuid": "u%d" % i, "cwd": str(cory), "sessionId": self.SID, "message": m}
+                f.write(json.dumps(row, separators=(",", ":")) + "\n")
+        self.baton(cory, "push", "--session", self.SID, "--yes", "--note", "over to you")
+        self.baton(dana, "pull", "--from", "cory")
+        theirs = next((dana.parent / ".claude" / "projects").glob("*/%s.jsonl" % self.SID)).read_text(encoding="utf-8")
+        self.assertNotIn(pw, theirs)
+        got = [json.loads(line)["message"] for line in theirs.splitlines() if '"uuid":"u' in line]
+        want = json.dumps(said).replace(pw, baton.REDACTED).replace("Xq7Lm2Pz9Rt4Vk8Wn3Bc6Hd1Jf5Gs0Ny7Q", baton.REDACTED)
+        self.assertEqual(got, json.loads(want.replace("-----BEGIN RSA PRIV" + "ATE KEY-----", baton.REDACTED)))
+        # and dana can hand the same conversation back
+        self.baton(dana, "push", "--session", self.SID, "--yes", "--note", "back to you")
+        self.baton(cory, "pull", "--from", "dana")
+        self.assertNotIn(pw, mine.read_text(encoding="utf-8"))
+        self.assertEqual(len([json.loads(line) for line in mine.read_text(encoding="utf-8").splitlines()]), 5)
+
     def test_your_policy_text_is_never_published(self):
         cory, key = self.clone("cory"), baton.TRY_SECRET
         self.baton(cory, "setup", "--name", "cory", "--partner", "dana", "--continue", "off")
