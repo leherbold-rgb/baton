@@ -88,7 +88,19 @@
   leaves a skill that isn't its own, says so and names the command to use instead. The same goes for a skill called
   `baton` in the folders `baton connect` writes to. If you edited baton's own skill, an update still replaces it, but
   your copy is saved in `~/.baton/backups/skills` first and you're told where (except by the `baton update` that brings
-  you this version: the older baton runs that one).
+  you this version: the older baton runs that one). If the copy can't be saved, baton leaves the skill as it is and says
+  so. `baton guide` lists `/handoff` and `/pickup` only where they're baton's.
+- **Working alone on two computers, baton now tells you the next command.** The receipt said "your teammate runs", and
+  on your other computer `baton pull` said there was nothing to pull. The receipt of a push that names nobody, that error,
+  `baton inbox pick` and `/pickup` now name `baton pull --mine`, and setup without a partner says how to add your other computer.
+- **A computer of yours that can't open a conversation now says how to fix it.** It used to say "encrypted for leo, not
+  you" to Leo. Now it names what's missing (age, setup, or approval from the computer that sent it) and what to run where.
+- **The notification of an automatic handoff now says when the conversation wasn't encrypted, and why.** Before, only
+  the terminal output said so, and nobody is watching that.
+- **Clearer messages about keys.** A push stopped by a changed key no longer says "encryption is required" unless you
+  set that. The receipt no longer calls this computer's key old when it's your other computer's. `baton keys upgrade`
+  reminds you to approve the new key on your other computers, and `baton keys trust <you>` says to check the ending, or
+  to run setup on the other computer first.
 - **Without git, baton now says so and how to install it.** `baton try`, `push`, `pull` and other commands that need git
   ended in a Python traceback, and setup stopped halfway. On a Mac without the command line tools, some said you weren't
   in a project repo. Now setup checks first, and a push still keeps a local backup of the conversation.

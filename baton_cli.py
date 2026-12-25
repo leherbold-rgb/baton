@@ -1905,10 +1905,12 @@ def enc_strength(names, classic, me):
     """How strong the conversation's encryption is, in a few honest words."""
     if not classic:
         return "post-quantum"
-    whose = " and ".join("your" if n == me else n + "'s" for n in classic)
+    elsewhere = me in classic and is_pq_key(my_age_key())       # this computer's key is fine: it's another one of yours
+    whose = " and ".join(("your other computer's" if elsewhere else "your") if n == me else n + "'s" for n in classic)
     return "classic, not post-quantum: %s key%s older (%s)" % (
         whose, "s are" if len(classic) > 1 else " is",
-        "run `baton keys upgrade`" if classic == [me] else "`baton keys upgrade` fixes it")
+        "`baton keys upgrade` fixes it" if classic != [me] else
+        "run `baton keys upgrade` there" if elsewhere else "run `baton keys upgrade`")
 
 
 KEY_ENDING = 12     # characters to compare: too many to make a lookalike key for
@@ -1924,8 +1926,8 @@ def trust_own_machine(who, pubs, known, ending):
             die("give the last %d characters of the key that `baton keys` shows on your other machine" % KEY_ENDING)
         picked = {m: v for m, v in new.items() if v[0].endswith(end)}
         if not picked and not any(v[0].endswith(end) for v in pubs.values()):
-            die("no key under your name on this repo ends in %s. Run `baton setup` in this repo on your other machine "
-                "first" % clean(end))
+            die("no key under your name on this repo ends in %s: check the ending (`baton keys` on your other machine "
+                "shows it). If you haven't run `baton setup` in this repo there yet, do that first" % clean(end))
     elif new and tty():
         say("baton ▸ on your other machine, run `baton keys` and compare the end of \"your key\"")
         picked = {m: v for m, v in sorted(new.items())
@@ -1980,7 +1982,8 @@ def cmd_keys(args):
                 "encrypted until they publish one again" % who)
             return 0
         if not pubs:
-            die("%s hasn't published a key%s." % (who, " from another machine" if who == base_name(cfg["name"]) else ""))
+            die("%s hasn't published a key%s." % (who, " from another machine. On that machine, inside this repo, run "
+                                                  "`baton setup --name %s` first" % who if who == base_name(cfg["name"]) else ""))
         if who == base_name(cfg["name"]):
             return trust_own_machine(who, pubs, known, ending)
         known[who] = {m: pub for m, (pub, _) in pubs.items()}
@@ -2040,12 +2043,13 @@ def keys_upgrade(cfg):
     if shared:
         publish_policy(root, cfg)
         say("  · teammates will see your key as CHANGED until each of them runs: baton keys trust %s\n"
-            "    (tell them yourself, out of band - that's what stops someone else faking an upgrade)"
+            "    (tell them yourself, out of band - that's what stops someone else faking an upgrade)\n"
+            "    So will any other computer of yours that approved this one: run it there too"
             % base_name(cfg["name"]))
         say("  · in your other shared repos, run `baton keys upgrade` there too: it publishes the same key")
     else:
-        say("  · run `baton keys upgrade` inside each shared repo to publish it, then ask teammates to run: "
-            "baton keys trust %s"
+        say("  · run `baton keys upgrade` inside each shared repo to publish it, then ask teammates to run this, and run "
+            "it on any other computer of yours: baton keys trust %s"
             % base_name(cfg["name"]))
     return 0
 
@@ -2770,7 +2774,8 @@ def cmd_push(args, push=True):
                                  or "NEW machine" in (enc_info or "")):
                 if args.auto:
                     notify("baton couldn't hand off", "Not sent, only saved locally: %s." % enc_info)
-                die("not sent: encryption is required and %s.\n  The conversation is backed up: %s" % (enc_info, local))
+                die("not sent: %s%s.\n  The conversation is backed up: %s" % (
+                    "encryption is required and " if cfg.get("encrypt") in ("required", "pq-only") else "", enc_info, local))
             if not enc_keys and enc_info.startswith((WHO_IS_IT_FOR, NOT_IN_THE_OPEN)):
                 if args.auto:
                     notify("baton couldn't hand off", "Not sent, only saved locally: %s." % enc_info)
@@ -2901,7 +2906,13 @@ def cmd_push(args, push=True):
              mark="✓" if verified else "!")
     tick("backup", str(local))
     if pushed:
-        tick("next", "%s:  baton pull --from %s" % ("you run" if to == "you" else "%s runs" % (to or "your teammate"), cfg["name"]), mark="→")
+        theirs = "baton pull --from %s" % cfg["name"]
+        mine = "on your other computer: %s" % ("baton pull --mine" if cfg["name"] == load_config()["name"] else theirs)
+        if to and base_name(to) == base_name(cfg["name"]):
+            tick("next", mine, mark="→")
+        else:
+            tick("next", "%s:  %s%s" % ("you run" if to == "you" else "%s runs" % (to or "your teammate"), theirs,
+                                        "" if to or cfg["name"] != load_config()["name"] else "  (or, %s)" % mine), mark="→")
         if to and first_handoff_to(root, to):
             tick("new here?", "%s has never handed off on this repo. Send them this one line: it installs baton, "
                  "clones the repo if needed, and picks this up:\n                  %s"
@@ -2940,8 +2951,9 @@ def cmd_push(args, push=True):
                 tick("woke", "no cloud agent registered%s - see `baton cloud add`" % (" for " + to if to else ""), mark="!")
         post_webhook(cfg, "handoff", meta, brief, root)
     if args.auto and pushed:
-        notify("baton", "Auto handoff (%s): session pushed%s." % (
-            reason, " for " + to if to else ", encrypted to " + ", ".join(enc_info) if enc_keys else ""))
+        notify("baton", "Auto handoff (%s): session pushed%s%s." % (
+            reason, " for " + to if to else ", encrypted to " + ", ".join(enc_info) if enc_keys else "",
+            ". The conversation is NOT encrypted: %s" % enc_info if transcript and not enc_keys else ""))
     return 0
 
 
@@ -3433,7 +3445,9 @@ def pick_handoff(handoffs, cfg, who):
     if cfg.get("partner") in others:
         return cfg["partner"]
     if not others:
-        die("nothing to pull - no one else has handed off on this repo yet.")
+        die("nothing to pull - no one else has handed off on this repo yet.%s" % (
+            "\n  To take over your own latest handoff, from your other computer:  baton pull --mine"
+            if cfg["name"] in handoffs else ""))
     return max(others, key=lambda k: others[k][1].get("created_ts", 0))
 
 
@@ -3568,6 +3582,27 @@ def import_session(root, store, ref, meta):
 IMPORT_NOTES = []
 
 
+def cant_open(store, meta, who):
+    """Why this computer can't open an encrypted conversation and, if it's for you, what to run to get it."""
+    name = load_config()["name"]
+    me = base_name(name)
+    to = meta["encrypted"].get("to") or ["someone else"]
+    if me not in to:
+        return "encrypted for %s, not you: you got the code and brief only" % " and ".join(to)
+    again = "`baton pull %s`" % ("--mine" if who == name else "--from " + who)
+    has_age, has_key = bool(shutil.which("age")), age_key_file().exists()
+    if has_key and not has_age:
+        return ("encrypted, and age isn't installed here to open it: you got the code and brief only. Install it (%s), "
+                "then run %s" % (AGE_INSTALL, again))
+    here = [] if has_age else ["install age here (%s)" % AGE_INSTALL]
+    if not has_key or my_age_key() not in [pub for pub, _ in published_keys(store, {}, me).values()]:
+        here.append("run `baton setup` here")
+    there = "run `baton keys trust %s` and then `baton push`" % me
+    here.append("on your other computer " + there if base_name(who) == me else "ask %s to %s" % (base_name(who), there))
+    return ("encrypted, but not for this computer: you got the code and brief only. To get the conversation: %s, then "
+            "here %s" % (", ".join(here), again))
+
+
 def cmd_pull(args):
     cfg = load_config()
     if getattr(args, "link", None):
@@ -3643,8 +3678,7 @@ def cmd_pull(args):
     if meta.get("session") and meta.get("encrypted"):
         talk = session_text(store, ref)
         if talk is None:
-            notes.append("the conversation is encrypted for %s, not you: you got the code and brief only"
-                         % " and ".join(meta["encrypted"].get("to") or ["someone else"]))
+            notes.append("the conversation is " + cant_open(store, meta, who))
             meta = dict(meta, session=None)
         elif not meta["session"].get("title"):      # it travels only inside the conversation
             meta["session"]["title"] = clean(conversation_title(session_format(meta), talk))
@@ -3752,8 +3786,7 @@ def hand_to_other_agent(root, store, ref, meta, who, brief, notes, target, launc
     native = None
     raw = session_text(store, ref) if meta.get("session") else None
     if meta.get("session") and raw is None:
-        tick("conversation", "encrypted for %s, not you: you got the code and brief"
-             % " and ".join((meta.get("encrypted") or {}).get("to") or ["someone else"]), mark="!")
+        tick("conversation", cant_open(store, dict(meta, encrypted=meta.get("encrypted") or {}), who), mark="!")
     if raw is not None and target in ("codex", "gemini"):
         try:
             sealed = came_encrypted(store, ref, meta)
@@ -6416,7 +6449,9 @@ def cmd_inbox(args):
         if row.get("follow"):
             return main(["follow", row["follow"]])
         if row["status"] == "sent":
-            die("that's your own handoff; nothing to pick up.")
+            die("that's your own handoff; nothing to pick up.%s" % (
+                " If you made it on your other computer, take it over in %s with:  baton pull --mine" % row["repo"]
+                if row["who"] == cfg["name"] else ""))
         return main(["pull", "--from", row["who"]] + (["--force"] if args.force else []))
     rows = inbox_rows(cfg)
     last_f.parent.mkdir(parents=True, exist_ok=True)
@@ -6905,8 +6940,9 @@ If the user gave a pickup link (a handoff PR, a github.com/.../tree/baton/<name>
 `__BATON__ pull <link>` instead of steps 1-2: it finds their clone of that repo, or clones it, and picks up there.
 
 1. Run `__BATON__ pull --info` (add `--from <name>` if the user named someone) and show the user what is waiting.
+   If they mean their own work from their other computer, add `--mine` (`__BATON__ pull --mine --info`).
 2. If `git status --porcelain` shows local changes, say that baton will stash them, then run `__BATON__ pull`
-   (same `--from`).
+   (same `--from` or `--mine`).
 3. Summarise the brief in a few lines. Tell the user the full conversation was imported: to continue *that*
    conversation (with all its context), run the printed `claude --resume <id>` command, or open it from the
    past-conversations list in the VS Code extension. Offer to start on the first next step here as well.
@@ -6945,8 +6981,12 @@ def write_skill(folder, name, body, instead, remove=False):
         return
     if old is not None and old != body:
         kept = BATON_HOME / "backups" / "skills" / ("%s-%s-%s.md" % (folder.parent.name.lstrip("."), name, snap_stamp()))
-        kept.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(str(f), str(kept))
+        try:
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(f), str(kept))
+        except OSError as e:
+            say("baton ▸ left %s as it is: couldn't back it up first (%s)" % (f, e))
+            return
         say("baton ▸ %s %s; your earlier copy is %s" % ("removed" if remove else "updated", f, kept))
     if not remove:
         f.parent.mkdir(parents=True, exist_ok=True)
@@ -7124,6 +7164,9 @@ def cmd_setup(args):
         return setup_pickup(cfg, pick, here)
     say("  Your teammate runs this one line (in Claude Code, type ! first):")
     say("    " + join_line(cfg, pickup_link(here, cfg) if here and remote_url(here, cfg["remote"]) else None))
+    if not cfg.get("partner"):
+        say("  For your own other computer, install baton there and run this inside the same repo:")
+        say("    baton setup --name %s" % cfg["name"])
     say("  Restart Claude Code (or reload the VS Code window) so the hooks load. `baton guide` shows what to use.")
     return 0
 
@@ -7204,8 +7247,7 @@ def setup_continuation(cfg, args):
 GUIDE = """baton {version}: hand your Claude Code work to {partner} (or anyone), and get it back.
 
 EVERYDAY
-  /handoff  (in Claude)        Claude writes a brief and hands this session + your uncommitted code over
-  baton push --note "..."      the same thing from a terminal
+{handoff}
   baton pull                   take over {partner}'s latest handoff: same branch, same changes, same conversation
   baton pull --preview         see exactly what a pull would change first;  baton undo  reverses the last pull
   baton list / baton team      what's waiting on the repo / who's around (watchers online, busy, usage)
@@ -7287,9 +7329,9 @@ def cmd_policy(args):
 
 SHORT_GUIDE = """baton: what you'll actually use
 
-  /handoff              hand this work to {partner}; Claude writes the brief
+  {handoff}
                         ({automatic})
-  /pickup               take over {partner}'s latest handoff: same code, same conversation
+  {pickup}take over {partner}'s latest handoff: same code, same conversation
   baton inbox           everything waiting for you, running or done, across all your repos
   {chat}when you're out of credits: watch {partner}'s Claude work on it, and talk to it
 
@@ -7315,13 +7357,21 @@ GUIDE_AUTO = {
 def cmd_guide(args):
     cfg = load_config()
     brief_auto, full_auto = GUIDE_AUTO.get(cfg["auto_action"], GUIDE_AUTO["off"])
+    skills = installed_skills()         # a /handoff or /pickup you wrote yourself, or none, isn't baton's to explain
     if not getattr(args, "all", False):
         mate = cfg.get("partner")
         say(SHORT_GUIDE.format(partner=mate or "your teammate", automatic=brief_auto,
+                               handoff=("/handoff              hand this work to %s; Claude writes the brief" if "/handoff" in skills
+                                        else "baton push            hand this work to %s; add --note \"...\" to say where it stands")
+                               % (mate or "your teammate"),
+                               pickup=("/pickup" if "/pickup" in skills else "baton pull").ljust(22),
                                chat=("baton chat %s" % (mate or "<teammate>")).ljust(21) + " ").rstrip())
         return 0
     mate = cfg.get("partner") or "your teammate"
     say(GUIDE.format(version=VERSION, name=cfg["name"], partner=mate,
+                     handoff="  /handoff  (in Claude)        Claude writes a brief and hands this session + your uncommitted code over\n"
+                             "  baton push --note \"...\"      the same thing from a terminal" if "/handoff" in skills else
+                             "  baton push --note \"...\"      hand this session + your uncommitted code over, with your note",
                      automatic=full_auto.format(threshold=cfg["threshold"], partner=mate),
                      remind=cfg.get("brief_reminder_at") or 75).rstrip())
     return 0

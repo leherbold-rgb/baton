@@ -783,7 +783,14 @@ class PostQuantumUpgrade(unittest.TestCase):
         self.assertIn(self.OLD, keys)
         note = baton.enc_strength(names, classic, "leo")
         self.assertTrue(note.startswith("classic, not post-quantum: eli's key is older"), note)
-        self.assertIn("your key", baton.enc_strength(["leo", "eli"], ["leo"], "leo"))
+
+    def test_a_classic_key_on_your_other_computer_isnt_called_this_ones(self):
+        for mine, whose, where in ((self.PQ, "your other computer's key is older", "`baton keys upgrade` there"),
+                                   (self.OLD, "your key is older", "run `baton keys upgrade`")):
+            with mock.patch.object(baton, "my_age_key", return_value=mine):
+                note = baton.enc_strength(["leo"], ["leo"], "leo")
+            self.assertIn(whose, note)
+            self.assertIn(where, note)
 
     def test_pq_only_leaves_classic_teammates_out(self):
         keys, names, classic = self.plan("pq-only", {"eli": [self.OLD], "ana": [self.PQ2]})
@@ -810,11 +817,12 @@ class PostQuantumUpgrade(unittest.TestCase):
                 self.skipTest("this age can't make post-quantum keys")
             (home / "age-key.txt").write_text(PostQuantumKeys.classic_identity() + "\n")
             with mock.patch.object(baton, "BATON_HOME", home), \
-                    mock.patch.object(baton, "repo_root", return_value=None), mock.patch.object(baton, "say"):
+                    mock.patch.object(baton, "repo_root", return_value=None), mock.patch.object(baton, "say") as said:
                 old = baton.my_age_key()
                 self.assertFalse(baton.is_pq_key(old))
                 sent_before = baton.age_encrypt(b"old handoff", [old])
                 self.assertEqual(baton.keys_upgrade({"name": "leo"}), 0)
+                self.assertIn("other computer", said.call_args[0][0])
                 new = baton.my_age_key()
                 self.assertTrue(baton.is_pq_key(new))
                 self.assertEqual(len(list(home.glob("age-key-retired-*.txt"))), 1)
@@ -1830,6 +1838,42 @@ class YourOwnSkills(unittest.TestCase):
         self.assertFalse(any(f.parent.exists() for f in self.claude.values()))
         self.assertEqual(sorted(self.saved()), sorted([edited, again]))
 
+    def test_a_skill_that_cant_be_backed_up_is_left_and_you_are_told(self):
+        self.run_baton("install")
+        edited = self.claude["handoff"].read_text(encoding="utf-8") + "4. Always write the brief in German.\n"
+        self.put(self.claude["handoff"], edited)
+        self.put(self.home / ".baton" / "backups" / "skills", "a file where the folder should go")
+        for cmd in ("install", "uninstall"):
+            out = self.run_baton(cmd)
+            self.assertNotIn("Traceback", out)
+            told = [x for x in out.splitlines() if str(self.claude["handoff"]) in x]
+            self.assertEqual(len(told), 1, out)
+            self.assertIn("couldn't back it up", told[0])
+            self.assertEqual(self.claude["handoff"].read_text(encoding="utf-8"), edited, cmd)
+
+    def test_the_guide_names_only_the_skills_that_are_batons(self):
+        self.put(self.claude["handoff"], self.MINE % "handoff")
+        self.run_baton("install")
+        for page in (("guide",), ("guide", "--all")):
+            out = self.run_baton(*page)
+            self.assertNotIn("/handoff", out)
+            self.assertIn("baton push", out)
+        self.assertIn("/pickup", self.run_baton("guide"))
+        self.claude["handoff"].unlink()
+        self.put(self.claude["pickup"], self.MINE % "pickup")
+        self.run_baton("install")
+        out = self.run_baton("guide")
+        self.assertIn("/handoff", out)
+        self.assertNotIn("/pickup", out)
+        self.assertIn("baton pull", out)
+        self.assertIn("/handoff", self.run_baton("guide", "--all"))
+
+    def test_the_pickup_skill_covers_your_own_other_computer(self):
+        self.run_baton("install")
+        text = self.claude["pickup"].read_text(encoding="utf-8")
+        self.assertIn("pull --mine", text)
+        self.assertIn(baton.SKILL_MARKS["pickup"], text)
+
     def test_skills_from_the_first_release_are_still_batons(self):
         # /pickup as 0.2.0 wrote it, and /handoff's lines that have changed since
         self.put(self.claude["pickup"], """---
@@ -2465,6 +2509,103 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.baton(desk, "pull", "--mine")
         self.assertTrue(self.has_session(desk))
 
+    def test_the_screens_name_pull_mine_when_the_work_is_your_own(self):
+        laptop, desk = self.clone("laptop"), self.clone("desk")
+        for app in (laptop, desk):
+            self.baton(app, "init", "--name", "sam")
+        self.assertNotIn("--mine", self.baton(desk, "pull", ok=False))      # nothing of yours there either
+        self.work(laptop)
+        push = ("push", "--session", self.SID, "--yes")
+
+        def next_line(*args):
+            return next(x for x in self.baton(laptop, *push, *args).splitlines() if " next " in x)
+        line = next_line()
+        self.assertIn("baton pull --from sam", line)
+        self.assertIn("on your other computer: baton pull --mine", line)
+        line = next_line("--to", "sam")
+        self.assertIn("on your other computer: baton pull --mine", line)
+        self.assertNotIn("sam runs", line)
+        for args in (("pull",), ("pull", "--info")):
+            out = self.baton(desk, *args, ok=False)
+            self.assertIn("nothing to pull", out)
+            self.assertIn("baton pull --mine", out)
+        last = desk.parent / ".baton" / "state" / "inbox-last.json"
+        last.parent.mkdir(parents=True, exist_ok=True)
+        for who, named in (("sam", True), ("sam-ask", False)):
+            last.write_text(json.dumps([{"repo": str(desk), "who": who, "status": "sent"}]), encoding="utf-8")
+            out = self.baton(desk, "inbox", "pick", "1", ok=False)
+            self.assertIn("your own handoff", out)
+            self.assertEqual("baton pull --mine" in out, named, out)
+        self.baton(desk, "pull", "--mine")
+        self.assertTrue(self.has_session(desk))
+        self.assertNotIn("--mine", next_line("--as", "sam-ask"))            # --mine wouldn't find that one
+
+    def test_a_computer_of_yours_that_cant_open_a_conversation_is_told_what_to_do(self):
+        laptop, desk, third, bare = [self.clone(x) for x in ("laptop", "desk", "third", "bare")]
+        for app in (laptop, desk, third):
+            self.baton(app, "setup", "--name", "sam")
+        self.work(laptop)
+        self.approve_machine(laptop, desk)
+        push = ("push", "--session", self.SID, "--yes")
+        self.baton(laptop, *push)
+        for into in ((), ("--into", "codex", "--no-launch")):
+            out = self.baton(third, "pull", "--mine", "--force", *into)
+            self.assertNotIn("not you", out)
+            for step in ("not for this computer", "baton keys trust sam", "baton push", "baton pull --mine"):
+                self.assertIn(step, out)
+            self.assertNotIn("run `baton setup` here", out)             # its key is already on the repo
+        no_age = self.git_only()
+        with mock.patch.object(self, "path", no_age):                   # never had age, so never had a key
+            self.baton(bare, "setup", "--name", "sam")
+            out = self.baton(bare, "pull", "--mine")
+            for step in ("install age", "run `baton setup` here", "baton keys trust sam"):
+                self.assertIn(step, out)
+            out = self.baton(desk, "pull", "--mine", "--force")         # approved, but its age is gone
+            self.assertIn("age isn't installed", out)
+            self.assertNotIn("keys trust", out)
+        self.baton(desk, "pull", "--mine", "--force")
+        self.assertTrue(self.has_session(desk))
+        self.approve_machine(laptop, third)                             # the steps it gave work
+        self.baton(laptop, *push)
+        self.baton(third, "pull", "--mine", "--force")
+        self.assertTrue(self.has_session(third))
+
+    def test_a_teammates_handoff_your_new_computer_cant_open_says_who_has_to_approve_it(self):
+        eli, sam, eve = self.clone("eli"), self.clone("sam"), self.clone("eve")
+        self.baton(sam, "setup", "--name", "sam", "--partner", "eli", "--continue", "off")
+        self.baton(eli, "setup", "--name", "eli", "--partner", "sam", "--continue", "off")
+        self.work(eli)
+        self.baton(eli, "push", "--session", self.SID, "--yes")
+        desk = self.clone("desk")
+        self.baton(desk, "setup", "--name", "sam", "--partner", "eli", "--continue", "off")
+        out = self.baton(desk, "pull")
+        self.assertIn("ask eli to run `baton keys trust sam`", out)
+        self.assertNotIn("--mine", out)
+        self.baton(eve, "init", "--name", "eve")
+        self.assertIn("encrypted for eli and sam, not you", self.baton(eve, "pull", "--from", "eli"))
+
+    def test_small_print_about_your_own_other_computer(self):
+        laptop, desk = self.clone("laptop"), self.clone("desk")
+        out = self.baton(laptop, "setup", "--name", "sam")
+        self.assertIn("your own other computer", out)
+        self.assertIn("baton setup --name sam", out.split("your own other computer")[1])
+        self.assertIn("baton setup --name sam", self.baton(laptop, "keys", "trust", "sam", ok=False))
+        self.baton(desk, "setup", "--name", "sam")
+        self.assertIn("check the ending", self.baton(laptop, "keys", "trust", "sam", "q" * baton.KEY_ENDING, ok=False))
+        self.work(laptop)
+        self.approve_machine(laptop, desk)
+        key = desk.parent / ".baton" / "age-key.txt"
+        key.rename(key.with_name("age-key-retired-20260101-000000.txt"))
+        self.baton(desk, "setup", "--name", "sam")                      # a new key on a computer you approved
+        push = ("push", "--session", self.SID, "--yes")
+        out = self.baton(laptop, *push, ok=False)
+        self.assertIn("CHANGED", out)
+        self.assertNotIn("encryption is required", out)
+        self.assertIn("encryption is required", self.baton(laptop, *push, ok=False, BATON_ENCRYPT="required"))
+        eli = self.clone("eli")
+        out = self.baton(eli, "setup", "--name", "eli", "--partner", "sam", "--continue", "off")
+        self.assertNotIn("your own other computer", out)
+
     def git_only(self):
         """A PATH without age."""
         if os.name == "nt":
@@ -2739,6 +2880,32 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.assertIn("Nobody called dana", told[0])
         self.assertNotIn("refs/baton/cory/session",
                          self.git(self.d, "--git-dir=" + str(self.remote), "for-each-ref", "--format=%(refname)"))
+
+    def test_an_automatic_handoff_that_went_unencrypted_says_so_in_the_notification(self):
+        laptop, desk = self.clone("laptop"), self.clone("desk")
+        for app in (laptop, desk):
+            self.baton(app, "setup", "--name", "sam")
+        self.work(laptop)
+        seen = ("import sys; sys.path.insert(0, %r); import baton_cli as b; "
+                "b.notify = lambda title, msg: print('NOTIFIED', title, '|', msg); sys.exit(b.main(sys.argv[1:]))"
+                % str(HERE.parent))
+
+        def told():
+            shutil.rmtree(str(laptop.parent / ".baton" / "state"), ignore_errors=True)     # not "ran <2 min ago"
+            p = subprocess.run([sys.executable, "-c", seen, "push", "--auto", "--reason", "pre-compact", "--session", self.SID],
+                               cwd=str(laptop), stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                               env=dict(baton.try_env(laptop.parent, encrypt=True), PATH=self.path), timeout=120)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            lines = [x for x in p.stdout.splitlines() if x.startswith("NOTIFIED")]
+            self.assertEqual(len(lines), 1, p.stdout)
+            return lines[0]
+        line = told()
+        self.assertIn("NOT encrypted", line)
+        self.assertIn("baton keys trust sam", line)
+        self.assertIn("session.jsonl", self.session_files("sam"))       # it really did go in the open
+        self.approve_machine(laptop, desk)
+        self.assertNotIn("NOT encrypted", told())
+        self.assertNotIn("session.jsonl", self.session_files("sam"))
 
     def join(self, who, partner=None, home=None):
         app = self.clone(home or who)

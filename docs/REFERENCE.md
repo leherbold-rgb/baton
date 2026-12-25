@@ -403,7 +403,8 @@ It's safe to re-run, and you can delete the old folder when you're happy.
 ## Two machines, one person
 
 Use the same name on both: run `baton setup --name leo` inside the shared repo on each. `baton pull --mine`
-on the other machine then picks up your latest handoff, conversation included.
+on the other machine then picks up your latest handoff, conversation included. If that machine can't open the
+conversation, you get the code and brief, and `baton pull` says what to run on which computer to get the rest.
 
 **Approve your other machine once, and handoffs between them are encrypted.** With age installed, setup on each
 machine makes its own encryption key and publishes it next to the others; nothing secret is copied between machines.
@@ -572,7 +573,8 @@ that git collects. Code snapshots contain only your changed files.
   `--watch` say. Both follow `baton init --auto`: `push` hands off, `snapshot` only keeps a local
   backup, `off` does nothing. An automatic handoff runs in the background, never blocks the statusline,
   skips the push when nothing changed, and every git call has a timeout. If it isn't sent because
-  encryption is required and your teammate has no key yet, macOS and Linux show a notification.
+  encryption is required and your teammate has no key yet, macOS and Linux show a notification. If it was sent
+  but the conversation isn't encrypted, the notification says that and why.
 
 ## Caveats
 
