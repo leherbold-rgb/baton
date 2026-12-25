@@ -1491,17 +1491,21 @@ def session_extras(store, ref):
     return None
 
 
+WHO_IS_IT_FOR = "it isn't clear who"        # plan_encryption's marker for a push that has to name someone
 UNKNOWN_RECIPIENT = "Nobody called"     # plan_encryption's marker for a --to name nobody on the repo uses
 
 
 def others_on_repo(store, metas, but):
     """Everyone who has sent a handoff or published a key or rules here, leaving out the names in but."""
-    try:
-        seen = {r.split("/")[2] for r in sgit(store, "for-each-ref", "--format=%(refname)",
-                                              "refs/baton-remote/").splitlines() if r.count("/") >= 3}
-    except BatonError:
-        seen = set()
+    seen = {r.split("/")[2] for r in sgit(store, "for-each-ref", "--format=%(refname)",
+                                          "refs/baton-remote/").splitlines() if r.count("/") >= 3}
     return sorted(set(base_name(w) for w in set(metas) | seen) - set(but))
+
+
+def say_who(me, others):
+    """Your other machine is approved, so a push that names nobody is never sent unencrypted, nor to someone new."""
+    return ("%s it's for: %s, and you've approved another machine of yours. Only for you: `baton push --to %s`. "
+            "For a teammate: `baton push --to <name>`" % (WHO_IS_IT_FOR, others, me))
 
 
 def unknown_recipient_ok(enc_info, to, args):
@@ -1553,7 +1557,22 @@ def plan_encryption(root, cfg, to):
         classic.append(me)
     # Only for you: you named yourself, or nobody else uses baton here. With others on the repo a push that names
     # nobody may be meant for them, and one who has no key yet couldn't open a conversation encrypted to you alone.
-    just_you = base_name(to) == me if to else not others_on_repo(store, metas, [me])
+    approved = bool(own or own_why or own_classic)      # own_why: approved, then changed or gone
+    if to:
+        just_you = base_name(to) == me
+    else:
+        try:
+            others = others_on_repo(store, metas, [me])
+        except BatonError:
+            if approved:
+                return None, say_who(me, "baton couldn't check who else is on this repo"), []
+            others = [""]
+        just_you = not others
+        if approved:    # anyone who can push can add a "teammate" too, so someone new is only sent to by name
+            known = load_known_keys()
+            new_here = [w for w in others if w not in known and published_keys(store, metas, w)]
+            if new_here:
+                return None, say_who(me, "%s is new here" % ", ".join(new_here[:5])), []
     if own_new and (own or not just_you):
         say("baton ▸ your other machine (%s) published a key. To let it read your handoffs, run here: "
             "baton keys trust %s" % (", ".join(own_new), me), err=True)
@@ -1584,7 +1603,10 @@ def plan_encryption(root, cfg, to):
         elif to:
             why = err
             if err and "hasn't published" in err and who not in metas:
-                others = others_on_repo(store, metas, [me, who])
+                try:
+                    others = others_on_repo(store, metas, [me, who])
+                except BatonError:
+                    others = sorted(set(base_name(w) for w in metas) - {me, who})
                 if others:
                     why += (". " + UNKNOWN_RECIPIENT + " %s uses baton on this repo yet, but %s does: if that's who you "
                             "meant, send with `--to %s` (and `baton init --partner %s` to make it the default)"
@@ -1600,8 +1622,9 @@ def plan_encryption(root, cfg, to):
         return None, ("no other key is on this repo yet. Run `baton setup` in it on your other computer, or have your "
                       "teammate do it"), []
     if why or (len(names) < 2 and not just_you):
-        return None, why or blocked or ("no teammate has published an encryption key yet" + (
-            ". To encrypt it to your own machines only: --to %s" % me if own else "")), []
+        if approved and not to and not blocked:
+            return None, say_who(me, "%s can't open an encrypted handoff yet" % ", ".join(others[:5])), []
+        return None, why or blocked or "no teammate has published an encryption key yet", []
     return keys, names, classic
 
 
@@ -1615,13 +1638,50 @@ def enc_strength(names, classic, me):
         "run `baton keys upgrade`" if classic == [me] else "`baton keys upgrade` fixes it")
 
 
+KEY_ENDING = 12     # characters to compare: too many to make a lookalike key for
+
+
+def trust_own_machine(who, pubs, known, ending):
+    """Approve another machine of yours, each key by its ending: anyone who can push can publish one under your name."""
+    had = known.get(who) or {}
+    new = {m: v for m, v in pubs.items() if v[0] not in had.values()}
+    if ending:
+        end = ending.strip().lstrip("….").lower()
+        if len(end) < KEY_ENDING:
+            die("give the last %d characters of the key that `baton keys` shows on your other machine" % KEY_ENDING)
+        picked = {m: v for m, v in new.items() if v[0].endswith(end)}
+        if not picked and not any(v[0].endswith(end) for v in pubs.values()):
+            die("no key under your name on this repo ends in %s. Run `baton setup` in this repo on your other machine "
+                "first" % clean(end))
+    elif new and tty():
+        say("baton ▸ on your other machine, run `baton keys` and compare the end of \"your key\"")
+        picked = {m: v for m, v in sorted(new.items())
+                  if confirm("  Does it end in %s (%s)?" % (v[0][-KEY_ENDING:], v[1]), default=False)}
+    elif new:
+        die("check the key first: on your other machine `baton keys` shows \"your key\". If its ending is here, approve it:\n"
+            + "\n".join("    baton keys trust %s %s      (%s)" % (who, v[0][-KEY_ENDING:], v[1]) for _, v in sorted(new.items())))
+    else:
+        picked = {}
+    if new and not picked and not ending:
+        say("baton ▸ nothing approved. A key under your name that isn't yours means someone else can push to this repo as you")
+        return 1
+    known[who] = dict({m: v[0] for m, v in pubs.items() if v[0] in had.values()}, **{m: v[0] for m, v in picked.items()})
+    save_known_keys(known)
+    for m, pub in sorted(known[who].items()):
+        say("baton ▸ your machine %s is approved: its key ends in %s" % (pubs[m][1], pub[-KEY_ENDING:]))
+    if picked:
+        say("  · handoffs only for you are now encrypted, and that machine can open them. Approve this one there too, "
+            "for the way back: baton keys trust %s" % who)
+    return 0
+
+
 def cmd_keys(args):
     cfg = load_config()
     if args.action == "upgrade":
         return keys_upgrade(cfg)
     if args.action == "trust":
         if not args.name:
-            die("baton keys trust <teammate>")
+            die("baton keys trust <teammate>, or your own name for your other machine")
         root = repo_root(Path(os.getcwd()))
         if not root:
             die("run inside the shared repo.")
@@ -1645,14 +1705,12 @@ def cmd_keys(args):
             return 0
         if not pubs:
             die("%s hasn't published a key%s." % (who, " from another machine" if who == base_name(cfg["name"]) else ""))
+        if who == base_name(cfg["name"]):
+            return trust_own_machine(who, pubs, known, args.ending)
         known[who] = {m: pub for m, (pub, _) in pubs.items()}
         save_known_keys(known)
         for m, (pub, label) in sorted(pubs.items()):
             say("baton ▸ now trusting %s's key on %s: %s…%s" % (who, label, pub[:10], pub[-6:]))
-        if who == base_name(cfg["name"]):
-            say("  · check that `baton keys` over there shows the same ending\n"
-                "  · handoffs only for you are now encrypted, and that machine can open them. Run "
-                "`baton keys trust %s` there too, for the way back" % who)
         return 0
     mine = my_age_key()
     say("your key:   %s" % (mine or "none (install age: %s)" % AGE_INSTALL))
@@ -2415,6 +2473,10 @@ def cmd_push(args, push=True):
                 if args.auto:
                     notify("baton couldn't hand off", "Not sent, only saved locally: %s." % enc_info)
                 die("not sent: encryption is required and %s.\n  The conversation is backed up: %s" % (enc_info, local))
+            if not enc_keys and enc_info.startswith(WHO_IS_IT_FOR):
+                if args.auto:
+                    notify("baton couldn't hand off", "Not sent, only saved locally: %s." % enc_info)
+                die("not sent: %s.\n  The conversation is backed up: %s" % (enc_info, local))
             if not enc_keys and not unknown_recipient_ok(enc_info, to, args):
                 if args.auto:
                     notify("baton couldn't hand off", "Not sent, only saved locally: %s."
@@ -9230,8 +9292,9 @@ def main(argv=None):
     sub.add_parser("relay", help="where your relays are: which step is done, active or next").set_defaults(fn=cmd_relay)
     p = sub.add_parser("keys", help="your encryption key and the teammate keys you trust")
     p.add_argument("action", nargs="?", choices=["trust", "upgrade"],
-                   help="trust: accept a teammate's published keys; upgrade: switch to a post-quantum key")
+                   help="trust: accept a teammate's published keys, or your other machine's; upgrade: switch to a post-quantum key")
     p.add_argument("name", nargs="?")
+    p.add_argument("ending", nargs="?", help="for your own machine: the end of the key `baton keys` shows there")
     p.set_defaults(fn=cmd_keys)
     p = sub.add_parser("inbox", help="what's waiting for you, running, done or sent - across all your repos")
     p.add_argument("action", nargs="?", choices=["pick"])
