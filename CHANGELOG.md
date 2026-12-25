@@ -12,11 +12,11 @@
 - **You're told when an automatic handoff is held back.** If encryption is required and your teammate has no key, their
   key changed, or nobody on the repo uses that name, nothing was sent and only a log file said so. On macOS and Linux
   a notification now says why. The conversation is still backed up locally.
-- **A key or password in a relay step is now redacted.** The text you gave `baton push --relay` was sent as you typed
-  it, readable in the repo by anyone with access. It's now cleaned like notes and briefs, and a key that came in with
-  an older handoff isn't passed on. If you ever put a real key in a relay step, change that key.
+- **A key baton recognizes in a relay step is now redacted.** The text you gave `baton push --relay` was sent as you
+  typed it, readable in the repo by anyone with access. It's now cleaned like notes and briefs, and one that came in
+  with an older handoff isn't sent again in your next handoff. If you ever put a real key in a relay step, change it.
 - The README, reference and guide now say what redaction covers (the conversation, brief, notes and relay steps, not
-  your code) and which settings let a handoff go to a repo baton can't confirm is private.
+  your code) and when a handoff can go to a repo baton can't confirm is private.
 - **`baton guide` follows `baton init --auto`.** It said baton hands off on its own even when you had set `off` or
   `snapshot`.
 - **The pickup warning no longer misses a file you've changed too.** `baton pull --preview` and the heads-up

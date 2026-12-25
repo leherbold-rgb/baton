@@ -2246,6 +2246,15 @@ class SetupPublishesYourKey(unittest.TestCase):
         # Code is different: it arrives exactly as it was, so the docs never promise it's redacted
         self.assertIn(key, self.git(self.d, "--git-dir=" + str(self.remote), "cat-file", "blob", "refs/heads/baton/cory:wip.txt"))
 
+    def test_your_policy_text_is_never_published(self):
+        cory, key = self.clone("cory"), baton.TRY_SECRET
+        self.baton(cory, "setup", "--name", "cory", "--partner", "dana", "--continue", "off")
+        self.baton(cory, "policy", "--add-stop", "using " + key)
+        self.baton(cory, "cloud", "announce", "--for", "dana")
+        self.baton(cory, "lend", "dana", "--runs-per-day", "2")
+        self.assertEqual(self.policy("cory")["lend"]["dana"]["runs_per_day"], 2)      # the rules did get there
+        self.assertNotIn(key, json.dumps(self.policy("cory")))
+
     def test_a_key_already_in_a_relay_isnt_sent_again(self):
         """baton 0.12.1 and older sent relay steps as typed; "redact": false still does."""
         cory, dana, key = self.clone("cory"), self.clone("dana"), baton.TRY_SECRET

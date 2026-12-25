@@ -36,10 +36,10 @@ runs `baton setup`, which:
 Restart Claude Code or reload the VS Code window afterwards. Both of you need push access to the
 project repo. Requires git and Python 3.8+ (both ship with macOS's command line tools), plus the GitHub CLI
 (`gh`, logged in) for GitHub remotes: baton uses it to confirm a repo is private before pushing,
-and won't push if it can't. baton can't ask GitLab, Bitbucket or other hosts, so for those run
-`baton init --private` inside the repo once to confirm its remote is private (only that remote is
-trusted; `baton init --private off` takes it back). To push anywhere without checking, set
-`"allow_unverified": true` in `~/.baton/config.json`.
+and won't push if it can't ([exceptions](#threat-model)). baton can't ask GitLab, Bitbucket or other
+hosts, so for those run `baton init --private` inside the repo once to confirm its remote is private
+(only that remote is trusted; `baton init --private off` takes it back). To push wherever baton can't
+check, set `"allow_unverified": true` in `~/.baton/config.json`.
 
 ## Use
 
@@ -446,17 +446,19 @@ treats every handoff as untrusted input:
   every pull for you to review.
 
 Secrets are redacted from the conversation and from what you write for a handoff (brief, notes, relay
-steps) before they leave your machine. Your code is not redacted: it's sent as it is, except git-ignored
-files and new files whose names look like secrets (`.env`, `*.pem` and similar), which stay behind.
+steps) before they leave your machine, unless you set `"redact": false` in `~/.baton/config.json`.
+Your code is not redacted: it's sent as it is, except git-ignored files and new files whose names look
+like secrets (`.env`, `*.pem` and similar), which stay behind.
 Redaction is pattern-based, so only use private repos with people you trust.
 
-A handoff only goes to a repo baton can confirm is private, unless you decide otherwise:
+A handoff only goes to a repo baton can confirm is private, with these exceptions:
 
 - `baton init --private` vouches for one remote on a host baton can't ask (GitLab, Bitbucket).
 - `"allow_unverified": true` in `~/.baton/config.json` sends when baton can't check. A GitHub repo it knows
   is public is still refused.
 - `"allow_public": true` there turns the check off, for public repos too.
-- In a Claude cloud session, which often can't check, baton warns and sends.
+- A Claude cloud session that can't check a GitHub repo warns and sends.
+- A remote that's a folder on disk (a local path or `file://`) is never checked, wherever that folder is.
 
 ## What a handoff costs
 

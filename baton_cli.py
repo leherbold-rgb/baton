@@ -6563,8 +6563,10 @@ LENDING YOUR USAGE (when you're the one being woken)
   baton policy                         what an unattended agent on your usage may do (--add-stop "...")
 
 SAFETY NETS
-  Secrets baton recognizes are redacted from the conversation, brief, notes and relay steps. Code is sent as it is.
-  Handoffs only go to repos baton can confirm are private, unless you vouch for one or turn the check off.
+  Secrets baton recognizes are redacted from the conversation, brief, notes and relay steps, unless you set
+  "redact": false. Code is sent as it is.
+  Handoffs only go to repos baton can confirm are private, unless you vouch for one or turn the check off. A Claude
+  cloud session that can't check warns and sends; a remote that's a folder on disk is never checked.
   Anything baton replaces is backed up first (~/.baton/backups); `baton undo` reverses a pull.
 
 SETUP AND MAINTENANCE
@@ -7863,7 +7865,8 @@ def view_html(root, store, ref, meta, who, brief):
                             for x in t.get("tools") or [])
             out.append("<div class='turn %s'><div class='who'>%s</div>%s%s</div>" % (
                 t["role"], _esc(who if t["role"] == "user" else ai), _esc(t["text"]), tools))
-    out += ["<p class='note'>Secrets baton recognized in the brief and conversation were redacted before this left %s's machine; code is shown as it is. Made by baton %s.</p></main></html>" % (_esc(who), VERSION)]
+    out += ["<p class='note'>baton redacts the secrets it recognizes in a brief and conversation before sending, unless the "
+            "sender turned that off. Code is shown as it is. Made by baton %s.</p></main></html>" % VERSION]
     return "\n".join(out)
 
 
@@ -8456,7 +8459,8 @@ MCP_TOOLS = [
     {"name": "baton_handoff",
      "description": "Hand this work to a teammate (or their AI): your conversation, the uncommitted code and a brief you "
                     "write now. Call with preview: true first, show the user the result, and send (preview: false) only "
-                    "when they agree. Secrets baton recognizes are redacted from the conversation and brief, not from code. "
+                    "when they agree. Secrets baton recognizes are redacted from the conversation and brief (unless the "
+                    "user turned that off), not from code. "
                     "The preview says whether the conversation is encrypted for the recipient.",
      "inputSchema": {"type": "object", "required": ["cwd", "goal", "next_steps"], "properties": {
          "cwd": _CWD,
