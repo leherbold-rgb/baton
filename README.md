@@ -192,12 +192,13 @@ you're using Claude yourself, or while your computer is busy.
   of the repo today can't be decrypted by a future quantum computer; older age falls back
   to classic X25519. The receipt says which one each handoff got; `baton keys upgrade` moves
   an older key to post-quantum, and `baton init --encrypt pq-only` never sends a classic copy. baton creates a key for each person; a teammate's key is pinned the first time
-  baton sees it, and baton refuses to send if it ever changes unexpectedly. This needs
+  you send to them by name, or push after they've handed off, and baton refuses to send if it ever changes unexpectedly. This needs
   [age](https://age-encryption.org) (`brew install age`). Without it, baton tells you clearly that
   the conversation is readable by anyone with repo access.
 - **Your teammate needs a key before you hand off.** They publish one by running `baton setup` inside
   the shared repo with age installed. Hand off before that, and the conversation goes unencrypted
-  (the receipt and the preview before sending say so). To refuse instead: `baton init --encrypt required`.
+  (the receipt and the preview before sending say so), unless it came to you encrypted: then baton won't send it.
+  To always refuse: `baton init --encrypt required`.
 - **The code, the brief and the handoff's details are not encrypted.** Anyone who can read the repo can read your
   uncommitted code (just like a pushed branch), the brief or `--note`, `baton ask` messages, the last test
   command from the conversation, and details such as file names, folder paths and times. A teammate's AI working

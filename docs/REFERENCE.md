@@ -412,12 +412,19 @@ add one under your name. Without a terminal, give the ending yourself: `baton ke
 
 - **Until you approve it, a push that names nobody goes unencrypted,** unless a teammate on the repo has a key. The
   preview and the receipt say so, and how to change it. `baton init --encrypt required` makes baton refuse instead.
+  If you've never sent to that teammate, baton says it's encrypting to them. Anyone who can push can publish a key, so
+  a new one is only used when the conversation would otherwise go unencrypted, and isn't remembered until you name them
+  (`--to eli`), run `baton keys trust eli`, or push after they've handed off here.
 - **Once you have, a push that names nobody is never sent unencrypted.** If nobody else uses baton on the repo, it's
   encrypted to your machines. If others do, but none of them has a key yet or one is new to you, baton asks you to say
   who it's for: `baton push --to leo` for yourself, `baton push --to eli` for Eli. An automatic handoff isn't sent then,
   only saved on your computer, and you get a notification. A `--partner` set at setup counts as naming someone.
 - **If an approved machine's key changes or disappears from the repo, handoffs for just you stop** until you run
   `baton keys trust leo` again. Otherwise someone who can push could turn your encryption off.
+- **A conversation that reached you encrypted is never sent on unencrypted,** back to you or to anyone else. Approve
+  the machine it came from, or have the teammate run `baton setup` with age installed; until then it's only saved on your
+  computer. Only turning encryption off yourself (`baton init --encrypt off`) changes that. baton remembers this per
+  session, on the machine that pulled it: a copy you fork into a new session isn't covered.
 - A handoff to a teammate is encrypted to them and to the machines of yours you've approved.
 - Teammates see your new machine as new, not as a changed key. Their baton keeps using the keys
   they already trust and tells them to run `baton keys trust leo` to add it.

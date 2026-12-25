@@ -9,6 +9,13 @@
 - **With another machine approved, a push that names nobody is never sent unencrypted.** If others
   are on the repo but none has a key yet, or one is new to you, baton asks you to add `--to <name>`. If your approved machine's key changes or
   disappears from the repo, handoffs for just you stop until you run `baton keys trust <you>` again.
+- **A conversation that came to you encrypted is no longer sent on unencrypted.** Handing back from a computer that hadn't
+  approved the other one, or handing a teammate's conversation to someone without a key, used to put it in the repo for
+  everyone with access. baton now refuses, saves it on your computer and says what to run. This covers
+  conversations you pull from this version on; `baton init --encrypt off` still sends everything unencrypted.
+- **A teammate who has run `baton setup` but never handed off now counts.** A push that named nobody said "no teammate has
+  published an encryption key yet" and went unencrypted. Now it's encrypted to them, and baton says so because you've
+  never sent to them before. If someone you know can already read the handoff, a new key is only pointed out, not added.
 - **`baton keys trust <you>` now shows the end of each key and asks.** It used to approve every key published under your
   name at once, and anyone who can push to the repo can publish one. In a script, add the last 12 characters of the key.
 - **An encrypted handoff no longer shows its title or your last prompt to everyone with repo access.** They were

@@ -1741,18 +1741,26 @@ def unknown_recipient_ok(enc_info, to, args):
                    "UNENCRYPTED?" % to, default=False)
 
 
-def plan_encryption(root, cfg, to):
+def came_encrypted(store, ref):
+    """Is this handoff's conversation encrypted? Once you've opened it, it must not go back out in the open."""
+    return any(git_ok("--git-dir=%s" % store, "cat-file", "-e", ref + ":session.jsonl" + x) for x in (".age", ".pq.age"))
+
+
+def plan_encryption(root, cfg, to, private=False):
     """plan_or_reason, except that nothing on the way there sends a handoff for just you, or for nobody by name,
-    unencrypted once you've approved another machine of yours. Turning encryption off yourself still does."""
-    keys, info, classic = plan_or_reason(root, cfg, to)
+    unencrypted once you've approved another machine of yours; nor a conversation that came to you encrypted
+    (private), whoever it's for. Turning encryption off yourself still does."""
+    keys, info, classic = plan_or_reason(root, cfg, to, private)
     me = base_name(cfg["name"])
-    if (not keys and (not to or base_name(to) == me) and cfg.get("encrypt", "auto") != "off"
-            and not any(x in info for x in ("CHANGED", "NEW machine", WHO_IS_IT_FOR)) and load_known_keys().get(me)):
-        info = "%s, because you've approved another machine of yours, and %s" % (NOT_IN_THE_OPEN, info)
+    if (not keys and cfg.get("encrypt", "auto") != "off"
+            and not any(x in info for x in ("CHANGED", "NEW machine", WHO_IS_IT_FOR))
+            and (private or ((not to or base_name(to) == me) and load_known_keys().get(me)))):
+        info = "%s, because %s, and %s" % (NOT_IN_THE_OPEN, "this conversation came to you encrypted" if private else
+                                           "you've approved another machine of yours", info)
     return keys, info, classic
 
 
-def plan_or_reason(root, cfg, to):
+def plan_or_reason(root, cfg, to, private=False):
     """Who a handoff's conversation will be encrypted to.
 
     Returns (recipient keys, names, classic): classic names the people whose copy uses a classic (not
@@ -1807,7 +1815,12 @@ def plan_or_reason(root, cfg, to):
     if own_new and (own or not just_you):
         say("baton ▸ your other machine (%s) published a key. To let it read your handoffs, run here: "
             "baton keys trust %s" % (", ".join(own_new), me), err=True)
-    targets = [base_name(to)] if to else sorted(set(base_name(w) for w in metas) - {me})
+    if to:
+        targets, unvouched = [base_name(to)], []
+    else:       # who has handed off here, and people you know. A key that's only published: see below
+        known = load_known_keys()
+        targets = sorted((set(base_name(w) for w in metas) | set(w for w in others if w in known)) - {me})
+        unvouched = [w for w in others if w and w == slug(w) and w not in targets and published_keys(store, metas, w)]
     blocked = None      # a key that CHANGED or a NEW machine: with no --to too, never fall back to plaintext over it
     for who in targets:
         if who == me:
@@ -1842,6 +1855,24 @@ def plan_or_reason(root, cfg, to):
                     why += (". " + UNKNOWN_RECIPIENT + " %s uses baton on this repo yet, but %s does: if that's who you "
                             "meant, send with `--to %s` (and `baton init --partner %s` to make it the default)"
                             % (who, ", ".join(others[:5]), others[0], others[0]))
+    if unvouched and not blocked:
+        # Anyone who can push can publish a key under any name. So one you've never sent to only ever takes the place
+        # of sending in the open, is always named on screen, and isn't pinned.
+        new_here, trust = ", ".join(unvouched[:5]), ", ".join("baton keys trust %s" % w for w in unvouched[:5])
+        if len(names) > 1:
+            say("baton ▸ %s has a key here but you've never sent to them, so they won't be able to read this. If you "
+                "know them, run: %s" % (new_here, trust), err=True)
+        elif mode == "auto" and not private:
+            for who in unvouched:
+                got = [pub for _, (pub, _) in sorted(published_keys(store, metas, who).items())]
+                keys += got
+                names.append(who)
+                if any(not is_pq_key(k) for k in got):
+                    classic.append(who)
+            say("baton ▸ encrypting to %s, who you've never sent to: better than readable by everyone with repo access. "
+                "If you know them, run: %s" % (new_here, trust), err=True)
+        else:
+            return None, ("%s is new here. If it's for them, name them: `baton push --to %s`" % (new_here, unvouched[0])), []
     if just_you and not own:
         if own_why:         # an approved machine's key changed or is gone: never fall back to plaintext over it
             return None, own_why, []
@@ -2704,7 +2735,7 @@ def cmd_push(args, push=True):
             say("baton: %s isn't a git repo, so this is a local backup only." % cwd, err=True)
         enc_keys, enc_info, enc_classic = (None, None, [])
         if push and root and transcript:
-            enc_keys, enc_info, enc_classic = plan_encryption(root, cfg, to)
+            enc_keys, enc_info, enc_classic = plan_encryption(root, cfg, to, bool(load_state(sid).get("came_encrypted")))
             if not enc_keys and (cfg.get("encrypt") in ("required", "pq-only") or "CHANGED" in (enc_info or "")
                                  or "NEW machine" in (enc_info or "")):
                 if args.auto:
@@ -3552,6 +3583,11 @@ def cmd_pull(args):
             "stash": stash_after if stash_after and stash_after != stash_before else None}
     hints = setup_hints(root, old["head"], code["wip"], meta) if code else []
 
+    reader = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
+    if ((args.cloud or getattr(args, "briefing", False)) and SID_RX.match(reader) and meta.get("session")
+            and came_encrypted(store, ref) and session_text(store, ref) is not None):
+        # the Claude session running this reads the conversation in the briefing
+        save_state(reader, dict(load_state(reader), came_encrypted=True))
     if args.cloud:
         save_undo(root, undo)
         remember_relay(root, cfg, meta)
@@ -3592,7 +3628,8 @@ def cmd_pull(args):
         del IMPORT_NOTES[:]
         undo["transcript"]["backup"] = latest_replaced(root, sid) if undo["transcript"]["existed"] else None
         st = load_state(sid)
-        st.update({"pulled_ts": meta.get("created_ts"), "pulled_from": who, "held_by": None})
+        st.update({"pulled_ts": meta.get("created_ts"), "pulled_from": who, "held_by": None,
+                   "came_encrypted": came_encrypted(store, ref)})
         save_state(sid, st)
         pend = BATON_HOME / "pending"
         pend.mkdir(parents=True, exist_ok=True)
@@ -3681,7 +3718,8 @@ def hand_to_other_agent(root, store, ref, meta, who, brief, notes, target, launc
         try:
             native = install_for_agent(target, root, meta, raw, who)
             st = load_state(native[0])      # so handing it back isn't mistaken for a clash with the sender
-            st.update({"pulled_ts": meta.get("created_ts"), "pulled_from": who, "held_by": None})
+            st.update({"pulled_ts": meta.get("created_ts"), "pulled_from": who, "held_by": None,
+                       "came_encrypted": came_encrypted(store, ref)})
             save_state(native[0], st)
             src =agent_name(AGENT_OF_FORMAT.get(session_format(meta), "claude"))
             tick("conversation", "%s session %s%s" % (agent_name(target), short(native[0]),
