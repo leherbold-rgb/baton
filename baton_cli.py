@@ -2876,9 +2876,8 @@ def cmd_push(args, push=True):
     prefix = cfg.get("ref_prefix") or ""
     say("baton ▸ %s" % ("handed off%s" % (" to " + to if to else "") if pushed else "backed up locally"))
     if meta["session"]:
-        extra_bits = ["%d messages" % meta["session"]["messages"]]
-        if redactions:
-            extra_bits.append("%d secret(s) redacted" % redactions)
+        count = meta["session"]["messages"]
+        extra_bits = ["%d message%s" % (count, "" if count == 1 else "s")]
         if pushed and transcript:
             extra_bits.append("sent %s%s" % (human(sent), ", only what's new since the last handoff" if sent < nbytes else ""))
         tick("conversation", "%s \"%s\" · %s" % (short(sid), meta["session"]["title"] or "untitled", " · ".join(extra_bits)))
@@ -2902,11 +2901,11 @@ def cmd_push(args, push=True):
         tick("code", "%s @ %s %s%s" % (code["branch"] or "detached", short(code["head"]), dirty,
                                        " → %s/%sbaton/%s" % (cfg["remote"], prefix, cfg["name"]) if pushed else ""))
         if code["skipped"]:
-            tick("kept here", "%s (look like secrets; untracked files like these never leave this machine)"
+            tick("kept here", "%s (untracked and look like secrets, so not sent)"
                  % ", ".join(code["skipped"]), mark="!")
     if pushed:
-        tick("verified", "both refs are on %s" % cfg["remote"] if verified else
-             "couldn't read the refs back from %s; run `baton list` to check" % cfg["remote"],
+        tick("verified", "the whole handoff is on %s" % cfg["remote"] if verified else
+             "couldn't confirm the handoff is on %s; run `baton list` to check" % cfg["remote"],
              mark="✓" if verified else "!")
     tick("backup", str(local))
     if pushed:
@@ -2918,8 +2917,8 @@ def cmd_push(args, push=True):
             tick("next", "%s:  %s%s" % ("you run" if to == "you" else "%s runs" % (to or "your teammate"), theirs,
                                         "" if to or cfg["name"] != load_config()["name"] else "  (or, %s)" % mine), mark="→")
         if to and first_handoff_to(root, to):
-            tick("new here?", "%s has never handed off on this repo. Send them this one line: it installs baton, "
-                 "clones the repo if needed, and picks this up:\n                  %s"
+            tick("new here?", "%s has never handed off on this repo. Send them this line: it installs baton, "
+                 "clones the repo if needed and picks this up:\n                  %s"
                  % (to, join_line(cfg, pickup_link(root, cfg))), mark="→")
         targets = wake_targets(cfg, to, auto_only=args.auto and not getattr(args, "wake", False))
         route = meta.get("route")
@@ -2979,17 +2978,17 @@ def preflight_lines(cfg, code, stats, nbytes, transcript, brief, enc_keys, enc_i
         out.append("  files         %d uncommitted file(s)%s" % (len(ch), (": " + ", ".join(ch[:6]) + (" +%d more" % (len(ch) - 6)
                                                                                          if len(ch) > 6 else "")) if ch else ""))
         if code.get("skipped"):
-            out.append("  kept here     %s (look like secrets)" % ", ".join(code["skipped"]))
+            out.append("  kept here     %s (untracked and look like secrets, so not sent)" % ", ".join(code["skipped"]))
     if transcript:
         out.append("  conversation  %s, %s" % (human(nbytes), "encrypted so only %s can read it (%s)" % (
             " and ".join(enc_info), enc_strength(enc_info, list(enc_classic), base_name(cfg["name"])))
-            if enc_keys else "NOT encrypted (%s)" % enc_info))
+            if enc_keys else "NOT encrypted: %s" % enc_info))
     total = sum(stats.values()) if stats else 0
     out.append("  redacted      %s" % (", ".join("%s ×%d" % (k, v) for k, v in sorted(stats.items(), key=lambda kv: -kv[1]))
                                        if total else "nothing matched a secret pattern"))
     if brief:
         first = next((l.strip("#*- ").strip() for l in brief.splitlines() if l.strip("#*- ").strip()), "")
-        out.append("  brief         %s (readable by anyone who can read the repo)" % first[:80])
+        out.append("  brief         %s (readable by anyone who can read the repo)" % first.replace("**", "")[:80])
     if test:
         out.append("  last test     %s (readable by anyone who can read the repo)" % " ".join(test["cmd"].split()))
     return out
@@ -3729,14 +3728,14 @@ def cmd_pull(args):
     say("baton ▸ took over from %s%s\n%s" % (who, "" if sid else " (code + brief, no conversation)", describe(meta, brief)))
     say("")
     if code:
-        tick("code", "%s @ %s%s" % (code.get("branch") or "detached", short(code["head"]),
-                                    " + %d uncommitted file(s), restored unstaged" % len(code["changed"]) if code.get("changed") else ""))
-    tick("your work", next((n for n in notes if "stash" in n), "nothing uncommitted, nothing to put aside"))
+        tick("code", "their code is in place%s" % ("; their uncommitted changes are uncommitted here too"
+                                                   if code.get("changed") else ""))
+    tick("your work", next((n for n in notes if "stash" in n), "nothing to put aside"))
     for n in notes:
         if "stash" not in n:
             tick("note", n, mark="!")
     if sid:
-        tick("conversation", "imported with paths rewritten for this machine")
+        tick("conversation", "imported, with file paths changed to yours")
     for line in checks_lines(meta.get("checks")):
         bad = " - failed" in line or "edited after" in line or line.startswith("Changed but") or line.startswith("No test")
         tick("checked", line.replace("`", ""), mark="!" if bad else "✓")
@@ -3746,12 +3745,12 @@ def cmd_pull(args):
     if risky:
         tick("review", "these can run code on your machine, look before running anything: %s"
              % ", ".join(risky[:12]) + (" +%d more" % (len(risky) - 12) if len(risky) > 12 else ""), mark="!")
-    tick("undo", "baton undo  (puts everything back the way it was before this pull)", mark="↺")
+    tick("undo", "baton undo  (reverses this pull)", mark="↺")
+    tick("hand back", "when you're done: /handoff in Claude, or baton push%s" % (
+        " (it goes back to %s)" % back_to if back_to else ""), mark="→")
     if sid:
         tick("resume", "cd %s && claude --resume %s" % (shell_quote(str(dest_cwd)), shell_quote(sid)), mark="→")
         say("                  (VS Code: open the folder, then pick it from Claude's past conversations)")
-    tick("hand back", "/handoff in Claude, or baton push%s" % (": it goes back to %s" % back_to if back_to else ""),
-         mark="→")
     if not getattr(args, "branch_as", None) and not os.environ.get("BATON_NIGHT") and os.environ.get("CLAUDE_CODE_REMOTE") != "true":
         # never in watch, night or cloud runs: a teammate's command only runs when a person here says yes
         offer_proof(root, cfg, who, meta, dest_cwd or session_dest(root, meta),
@@ -3815,7 +3814,7 @@ def hand_to_other_agent(root, store, ref, meta, who, brief, notes, target, launc
         except (OSError, ValueError, BatonError) as e:
             tick("conversation", "couldn't write a %s session (%s); the briefing has the conversation" % (agent_name(target), e), mark="!")
     tick("briefing", str(f))
-    tick("undo", "baton undo  (puts everything back the way it was before this pull)", mark="↺")
+    tick("undo", "baton undo  (reverses this pull)", mark="↺")
     hand_back = "baton push --agent %s" % target if target != "any" else "baton push --agent <your tool> --brief <notes.md>"
     if native:
         tick("resume", native[2], mark="→")
@@ -3888,9 +3887,9 @@ def print_preview(pv, who):
         say("  your branch would fast-forward %d commit(s)" % pv["behind"])
     if pv["diverged"]:
         say("  ! your local branch has commits %s doesn't: pull would stop (or --force keeps yours on a backup branch)" % who)
-    say("  uncommitted changes coming in:" if pv["stat"] else "  no uncommitted changes coming in")
+    say("\n  uncommitted changes coming in:" if pv["stat"] else "\n  no uncommitted changes coming in")
     for line in pv["stat"].splitlines():
-        say("    " + line)
+        say("    " + line.strip())
     if pv["collisions"]:
         say("  ! these are also changed in your working tree (yours would be stashed): " + ", ".join(pv["collisions"][:20]))
 
@@ -3967,7 +3966,7 @@ def cmd_undo(args):
             rmtree(tp.with_suffix(""))
     f.unlink()
     say("baton ▸ undid the pull from %s" % u["who"])
-    tick("code", "back on %s%s" % (old.get("branch") or "detached HEAD", ", your stashed changes re-applied" if u.get("stash") else ""))
+    tick("code", "back on %s%s" % (old.get("branch") or "detached HEAD", ", with your own uncommitted changes" if u.get("stash") else ""))
     if t:
         tick("conversation", "restored your previous copy" if t.get("existed") else "removed the imported copy")
     return 0
@@ -5146,7 +5145,7 @@ def cmd_doctor(args):
     install_ok = (CLAUDE_HOME / "settings.json").exists() and str(SELF) in (CLAUDE_HOME / "settings.json").read_text(encoding="utf-8")
     say("baton %s doctor" % VERSION)
     check(install_ok, "Claude Code hooks + statusline", "" if install_ok else "not installed", "run: baton setup")
-    check(bool(shutil.which("gh")) or None, "GitHub CLI", "" if shutil.which("gh") else "needed to confirm GitHub repos are private before pushing")
+    check(bool(shutil.which("gh")) or None, "GitHub CLI", "" if shutil.which("gh") else "not installed (optional: makes the private-repo check more reliable)")
     bad = []
     for r in roots:
         say("")
@@ -7109,12 +7108,14 @@ def cmd_setup(args):
                                        ", partner '%s'" % cfg["partner"] if cfg.get("partner") else ""))
     if with_claude:
         skills = " and ".join(installed_skills())
-        say("  ✓ Claude Code statusline, PreCompact + SessionStart hooks%s" % (", " + skills if skills else ""))
+        say("  ✓ added to Claude Code: statusline, hooks%s" % (", " + skills if skills else ""))
         if cfg["auto_action"] == "off":
             say("  · automatic handoffs are off (baton init --auto push turns them on)")
         else:
-            say("  ✓ auto %s at %s%% of %s" % ("handoff" if cfg["auto_action"] == "push" else "snapshot (local backup only)",
-                                               cfg["threshold"], ", ".join(cfg["watch"])))
+            limits = {"context": "context", "five_hour": "5-hour limit", "seven_day": "weekly limit"}
+            say("  ✓ auto %s at %s%% of your %s" % (
+                "handoff" if cfg["auto_action"] == "push" else "snapshot (local backup only)", cfg["threshold"],
+                ", ".join(limits.get(w, w) for w in cfg["watch"])))
     if others:
         exe = baton_command()
         for agent, path, kind, skills in connect_targets():
@@ -7129,16 +7130,15 @@ def cmd_setup(args):
         if not with_claude and not cfg.get("agent"):
             cfg["agent"] = others[0]
             save_config(cfg)
-    say("  · works through a PRIVATE git repo you and your teammate share (baton refuses public ones)")
+    say("  · handoffs go through a PRIVATE git repo you both can push to (baton refuses public ones)")
     if my_age_key():
-        say("  ✓ conversations are encrypted to each teammate who has run baton setup too (until then, the "
-            "handoff says it isn't)")
+        say("  ✓ conversations are encrypted to teammates who have run baton setup; the handoff says so when one isn't")
     else:
-        say("  ! install age to encrypt conversations to their recipient (%s);" % AGE_INSTALL)
-        say("    until then, anyone who can read the repo can read handoff conversations")
+        say("  ! conversations are NOT encrypted until you install age (%s):" % AGE_INSTALL)
+        say("    anyone who can read the repo can read them")
     if not shutil.which("gh"):
-        say("  · GitHub CLI not found (optional: baton asks GitHub's public API whether a repo is private; gh makes "
-            "that check sturdier and adds pickup links: %s, then gh auth login)" % GH_INSTALL)
+        say("  · optional: the GitHub CLI makes the private-repo check more reliable and adds pickup links (%s, "
+            "then gh auth login)" % GH_INSTALL)
 
     roots = repos_with_sessions()
     stuck = []
@@ -7173,12 +7173,13 @@ def cmd_setup(args):
     say("")
     if pick and here:
         return setup_pickup(cfg, pick, here)
-    say("  Your teammate runs this one line (in Claude Code, type ! first):")
-    say("    " + join_line(cfg, pickup_link(here, cfg) if here and remote_url(here, cfg["remote"]) else None))
+    say("  `baton guide` shows the commands you'll use.")
     if not cfg.get("partner"):
         say("  For your own other computer, install baton there and run this inside the same repo:")
         say("    baton setup --name %s" % cfg["name"])
-    say("  Restart Claude Code (or reload the VS Code window) so the hooks load. `baton guide` shows what to use.")
+    say("  Next: restart Claude Code (or reload the VS Code window), then send your teammate this line to run")
+    say("  (in Claude Code, they type ! first):")
+    say("    " + join_line(cfg, pickup_link(here, cfg) if here and remote_url(here, cfg["remote"]) else None))
     return 0
 
 
@@ -7224,7 +7225,8 @@ def setup_continuation(cfg, args):
         if on and choice != "off":
             say("  · %s stays on. To change that: baton setup --continue local|cloud|off" % on)
         if choice is None and not announced_elsewhere(cfg) and not on:
-            say("  · %s's work won't continue on your plan. Change your mind any time: baton setup --continue local|cloud"
+            say("  · when %s runs out of usage, their work won't continue on your plan. To allow it: baton setup "
+                "--continue local|cloud"
                 % partner)
         return
     if not root:
@@ -7626,11 +7628,11 @@ def cmd_try(args):
         if TRY_SECRET in git(you, "--git-dir", str(remote), "log", "--all", "-p") or TRY_SECRET in out:
             raise BatonError("the fake API key reached the shared repo")
 
-        step(2, "%s, on their machine: what's waiting?" % TRY_MATE.capitalize(), "(a separate HOME and ~/.baton: "
-             "a second computer as far as baton can tell)")
+        step(2, "%s, on their machine: what's waiting?" % TRY_MATE.capitalize(), "(their own home folder, like a second "
+             "computer)")
         run(mate, ["inbox"], theirs)
 
-        step(3, "%s picks it up" % TRY_MATE.capitalize(), "they'd type /pickup; same thing:")
+        step(3, "%s picks it up" % TRY_MATE.capitalize(), "They'd type /pickup. The same thing in a terminal:")
         into = [] if agent == "claude" else ["--into", agent]
         run(mate, ["pull", "--no-launch", "--no-verify"] + into, theirs)
         got = try_session_file(mate, agent)
@@ -7646,7 +7648,7 @@ def cmd_try(args):
             "[redacted]" if TRY_SECRET not in raw else "THE KEY (unexpected)"))
 
         step(4, "%s finishes it and hands it back" % TRY_MATE.capitalize(),
-             "(pretend: their AI fixes overdue() and runs the test; we write that edit and those messages)")
+             "(pretend: baton writes the fix and the messages their AI would)")
         todo = theirs / "todo.py"
         todo.write_text(todo.read_text(encoding="utf-8").replace(*TRY_FIX), encoding="utf-8")
         try_continue(agent, got, str(theirs), sid if agent != "claude" else Path(got).stem)

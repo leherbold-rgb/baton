@@ -2667,6 +2667,29 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.baton(eve, "init", "--name", "eve")
         self.assertIn("encrypted for eli and sam, not you", self.baton(eve, "pull", "--from", "eli"))
 
+    def test_the_first_screens_end_with_the_next_step_and_keep_their_warnings(self):
+        cory, dana = self.clone("cory"), self.clone("dana")
+        self.baton(dana, "setup", "--name", "dana", "--partner", "cory")
+        out = self.baton(cory, "setup", "--name", "cory", "--partner", "dana").rstrip().splitlines()
+        self.assertIn("| bash -s -- --partner cory", out[-1])
+        self.assertIn("restart Claude Code", out[-3])
+        self.work(cory)
+        (cory / ".env").write_text("KEY=1\n")
+        note = ("push", "--session", self.SID, "--note", "token ghp_" + "a1B2" * 9)
+        out = self.baton(cory, *note, "--preview")
+        self.assertIn("brief         Note from cory: token", out)       # no stray ** from the brief's markdown
+        self.assertIn(".env (untracked and look like secrets, so not sent)", out)
+        out = self.baton(cory, *note, "--yes")
+        self.assertIn("· 1 message ·", out)
+        self.assertIn(".env (untracked and look like secrets, so not sent)", out)
+        self.assertIn("dana runs:  baton pull --from cory", out.rstrip().splitlines()[-1])
+        (dana / "a.txt").write_text("mine\n")
+        out = self.baton(dana, "pull", "--no-launch", "--no-verify")
+        self.assertIn("your uncommitted changes were stashed (git stash list)", out)
+        self.assertLess(out.index("hand back"), out.index("claude --resume"))
+        self.assertIn("with your own uncommitted changes", self.baton(dana, "undo"))
+        self.assertEqual((dana / "a.txt").read_text(), "mine\n")
+
     def test_small_print_about_your_own_other_computer(self):
         laptop, desk = self.clone("laptop"), self.clone("desk")
         out = self.baton(laptop, "setup", "--name", "sam")
