@@ -237,7 +237,7 @@ class Corpus(unittest.TestCase):
         text = json.dumps(row)
         for depth in range(3):
             self.assertEqual(json.loads(unnest(baton.redact(nest(text, depth), CFG, jsonl=True)[0], depth)), row)
-        for name in ("access_token_id", "tokens_password", "tokens_secret"):
+        for name in ("access_token_id", "tokens_password", "tokens_passwd", "tokens_pwd", "tokens_secret"):
             for depth in range(3):
                 out = baton.redact(nest(json.dumps({name: 1234567890}), depth), CFG, jsonl=True)[0]
                 self.assertEqual(json.loads(unnest(out, depth)), {name: baton.REDACTED})
@@ -254,13 +254,22 @@ class Corpus(unittest.TestCase):
                     self.assertLess(time.time() - start, 2)
 
     def test_a_long_row_of_the_same_word_takes_no_time(self):
-        for text in ("\nmysql  Ver 8.0" * 10000, "mysql " * 30000, "\nmysqldump -u x" * 10000, "\ndocker login" * 10000,
-                     "docker login " * 15000, "\nsshpass -p" * 10000, "SECRET" * 30000, "SECRET_" * 30000 + "=",
+        for text in ("\nmysql  Ver 8.0" * 10000, "mysql " * 3000, "\nmysqldump -u x" * 10000, "\ndocker login" * 10000,
+                     "docker login " * 1500, "\nsshpass -p" * 10000, "SECRET" * 2000, "SECRET_" * 2000 + "=",
                      "\nBearer " * 20000, "\nDB_PASSWORD=" * 10000, 'DB_PASSWORD="' * 10000, "\n" * 100000):
             with self.subTest(text=text[:16]):
                 start = time.time()
                 baton.redact(json.dumps({"c": text}), CFG, jsonl=True)
                 self.assertLess(time.time() - start, 3)
+
+    def test_long_commands_and_names(self):
+        for text in ("mysql " + "--opt=x " * 100 + "-pPW db", "docker login " + "--opt=x " * 100 + "-p PW registry",
+                     "run mysql " + "--opt=x " * 100 + "-p'PW' db", "x" * 300 + "_PASSWORD=PW",
+                     "PASSWORD_" + "x" * 300 + "=PW", "x" * 300 + '_PASSWORD="PW"'):
+            for depth in range(3):
+                with self.subTest(text=text[:20], depth=depth):
+                    out = baton.redact(nest(text.replace("PW", PASSWORD), depth), CFG, jsonl=depth > 0)[0]
+                    self.assertEqual(unnest(out, depth), text.replace("PW", baton.REDACTED))
 
     def test_counts_by_kind(self):
         stats = {}

@@ -222,7 +222,7 @@ _JSON_NUMBER = re.compile(r"(\[*)-?\d[\d.eE+\-]*([}\]]*)$")
 # Settings and counts that only have "token" in their name.
 _NAME = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z0-9_]+)(?:\\*[\"'])?\]?\s*[=:]\s*(?:\\*[\"'])?$")
 _TOKENIZER = re.compile(r"(?i)[a-z0-9_]*tokeni[sz]er(?:_?(?:name|path|type|model|class|file|config|dir))?$")
-_TOKEN_COUNT = re.compile(r"(?i)[a-z0-9_]*(?:tokens[a-z0-9_]*|token_?(?:count|limit|budget|usage|type|ids?))$")
+_TOKEN_COUNT = re.compile(r"(?i)[a-z0-9_]*(?:tokens(?:_?(?:used|in|out|left|remaining|total|count|limit))?|token_?(?:count|limit|budget|usage|type|ids?))$")
 _CREDENTIAL = re.compile(r"(?i)secret|passw|key|auth|access")
 
 
@@ -333,13 +333,15 @@ def _redact_quoted(pat, shortest, text):
 
 
 # FOO_SECRET=..., api_key: "...", PASSWORD = '...'
-NAMED_SECRET = re.compile(r"(?i)\b(" + _SECRET_NAME + r"(?:\\*[\"'])?\s*[=:]\s*(?:\\*[\"'])?)([^\s\"'\\,;)]{8,})")
+NAMED_SECRET = re.compile(r"(?i)\b(" + _SECRET_NAME.replace("{0,200}", "*") + r"(?:\\*[\"'])?\s*[=:]\s*(?:\\*[\"'])?)([^\s\"'\\,;)]{8,})")
 PREFIXED_SECRETS = [
     # scheme://user:PASSWORD@host  (user may be empty, as in redis://:pass@host)
     re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{1,20}://[^/\s:@\"'<>]*:)([^@\s/\"'<>]{3,})(@)"),
     # Azure connection strings
     re.compile(r"(?i)((?:AccountKey|SharedAccessKey)=)([A-Za-z0-9+/=]{20,})"),
-    # passwords on command lines
+    # passwords on command lines: any distance from the command, then right after a new line in a conversation
+    re.compile(r"(\bmysql(?:dump|admin)?\b[^\n\"]*?\s-p(?:\\*['\"])?)([^\s\"'\\]{4,})"),
+    re.compile(r"(\bdocker\s+login\b[^\n\"]*?\s-p\s+(?:\\*['\"])?)([^\s'\"\\]{4,})"),
     re.compile(r"(" + _command("mysql") + r"(?:dump|admin)?\b" + _SAME_COMMAND + r"\s-p(?:\\*['\"])?)([^\s\"'\\]{4,})"),
     re.compile(r"(\s(?:-u|--user)\s+(?:\\*['\"])?[^\s:'\"\\]+:)([^\s'\"\\]{4,})"),
     re.compile(r"(?i)(--pass(?:word)?[= ](?:\\*['\"])?)([^\s'\"\\]{4,})"),
