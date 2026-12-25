@@ -128,7 +128,8 @@ Already have baton? `baton pull <link>` from any folder.
 
 Switching computers yourself? Hand off on one, run `baton pull --mine` on the other. Run
 `baton keys trust <you>` once on each and those handoffs are encrypted from then on. **Until you do, they
-aren't**: anyone who can read the repo can read the conversation, and the preview says so.
+aren't**: anyone who can read the repo can read the conversation, and the preview says so. If you lose one, remove
+its access to your git host: baton can't take a computer off your handoffs yet.
 [More about two machines](docs/REFERENCE.md#two-machines-one-person).
 
 Every pickup also says what baton checked for itself, so you don't have to take the note on trust:

@@ -3073,6 +3073,70 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.assertIn("Automatic brief", self.sent("cory", "HANDOFF.md"))
         self.assertNotIn("Initech", self.sent("cory", "HANDOFF.md") + json.dumps(self.sent("cory")))
 
+    def test_an_encrypted_handoff_leaves_earlier_unencrypted_ones_out_of_its_history(self):
+        """They used to stay in the history of the ref it's on, while the receipt said only you could read it."""
+        laptop, desk = self.clone("laptop"), self.clone("desk")
+        for app in (laptop, desk):
+            self.baton(app, "setup", "--name", "sam")
+        self.work(laptop)
+        push = ("push", "--session", self.SID, "--yes")
+        ref = ("--git-dir=" + str(self.remote), "rev-list", "--count", "refs/baton/sam/session")
+        for note in ("one", "two"):
+            self.assertNotIn("earlier copy", self.baton(laptop, *push, "--note", note))     # it says NO already
+        self.assertEqual(self.git(self.d, *ref).strip(), "2")
+        self.assertIn("the secret plan", self.everyone_sees())
+        self.approve_machine(laptop, desk)
+        self.assertIn("earlier copy", self.baton(laptop, *push[:-1], "--preview"))
+        self.assertEqual(self.git(self.d, *ref).strip(), "2")       # a preview changes nothing
+        out = self.baton(laptop, *push, "--note", "three")
+        self.assertIn("only sam can read the conversation", out)
+        self.assertNotIn("the secret plan", self.everyone_sees())
+        self.assertIn("earlier copy", out)                          # and doesn't claim the old ones are gone
+        self.assertNotIn("sent 0 B", out)
+        self.assertEqual(self.git(self.d, *ref).strip(), "1")
+        self.assertIn("earlier copy", self.baton(laptop, *push, "--note", "four"))      # still out there
+        self.assertEqual(self.git(self.d, *ref).strip(), "2")       # encrypted ones are chained as before
+        log = self.baton(laptop, "log")
+        for note in ("one", "two", "three", "four"):                # your own record keeps them all
+            self.assertIn(note, log)
+        self.baton(desk, "pull", "--mine")
+        self.assertTrue(self.has_session(desk))
+
+    def test_a_conversation_that_was_always_encrypted_says_nothing_about_earlier_copies(self):
+        cory, _dana = self.join("cory", "dana"), self.join("dana", "cory")
+        self.work(cory)
+        for note in ("one", "two"):
+            self.assertNotIn("earlier copy", self.baton(cory, "push", "--session", self.SID, "--yes", "--note", note))
+
+    def test_a_stale_push_is_still_refused_after_the_history_starts_over(self):
+        cory, dana = self.join("cory", "dana"), self.join("dana", "cory")
+        self.work(cory)
+        push = ("push", "--session", self.SID, "--yes")
+        self.baton(cory, *push, BATON_ENCRYPT="off")
+        self.baton(dana, "pull", "--from", "cory")
+        self.baton(cory, *push, "--note", "now encrypted")
+        self.baton(dana, "pull", "--from", "cory", "--force")
+        self.assertIn("earlier copy", self.baton(dana, *push, "--note", "dana went on"))    # cory's, which she pulled
+        mine = self.session_commit("cory")
+        self.assertIn("dana has continued this session", self.baton(cory, *push, ok=False))
+        self.assertEqual(self.session_commit("cory"), mine)
+
+    def test_an_unencrypted_conversation_is_found_anywhere_in_a_chain(self):
+        store = self.d / "store.git"
+        self.git(self.d, "init", "-q", "--bare", str(store))
+
+        def chain(*handoffs):
+            tip = None
+            for i, name in enumerate(handoffs):
+                tip = baton.write_bundle_commit(store, self.d / "seed", {"meta.json": b"{}", name: b"%d" % i}, "x", tip)
+            return tip
+        sealed = "session.jsonl.pq.age"
+        for name in ("session.jsonl", "session.jsonl.gz", "extra/subagents/a.jsonl", "session-extra.tar.gz"):
+            self.assertTrue(baton.open_in_chain(store, chain(name)), name)
+            self.assertTrue(baton.open_in_chain(store, chain(sealed, name, sealed, sealed)), name)  # made by an older baton
+        self.assertFalse(baton.open_in_chain(store, chain(sealed, "session.jsonl.age", "extras.tar.age", "HANDOFF.md")))
+        self.assertTrue(baton.open_in_chain(store, "0" * 40))       # git can't say: never "it's fine"
+
     def test_a_cloud_agent_gets_the_longer_automatic_brief_only_when_the_push_starts_it(self):
         got = []
 

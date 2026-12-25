@@ -434,6 +434,21 @@ add one under your name. Without a terminal, give the ending yourself: `baton ke
 - Update baton on all your machines: baton 0.10 and older publish one key per person, which
   replaces the others.
 
+**Lost a computer? Remove its access to your git host first.** baton has no command yet to take one computer off your
+handoffs, so this is what stops it. On GitHub, delete the SSH key or token that computer uses, its `gh` login included. If
+your other computers use the same one, they need a new one.
+
+- **Until you do,** whoever can use that computer can fetch new handoffs, open the ones encrypted to its key (yours
+  if you approved it, and your teammates' to you if they trust it), and hand off under your name.
+- **After that,** its baton can't fetch or push any more. New handoffs are still encrypted to its key: your computers
+  and your teammates' keep trusting it, and new teammates will too. So don't give that computer access again unless you
+  have it back.
+- **What you can't undo:** it keeps what it already had, such as your clone, your conversations, baton's backups and the
+  handoffs it fetched. Its encryption key has no password, so it also opens any handoff encrypted to it that someone gets
+  another way, from another clone for instance.
+- **Tokens saved there work without the repo.** If you ran `baton cloud add` on it, ask that teammate to replace the
+  token: it can still start their cloud agent. If you set a `--webhook`, replace that URL too.
+
 ## Post-quantum encryption
 
 Conversations are encrypted with [age](https://age-encryption.org). baton makes new keys
@@ -482,7 +497,13 @@ through the repo. Started later with `baton wake`, it gets the short one, so add
 
 baton 0.12.1 and older also left the conversation's title and the start of your last prompt readable, and copied
 requests and replies into automatic briefs. Handoffs already sent stay as they were, and a new handoff of the same
-session can keep earlier ones in its history. The same goes for a handoff you sent before encryption was on.
+session can keep earlier encrypted ones in its history.
+
+**A conversation you sent unencrypted before can't be taken back.** An encrypted handoff doesn't carry the earlier
+readable ones along in its history (baton 0.12.1 and older did). But copies can remain: on the git host, which may keep
+replaced commits, in a teammate's own handoff of it, and on every computer that fetched it. When baton knows of an
+earlier one, the preview and the receipt say `earlier copy`. It goes by the handoffs this computer has seen, so no such
+line isn't proof that there was none.
 
 ## Threat model
 
@@ -525,9 +546,9 @@ The auto-handoff can fire every day, so it's built to stay small. Measured on a 
 | local backups | one compressed copy | newest 3 per session, 10 per repo, 200 MB cap |
 
 How it stays small: each push is chained onto the previous one for the same session, so git sends
-a delta rather than the whole transcript. A chain restarts after 30 versions, or when you start a
-new session, and old versions become garbage that git collects. Code snapshots contain only your
-changed files.
+a delta rather than the whole transcript. A chain restarts after 30 versions, when you start a
+new session, or when an encrypted handoff follows an unencrypted one, and old versions become garbage
+that git collects. Code snapshots contain only your changed files.
 
 ## How it works
 

@@ -2345,6 +2345,25 @@ def chain_parent(store, sid):
     return None, 0, 0
 
 
+def open_in_chain(store, tip):
+    """Does this handoff, or any it's chained onto, hold a conversation in plain text? Yes if git can't say."""
+    try:
+        return bool(sgit(store, "rev-list", "--max-count=1", tip, "--", "session.jsonl", "session.jsonl.gz", "extra",
+                         "session-extra.tar.gz"))
+    except BatonError:
+        return True
+
+
+EARLIER_COPY = ("this conversation also went out unencrypted before. This handoff leaves that copy out, but it can still "
+                "be on the git host and in clones")
+
+
+def went_out_open(root, cfg, sid):
+    """Did a handoff of this conversation that this computer knows of (yours or a teammate's) go out unencrypted?"""
+    return any((h["meta"].get("session") or {}).get("id") == sid and not h["meta"]["encrypted"]
+               for h in handoff_history(root, cfg, store_for(root)))
+
+
 def record_chain(store, sid, tip, length, nbytes):
     sgit(store, "update-ref", "refs/mine/session", tip)
     chain_file(store).write_text(json.dumps({"sid": sid, "tip": tip, "len": length, "bytes": nbytes}), encoding="utf-8")
@@ -2778,6 +2797,9 @@ def cmd_push(args, push=True):
         if push and root:
             pf = preflight_lines(cfg, code, red_stats, nbytes, transcript, brief, enc_keys, enc_info, to, enc_classic,
                                  (meta.get("checks") or {}).get("test"))
+            earlier_copy = bool(enc_keys) and went_out_open(root, cfg, sid)
+            if earlier_copy:
+                pf.append("  earlier copy  " + EARLIER_COPY)
             if relay_said:
                 pf.append("  relay         " + relay_said + (" (for someone else: --to <name>)" if relay_done else ""))
             (local / "preflight.txt").write_text("\n".join(pf) + "\n", encoding="utf-8")
@@ -2811,6 +2833,8 @@ def cmd_push(args, push=True):
                     blobs["HANDOFF.md"] = brief.encode("utf-8")
                 with Lock("store-" + Path(store).name, wait=120):
                     parent, length, prev_bytes = chain_parent(store, sid)
+                    if parent and enc_keys and open_in_chain(store, parent):
+                        parent, length, prev_bytes = None, 0, 0     # its history would still show the conversation
                     bundle = write_bundle_commit(store, root, blobs, msg, parent)
                     crash_point("push:after-bundle")
                     pushed = push_handoff(store, root, cfg, code["wip"], bundle, also_branch=bool(cfg.get("wake")))
@@ -2855,6 +2879,8 @@ def cmd_push(args, push=True):
         tick("encrypted", "only %s can read the conversation (%s)" % (" and ".join(enc_info), enc_strength(
                  enc_info, enc_classic, base_name(cfg["name"]))) if enc_keys else
              "NO - %s. Anyone who can read the repo can read this conversation." % enc_info, mark="✓" if enc_keys else "!")
+    if pushed and earlier_copy:
+        tick("earlier copy", EARLIER_COPY, mark="!")
     if pushed and enc_keys and quoted:
         tick("brief", "automatic, without what was said: that's only in the encrypted conversation. For someone who "
              "can't open it (a cloud agent), add --note \"...\"", mark="·")

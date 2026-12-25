@@ -18,6 +18,13 @@
   published an encryption key yet" and went unencrypted. Now, if nobody else has handed off on the repo, it's encrypted
   to them and baton names them, unless you've approved another computer or require encryption: then it asks you to name
   them first. A computer of yours you haven't approved gets only the code and brief from such a handoff.
+- **An encrypted handoff no longer carries earlier unencrypted ones along.** If you handed off a conversation
+  unencrypted and later encrypted, the readable version stayed in the history of the new handoff, while the receipt said
+  only you or your teammate could read it. The first encrypted handoff now starts a fresh history. baton can't take back
+  what was already sent: a copy can still be on the git host and in clones. The preview and the receipt now say so when
+  this computer knows of an earlier unencrypted handoff.
+- **The reference now says what to do when you lose a computer:** what it can still open, what stops it, and what can't be
+  undone. baton can't take a computer off your handoffs yet.
 - **`baton keys trust <you>` now shows the end of each key and asks.** It used to approve every key published under your
   name at once, and anyone who can push to the repo can publish one. In a script, add the last 12 characters of the key.
 - **An encrypted handoff no longer shows its title or your last prompt to everyone with repo access.** They were
