@@ -4303,15 +4303,25 @@ def brief_sections(brief):
 PACKAGE_FILES = ("handoff.json", "brief.md", "conversation.md", "changes.patch", "transcript.jsonl")
 
 
+def package_json(pkg):
+    """handoff.json's text, with a hash of the rest of it, so a later export can tell whether you edited it."""
+    rest = {k: v for k, v in pkg.items() if k != "self_digest"}
+    digest = "sha256:" + hashlib.sha256(json.dumps(rest, indent=2).encode("utf-8")).hexdigest()
+    return json.dumps(dict(rest, self_digest=digest), indent=2) + "\n"
+
+
 def untouched_package_files(d):
     """What an earlier `export --package` wrote in d and nobody changed since: a newer package may replace it."""
     try:
-        pkg = json.loads((d / "handoff.json").read_text(encoding="utf-8"))
+        raw = (d / "handoff.json").read_bytes()
+        pkg = json.loads(raw.decode("utf-8"))
         if not str(pkg.get("format")).startswith("baton.handoff/"):
             return set()
         digests = pkg.get("digests") or {}      # none before 0.12: then nothing shows a file is unedited
-        return {"handoff.json"} | {f for f in PACKAGE_FILES if f in pkg.get("files", []) and (d / f).is_file()
-                                   and digests.get(f) == file_digest(d / f)}
+        same = {f for f in PACKAGE_FILES if f in pkg.get("files", []) and (d / f).is_file()
+                and digests.get(f) == file_digest(d / f)}
+        # Up to 0.12.1 handoff.json had no hash of its own, so nothing shows that one is unedited either.
+        return same | ({"handoff.json"} if raw == package_json(pkg).encode("utf-8") else set())
     except (OSError, ValueError, AttributeError, TypeError):
         return set()
 
@@ -4355,7 +4365,7 @@ def write_package(root, store, ref, meta, who, brief, out_dir):
            "digests": {f: file_digest(out / f) for f in files if f != "handoff.json"},
            "source": {"commit": sgit(store, "rev-parse", ref + "^{commit}"),
                       "brief": "HANDOFF.md" if meta.get("has_brief") else None}}
-    (out / "handoff.json").write_text(json.dumps(pkg, indent=2) + "\n", encoding="utf-8")
+    write_lf(out / "handoff.json", package_json(pkg))
     return out
 
 

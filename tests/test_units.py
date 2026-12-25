@@ -1722,6 +1722,40 @@ class SafeDefaults(unittest.TestCase):
                     self.assertEqual((Path(d) / name).read_text(encoding="utf-8"), "my edits")
                     self.assertEqual({x.name for x in Path(d).iterdir()}, {"handoff.json", name})
 
+    def test_export_never_replaces_a_handoff_json_you_edited(self):
+        def without_own_hash(text):             # as 0.12 and 0.12.1 wrote it
+            pkg = json.loads(text)
+            pkg.pop("self_digest", None)
+            return json.dumps(pkg, indent=2) + "\n"
+        edits = {"a value": lambda t: t.replace('"to": "eli"', '"to": "sam"'),
+                 "a new key": lambda t: t.replace("{\n", '{\n  "my_note": "keep this",\n', 1),
+                 "a repeated key": lambda t: t.replace('  "to": "eli"', '  "to": "my note",\n  "to": "eli"'),
+                 "a file's hash": lambda t: t.replace('"brief.md": "sha256:', '"brief.md": "sha256:0'),
+                 "layout only": lambda t: json.dumps(json.loads(t)),
+                 "line ends only": lambda t: t.replace("\n", "\r\n"),
+                 "not JSON any more": lambda t: t + "my note\n",
+                 "edited in a package from 0.12": lambda t: without_own_hash(t).replace('"to": "eli"', '"to": "sam"')}
+        meta = {"from": "leo", "to": "eli", "code": None, "session": None}
+        with mock.patch.object(baton, "briefing_markdown", return_value="talk"), \
+                mock.patch.object(baton, "sgit", return_value="c" * 40), mock.patch.object(baton, "setup_hints", return_value=[]), \
+                mock.patch.object(baton, "load_config", return_value={"remote": "origin"}), \
+                mock.patch.object(baton, "remote_url", return_value=None):
+            for name, edit in edits.items():
+                with self.subTest(edit=name), tempfile.TemporaryDirectory() as d:
+                    f = Path(d) / "handoff.json"
+                    baton.write_package(Path(d), "store", "ref", meta, "leo", "one", d)
+                    baton.write_package(Path(d), "store", "ref", meta, "leo", "two", d)     # unedited: replaced
+                    self.assertEqual((Path(d) / "brief.md").read_bytes(), b"two\n")
+                    before = f.read_bytes()
+                    mine = edit(before.decode("utf-8")).encode("utf-8")
+                    self.assertNotEqual(mine, before)
+                    f.write_bytes(mine)
+                    with self.assertRaises(baton.BatonError) as e:
+                        baton.write_package(Path(d), "store", "ref", meta, "leo", "three", d)
+                    self.assertIn("handoff.json", str(e.exception))
+                    self.assertEqual(f.read_bytes(), mine)
+                    self.assertEqual((Path(d) / "brief.md").read_bytes(), b"two\n")
+
     def test_setup_on_windows_repairs_a_statusline_that_already_chains_baton(self):
         with tempfile.TemporaryDirectory() as d:
             with mock.patch.object(baton, "CLAUDE_HOME", Path(d)), mock.patch.object(baton, "BATON_HOME", Path(d) / ".baton"), \

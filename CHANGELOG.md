@@ -42,7 +42,7 @@
   step open. A push that names nobody still finishes the step, and the preview and receipt now say who it goes to and why.
 - **A relay step is done only once its handoff has gone out.** A preview, a "no" at "Send it?" or a push that failed used
   to end it, so the real push went to your default partner.
-- **`baton export --package` into an earlier package's folder leaves nothing of the old one behind.** The earlier
+- **When `baton export --package` replaces an earlier package, nothing of the old one stays behind.** The earlier
   conversation or patch stayed there when the new handoff had none.
 - **A handoff for someone else no longer starts your Claude.** With three people on a repo, `baton ask eli` could also
   start Sam's, if Sam's `baton watch` or cloud agent takes work from the same person. Both now skip handoffs addressed
@@ -152,8 +152,8 @@
   one yet, `--yes` still runs it. A command with a `..` path (`tests/../x.sh`, `pytest "../tests"`) now always needs a
   person to read it first.
 - **`baton export --package` never overwrites files it didn't write, or that you changed since.** Pick an empty folder,
-  or an earlier package you haven't edited. baton can't tell
-  whether a package from before 0.12 was edited, so it leaves that one alone too.
+  or a package from this version on that you haven't edited, `handoff.json` included. baton can't tell whether a
+  package from an older version was edited, so it leaves that one alone too.
 - **A `baton init --private` confirmation no longer covers other ports on the same host**, which can be another server.
   Ports 22, 80 and 443 still count as the plain address. If your git server uses another port, run it once more.
 - **On Windows, running setup twice no longer puts baton's statusline inside itself** (if it already did, run setup once
