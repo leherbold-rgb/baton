@@ -1061,7 +1061,7 @@ class PickupLinks(unittest.TestCase):
 class Hardening(unittest.TestCase):
     """What a teammate with push access writes (policies, meta) can't crash baton, smuggle terminal escapes,
     or quietly turn encryption off."""
-    K1, K2 = SeveralMachines.K1, SeveralMachines.K2
+    K1, K2, K3 = SeveralMachines.K1, SeveralMachines.K2, SeveralMachines.K3
 
     def setUp(self):
         self.d = tempfile.TemporaryDirectory()
@@ -1117,6 +1117,69 @@ class Hardening(unittest.TestCase):
                 keys, why, _ = baton.plan_encryption(None, {"name": "leo", "encrypt": "auto"}, None)
             self.assertIsNone(keys)
             self.assertIn("CHANGED", why)
+
+    def own_plan(self, machines, trusted=None, to=None, others=(), refs="", mode="auto", mine=None):
+        """plan_encryption for leo on K1, with real key pinning: (keys, info, what was said)."""
+        if trusted is not None:
+            baton.save_known_keys({"leo": trusted})
+        pol = {"leo": {"machines": {m: {"age": k, "label": m} for m, k in machines.items()}}}
+        with mock.patch.object(baton, "my_age_key", return_value=mine or self.K1), \
+                mock.patch.object(baton.shutil, "which", return_value="/bin/age"), \
+                mock.patch.object(baton, "fetch_sessions", return_value=(None, {w: ("ref", {}) for w in others})), \
+                mock.patch.object(baton, "read_policy", side_effect=lambda store, who: pol.get(who)), \
+                mock.patch.object(baton, "sgit", return_value=refs), \
+                mock.patch.object(baton, "say") as say:
+            keys, info, _ = baton.plan_encryption(None, {"name": "leo", "encrypt": mode}, to)
+        return keys, info, " ".join(c[0][0] for c in say.call_args_list)
+
+    def test_your_approved_machine_gets_every_handoff_encrypted(self):
+        both = {"laptop": self.K1, "desktop": self.K2}
+        for to in (None, "leo"):
+            self.assertEqual(self.own_plan(both, {"desktop": self.K2}, to=to)[:2], ([self.K1, self.K2], ["leo"]))
+        refs = "refs/baton-remote/leo/policy\nrefs/baton-remote/leo/latest\n"       # only your own: still just you
+        self.assertEqual(self.own_plan(both, {"desktop": self.K2}, refs=refs)[1], ["leo"])
+
+    def test_a_machine_you_havent_approved_never_gets_your_key(self):
+        """Anyone who can push can add a key under your name, so nothing is trusted on sight."""
+        both = {"laptop": self.K1, "desktop": self.K2}
+        for to in (None, "leo"):
+            keys, why, _ = self.own_plan(both, to=to)
+            self.assertIsNone(keys)
+            self.assertIn("baton keys trust leo", why)
+            self.assertIn("desktop", why)
+            self.assertNotIn("NEW machine", why)      # cmd_push refuses on that one; this goes as before
+        self.assertEqual(baton.load_known_keys(), {})
+        keys, info, said = self.own_plan(dict(both, tablet=self.K3), {"desktop": self.K2})
+        self.assertEqual((keys, info), ([self.K1, self.K2], ["leo"]))
+        self.assertIn("tablet", said)
+
+    def test_one_machine_so_far_says_what_to_do(self):
+        keys, why, _ = self.own_plan({"laptop": self.K1})
+        self.assertIsNone(keys)
+        self.assertIn("baton setup", why)
+
+    def test_an_approved_machine_whose_key_changes_or_vanishes_is_not_sent_plaintext(self):
+        """Or anyone who can push could turn your encryption off by removing or replacing that key."""
+        for machines in ({"laptop": self.K1}, {}, {"laptop": self.K1, "desktop": self.K3}, {"laptop": self.K1, "evil": self.K3}):
+            for to in (None, "leo"):
+                keys, why, _ = self.own_plan(machines, {"desktop": self.K2}, to=to)
+                self.assertIsNone(keys, machines)
+                self.assertTrue("CHANGED" in why or "NEW machine" in why, why)      # what makes cmd_push refuse
+
+    def test_with_other_people_on_the_repo_a_plain_push_is_as_before(self):
+        """Encrypted only to you, a teammate without a key couldn't open a handoff meant for them."""
+        both = {"laptop": self.K1, "desktop": self.K2}
+        for others, refs in ((("leo", "ana"), ""), ((), "refs/baton-remote/ana/policy\n")):
+            keys, why, _ = self.own_plan(both, {"desktop": self.K2}, others=others, refs=refs)
+            self.assertIsNone(keys)
+            self.assertIn("--to leo", why)
+            self.assertEqual(self.own_plan(both, to="leo", others=others, refs=refs)[1], ["leo"])
+
+    def test_pq_only_says_why_your_classic_machine_is_left_out(self):
+        pq = "age1pq1" + "q" * 1500
+        keys, why, _ = self.own_plan({"laptop": pq, "desktop": self.K2}, {"desktop": self.K2}, mode="pq-only", mine=pq)
+        self.assertIsNone(keys)
+        self.assertIn("baton keys upgrade", why)
 
     def test_a_trusted_teammate_whose_keys_vanish_is_not_sent_plaintext(self):
         baton.save_known_keys({"eli": {"laptop": self.K1}})
@@ -2106,22 +2169,46 @@ class SetupPublishesYourKey(unittest.TestCase):
             machines = self.policy("dana")["machines"]
             self.assertEqual((len(machines), "legacy" in machines), (2, legacy))
 
-    def test_one_person_two_machines_is_not_encrypted_by_default(self):
+    def test_one_person_two_machines_is_encrypted_once_you_approve_the_other(self):
         """What the README and docs/REFERENCE.md say about your own two machines."""
+        laptop, desk = self.clone("laptop"), self.clone("desk")
+        first, second = [self.baton(app, "setup", "--name", "sam") for app in (laptop, desk)]
+        self.assertNotIn("keys trust", first)
+        self.assertIn("baton keys trust sam", second)       # setup on the second machine says how
+        self.work(laptop)
+        push = ("push", "--session", self.SID)
+        self.assertIn("NOT encrypted", self.baton(laptop, *push, "--preview"))
+        self.assertIn("baton keys trust sam", self.baton(laptop, *push, "--preview"))
+        self.assertIn("encryption is required", self.baton(laptop, *push, "--yes", ok=False, BATON_ENCRYPT="required"))
+        self.assertIn("baton keys", self.baton(laptop, "keys", "trust", "sam"))
+        for to in ((), ("--to", "sam")):
+            self.assertIn("encrypted so only sam can read it", self.baton(laptop, *push, *to, "--preview"))
+        self.baton(laptop, *push, "--yes")
+        self.assertNotIn("session.jsonl", self.session_files("sam"))
+        self.baton(desk, "pull", "--mine")
+        self.assertTrue(self.has_session(desk))
+
+    def test_your_other_machines_key_taken_off_the_repo_stops_the_push(self):
         laptop, desk = self.clone("laptop"), self.clone("desk")
         for app in (laptop, desk):
             self.baton(app, "setup", "--name", "sam")
         self.work(laptop)
-        push = ("push", "--session", self.SID)
-        self.assertIn("NOT encrypted", self.baton(laptop, *push, "--preview"))
         self.baton(laptop, "keys", "trust", "sam")
-        self.assertIn("NOT encrypted", self.baton(laptop, *push, "--preview"))
-        self.assertIn("encryption is required", self.baton(laptop, *push, "--yes", ok=False, BATON_ENCRYPT="required"))
-        self.assertIn("encrypted so only sam can read it", self.baton(laptop, *push, "--to", "sam", "--preview"))
-        self.baton(laptop, *push, "--to", "sam", "--yes")
-        self.assertNotIn("session.jsonl", self.session_files("sam"))
-        self.baton(desk, "pull", "--mine")
-        self.assertTrue(self.has_session(desk))
+        ref, bad = "refs/baton/sam/policy", self.d / "bad"
+        pol = self.policy("sam")
+        shown = self.baton(laptop, "keys")
+        mine = next(m for m, v in pol["machines"].items() if v["age"] in shown)
+        pol["machines"] = {mine: pol["machines"][mine]}
+        self.git(self.d, "init", "-q", str(bad))
+        (bad / "policy.json").write_text(json.dumps(pol))
+        self.git(bad, "add", "-A")
+        self.git(bad, "commit", "-qm", "x")
+        self.git(bad, "push", "-qf", str(self.remote), "HEAD:" + ref)
+        push = ("push", "--session", self.SID, "--yes")
+        self.assertIn("CHANGED", self.baton(laptop, *push, ok=False))
+        self.assertNotIn("refs/baton/sam/session", self.git(self.d, "--git-dir=" + str(self.remote), "for-each-ref"))
+        self.assertIn("forgot", self.baton(laptop, "keys", "trust", "sam"))       # you retired that machine yourself
+        self.assertIn("NOT encrypted", self.baton(laptop, *push[:-1], "--preview"))
 
     def run_automatic(self, app, sid):
         """Claude Code at 96% usage, about to compact: runs the statusline and every hook setup installed, then what

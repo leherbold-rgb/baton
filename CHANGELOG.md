@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Handoffs between your own two computers can now be encrypted without extra steps each time.** Run
+  `baton keys trust <you>` once on each, and a plain `baton push` is encrypted to your other machine. Before, it went
+  unencrypted even then, unless you added `--to <you>`. Until you approve the other machine it still goes unencrypted,
+  and the preview, the receipt and `baton setup` on the second machine say how to change that. When others use baton on
+  the repo too, add `--to <you>` for a handoff that's only for you.
+- **A key of yours that changes or disappears from the repo stops those handoffs** instead of sending them unencrypted.
+  If you retired that machine yourself, run `baton keys trust <you>` again.
 - **An encrypted handoff no longer shows its title or your last prompt to everyone with repo access.** They were
   readable next to the encrypted conversation (the title in the commit message too). Your teammate's `baton pull`
   reads the title from the conversation. Before that, and in a baton older than this one, it says "untitled";
@@ -96,8 +103,6 @@
   as a terminal, so baton asked and got no answer. It now carries on as it does on macOS and Linux.
 - The README now says a teammate has to be named for encryption, how to check before sending, when a wrong
   partner name is caught, and the terminal commands for `/handoff` and `/pickup`.
-- The README and reference now say plainly that handoffs between your own two machines are not encrypted by
-  default, and how to encrypt them.
 - The README's `baton try` demo is re-recorded: its last step shows today's install command,
   `pipx install baton-handover`, instead of a git URL.
 - Corrected the 0.10.0 note on the weekly format check: only Gemini CLI can fail it; Codex gets a warning.

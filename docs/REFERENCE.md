@@ -403,17 +403,18 @@ It's safe to re-run, and you can delete the old folder when you're happy.
 Use the same name on both: run `baton setup --name leo` inside the shared repo on each. `baton pull --mine`
 on the other machine then picks up your latest handoff, conversation included.
 
-**Handoffs between your own machines are not encrypted by default.** A plain `baton push` with no teammate
-puts the conversation in the repo unencrypted, and the preview and the receipt say so. `baton init --encrypt
-required` makes baton refuse to send instead.
+**Approve your other machine once, and handoffs between them are encrypted.** With age installed, setup on each
+machine makes its own encryption key and publishes it next to the others; nothing secret is copied between machines.
+Then run `baton keys trust leo` on each. Check that the ending it prints matches what `baton keys` shows on the other
+machine. baton never approves a key by itself: anyone who can push to the repo could add one under your name.
 
-With age installed, setup on each machine makes its own encryption key and publishes it next to the others;
-nothing secret is copied between machines. To encrypt to your other machine:
-
-- Confirm its key once: `baton keys trust leo` (run it on each machine).
-- Then name yourself when you push: `baton push --to leo`. Trusting the key alone doesn't encrypt a plain push.
-- A handoff to a teammate is encrypted to them and to the machines of yours you've trusted. Your other machine
-  can't open it until you trust its key.
+- **Until you approve it, a push for just you goes unencrypted.** The preview and the receipt say so, and how to
+  change it. `baton init --encrypt required` makes baton refuse to send instead.
+- **After that a plain `baton push` is encrypted to your machines**, when nobody else uses baton on the repo. If
+  others do, it might be meant for them, so say it's for you: `baton push --to leo`. A handoff to a teammate is
+  encrypted to them and to the machines of yours you've approved.
+- **If an approved machine's key changes or disappears from the repo, baton won't send** until you run
+  `baton keys trust leo` again. Otherwise someone who can push could turn your encryption off.
 - Teammates see your new machine as new, not as a changed key. Their baton keeps using the keys
   they already trust and tells them to run `baton keys trust leo` to add it.
 - A key that changes on a machine someone already knows still blocks sending until they confirm it.

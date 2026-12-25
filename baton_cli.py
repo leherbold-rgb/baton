@@ -1370,9 +1370,9 @@ def teammate_keys(store, metas, who, first_sight=True, skip=None):
     is refused; a new machine needs `baton keys trust <who>`. With first_sight=False nothing is pinned on sight.
     """
     pubs = {m: v for m, v in published_keys(store, metas, who).items() if v[0] != skip}
-    if not pubs and skip:
-        return [], [], None
     known = load_known_keys()
+    if not pubs and skip and not set((known.get(who) or {}).values()) - {skip}:
+        return [], [], None
     if not pubs and known.get(who):     # trusted keys that vanished: refuse, or anyone who can push turns encryption off
         return [], [], ("%s's encryption key CHANGED: you trust %d key(s) of theirs but they publish none now. If they "
                         "turned encryption off, run `baton keys trust %s`; if not, someone may be trying to read your "
@@ -1494,6 +1494,16 @@ def session_extras(store, ref):
 UNKNOWN_RECIPIENT = "Nobody called"     # plan_encryption's marker for a --to name nobody on the repo uses
 
 
+def others_on_repo(store, metas, but):
+    """Everyone who has sent a handoff or published a key or rules here, leaving out the names in but."""
+    try:
+        seen = {r.split("/")[2] for r in sgit(store, "for-each-ref", "--format=%(refname)",
+                                              "refs/baton-remote/").splitlines() if r.count("/") >= 3}
+    except BatonError:
+        seen = set()
+    return sorted(set(base_name(w) for w in set(metas) | seen) - set(but))
+
+
 def unknown_recipient_ok(enc_info, to, args):
     """A handoff named for someone nobody on this repo is called, while others are: almost always a wrong
     --partner, and sending would put the conversation in the repo unencrypted for nobody to pick up. Only
@@ -1532,15 +1542,19 @@ def plan_encryption(root, cfg, to):
     me = base_name(cfg["name"])
     keys, names, classic, why = [mine], [me], [], None
     # Your other machines: only the ones you've trusted here (`baton keys trust <you>`), never on first sight.
-    own, own_new, _ = teammate_keys(store, metas, me, first_sight=False, skip=mine)
-    if pq_only and any(not is_pq_key(k) for k in own):
+    own, own_new, own_why = teammate_keys(store, metas, me, first_sight=False, skip=mine)
+    own_classic = pq_only and any(not is_pq_key(k) for k in own)
+    if own_classic:
         say("baton ▸ pq-only: your other machine's key is classic, so it won't get this conversation. "
             "Run `baton keys upgrade` there, then `baton keys trust %s` here" % me, err=True)
         own = [k for k in own if is_pq_key(k)]
     keys += own
     if not is_pq_key(mine) or any(not is_pq_key(k) for k in own):
         classic.append(me)
-    if own_new:
+    # Only for you: you named yourself, or nobody else uses baton here. With others on the repo a push that names
+    # nobody may be meant for them, and one who has no key yet couldn't open a conversation encrypted to you alone.
+    just_you = base_name(to) == me if to else not others_on_repo(store, metas, [me])
+    if own_new and (own or not just_you):
         say("baton ▸ your other machine (%s) published a key. To let it read your handoffs, run here: "
             "baton keys trust %s" % (", ".join(own_new), me), err=True)
     targets = [base_name(to)] if to else sorted(set(base_name(w) for w in metas) - {me})
@@ -1570,18 +1584,24 @@ def plan_encryption(root, cfg, to):
         elif to:
             why = err
             if err and "hasn't published" in err and who not in metas:
-                try:
-                    seen = {r.split("/")[2] for r in sgit(store, "for-each-ref", "--format=%(refname)",
-                                                          "refs/baton-remote/").splitlines() if r.count("/") >= 3}
-                except BatonError:
-                    seen = set()
-                others = sorted(set(base_name(w) for w in set(metas) | seen) - {me, who})
+                others = others_on_repo(store, metas, [me, who])
                 if others:
                     why += (". " + UNKNOWN_RECIPIENT + " %s uses baton on this repo yet, but %s does: if that's who you "
                             "meant, send with `--to %s` (and `baton init --partner %s` to make it the default)"
                             % (who, ", ".join(others[:5]), others[0], others[0]))
-    if why or (len(names) < 2 and not (to and base_name(to) == me and len(keys) > 1)):
-        return None, why or blocked or "no teammate has published an encryption key yet", []
+    if just_you and not own:
+        if own_why:         # an approved machine's key changed or is gone: never fall back to plaintext over it
+            return None, own_why, []
+        if own_classic:
+            return None, "your other machine's key is classic and encryption is set to pq-only. Run `baton keys upgrade` there, then `baton keys trust %s` here" % me, []
+        if own_new:
+            return None, ("your other machine (%s) isn't approved here yet. To encrypt your handoffs to it, run: "
+                          "baton keys trust %s" % (", ".join(own_new), me)), []
+        return None, ("no other key is on this repo yet. Run `baton setup` in it on your other computer, or have your "
+                      "teammate do it"), []
+    if why or (len(names) < 2 and not just_you):
+        return None, why or blocked or ("no teammate has published an encryption key yet" + (
+            ". To encrypt it to your own machines only: --to %s" % me if own else "")), []
     return keys, names, classic
 
 
@@ -1611,7 +1631,13 @@ def cmd_keys(args):
         if who == base_name(cfg["name"]):
             pubs = {m: v for m, v in pubs.items() if v[0] != my_age_key()}
         known = load_known_keys()
-        if not pubs and who != base_name(cfg["name"]) and known.get(who):
+        if not pubs and who == base_name(cfg["name"]) and known.get(who):
+            del known[who]
+            save_known_keys(known)
+            say("baton ▸ no other machine of yours publishes a key now: forgot the ones you trusted. Handoffs only for "
+                "you won't be encrypted until one does and you trust it")
+            return 0
+        if not pubs and known.get(who):
             del known[who]
             save_known_keys(known)
             say("baton ▸ %s publishes no encryption key now: forgot the keys you trusted. Handoffs to them won't be "
@@ -1623,6 +1649,10 @@ def cmd_keys(args):
         save_known_keys(known)
         for m, (pub, label) in sorted(pubs.items()):
             say("baton ▸ now trusting %s's key on %s: %s…%s" % (who, label, pub[:10], pub[-6:]))
+        if who == base_name(cfg["name"]):
+            say("  · check that `baton keys` over there shows the same ending\n"
+                "  · handoffs only for you are now encrypted, and that machine can open them. Run "
+                "`baton keys trust %s` there too, for the way back" % who)
         return 0
     mine = my_age_key()
     say("your key:   %s" % (mine or "none (install age: %s)" % AGE_INSTALL))
@@ -5305,6 +5335,12 @@ def publish_policy(root, cfg, key_only=False, tries=3, changed=None, retry=False
         if stranger:
             say("  · a machine that never ran setup already uses the name %s here, and new teammates will encrypt to its key "
                 "too. Not yours? Then someone else has your name: pick another with  baton setup --name <name>" % cfg["name"])
+        trusted = set((load_known_keys().get(base_name(cfg["name"])) or {}).values())
+        waiting = sorted(clean(str(v.get("label") or m))[:40] for m, v in machines.items() if isinstance(v, dict)
+                         and m not in (key_machine(), "legacy") and v.get("age") not in trusted)
+        if waiting and not stranger and shutil.which("age"):
+            say("  · your other machine (%s) has a key here too. To encrypt the handoffs between your machines, run on "
+                "each:  baton keys trust %s" % (", ".join(waiting), base_name(cfg["name"])))
         if policy["paused"] and not cfg.get("lend_paused"):
             say("  · teammate runs are still paused on %s, set earlier or on another machine (baton lend --resume)" % root.name)
         return True

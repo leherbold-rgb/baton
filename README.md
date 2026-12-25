@@ -125,9 +125,10 @@ curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh
 
 Already have baton? `baton pull <link>` from any folder.
 
-Switching computers yourself? Hand off on one, run `baton pull --mine` on the other. For one person with
-two machines the conversation is **not encrypted by default**: anyone who can read the repo can read it.
-[How to encrypt it](docs/REFERENCE.md#two-machines-one-person).
+Switching computers yourself? Hand off on one, run `baton pull --mine` on the other. Run
+`baton keys trust <you>` once on each and those handoffs are encrypted from then on. **Until you do, they
+aren't**: anyone who can read the repo can read the conversation, and the preview says so.
+[More about two machines](docs/REFERENCE.md#two-machines-one-person).
 
 Every pickup also says what baton checked for itself, so you don't have to take the note on trust:
 the last test run in the conversation (passed, failed, or edited since) and any changed file the
@@ -183,7 +184,8 @@ you're using Claude yourself, or while your computer is busy.
 
 - **Conversations are encrypted to the teammate you hand off to,** once their key is on the repo. Name
   them with `--partner` at setup or `--to` when you push. Repo access alone isn't enough to read
-  them. Handoffs between your own two machines are not encrypted by default. Encryption is
+  them. Handoffs between your own two machines are encrypted once you've approved the other one
+  (`baton keys trust <you>`), not before. Encryption is
   post-quantum (age's ML-KEM-768 + X25519 hybrid) when age 1.3 or newer is installed, so a recording
   of the repo today can't be decrypted by a future quantum computer; older age falls back
   to classic X25519. The receipt says which one each handoff got; `baton keys upgrade` moves
