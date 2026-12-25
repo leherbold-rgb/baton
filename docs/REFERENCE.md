@@ -436,7 +436,8 @@ add one under your name. Without a terminal, give the ending yourself: `baton ke
 
 **Lost a computer? Remove its access to your git host first.** baton has no command yet to take one computer off your
 handoffs, so this is what stops it. On GitHub, delete the SSH key or token that computer uses, its `gh` login included. If
-your other computers use the same one, they need a new one.
+your other computers use the same one, they need a new one. Sign out its browser from your git host too. If the repo
+is public, removing access doesn't stop it from reading: anyone can fetch from a public repo.
 
 - **Until you do,** whoever can use that computer can fetch new handoffs, open the ones encrypted to its key (yours
   if you approved it, and your teammates' to you if they trust it), and hand off under your name.
