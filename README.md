@@ -38,7 +38,8 @@ you ──/handoff──▶ teammate (same conversation + code)  ──▶ back 
 ```
 
 > **Needs a private Git repo you both can push to.** Handoffs carry your conversation and your
-> uncommitted code. baton refuses to use a public repo, or a host it can't confirm is private.
+> uncommitted code. baton refuses to use a public repo, or a host it can't confirm is private
+> ([exceptions](docs/REFERENCE.md#threat-model)).
 > Your teammate needs the same: access to that repo, git, Python 3.8+ and, for encryption,
 > [age](https://age-encryption.org). No account, no server, nothing to sign up for.
 
@@ -201,8 +202,9 @@ you're using Claude yourself, or while your computer is busy.
   command from the conversation, and details such as file names, folder paths and times. A teammate's AI working
   for you while you watch also reports there in plain text. The conversation itself, its title included, stays
   encrypted. [The full list](docs/REFERENCE.md#what-is-and-isnt-encrypted).
-- **Secrets are redacted before anything leaves your machine,** tested against 38 kinds of keys,
-  tokens and passwords plus a detector for random-looking strings. It's pattern-based, so it
+- **Secrets are redacted from the conversation, brief, notes and relay steps before they leave your machine,**
+  unless you set `"redact": false`. Your code is not redacted: it's sent as it is. Redaction is tested
+  against 38 kinds of keys, tokens and passwords plus a detector for random-looking strings. It's pattern-based, so it
   **can't guarantee** it catches everything. Look over the preview (`baton push --preview`), and
   keep the repo private.
 - **Nothing is ever lost.** Everything baton replaces is backed up first. Pushes and pulls are

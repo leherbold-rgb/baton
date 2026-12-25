@@ -59,6 +59,17 @@
 - **You're told when an automatic handoff is held back.** If encryption is required and your teammate has no key, their
   key changed, or nobody on the repo uses that name, nothing was sent and only a log file said so. On macOS and Linux
   a notification now says why. The conversation is still backed up locally.
+- **A key baton recognizes in a relay step is now redacted.** The text you gave `baton push --relay` was sent as you
+  typed it, readable in the repo by anyone with access. It's now cleaned like notes and briefs, and one that came in
+  with an older handoff isn't sent again in your next handoff. If you ever put a real key in a relay step, change it.
+- **The start of a key no longer slips through where baton shortens text.** The last prompt, last test command,
+  automatic brief, live view and the title of a Codex or Gemini CLI session were cut to length first and redacted
+  after, and half a key doesn't look like one. They're now redacted first. The live view (`baton follow`) also uses your own `redact_patterns`.
+- **Without git, baton now says so and how to install it.** `baton try`, `push`, `pull` and other commands that need git
+  ended in a Python traceback, and setup stopped halfway. On a Mac without the command line tools, some said you weren't
+  in a project repo. Now setup checks first, and a push still keeps a local backup of the conversation.
+- The README, reference and guide now say what redaction covers (the conversation, brief, notes and relay steps, not
+  your code) and when a handoff can go to a repo baton can't confirm is private.
 - **`baton guide` follows `baton init --auto`.** It said baton hands off on its own even when you had set `off` or
   `snapshot`.
 - **The pickup warning no longer misses a file you've changed too.** `baton pull --preview` and the heads-up
