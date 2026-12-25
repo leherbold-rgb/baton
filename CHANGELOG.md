@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.13.0
+
+Handoffs between your own two computers can be encrypted, encrypted handoffs give less away, and pauses and limits hold
+on every computer you use.
 
 - **Handoffs between your own two computers can now be encrypted without extra steps each time.** Run
   `baton keys trust <you>` once on each, and a plain `baton push` is encrypted to your other machine. Before, it went
