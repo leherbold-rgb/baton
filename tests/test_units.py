@@ -692,7 +692,7 @@ class UnknownRecipient(unittest.TestCase):
 
     def plan(self, keys, to):
         def fake_keys(store, metas, who, first_sight=True, skip=None):
-            return (list(keys.get(who, [])), [], None if keys.get(who) else "%s hasn't published an encryption key" % who)
+            return (list(keys.get(who, [])), [], None if keys.get(who) or skip else "%s hasn't published an encryption key" % who)
         with mock.patch.object(baton, "my_age_key", return_value=self.PQ), \
                 mock.patch.object(baton.shutil, "which", return_value="/bin/age"), \
                 mock.patch.object(baton, "fetch_sessions", return_value=(None, {w: None for w in keys})), \
@@ -764,7 +764,7 @@ class PostQuantumUpgrade(unittest.TestCase):
 
     def plan(self, mode, keys, to=None, mine=None):
         def fake_keys(store, metas, who, first_sight=True, skip=None):
-            return (list(keys.get(who, [])), [], None if keys.get(who) else "%s hasn't published" % who)
+            return (list(keys.get(who, [])), [], None if keys.get(who) or skip else "%s hasn't published" % who)
         with mock.patch.object(baton, "my_age_key", return_value=mine or self.PQ), \
                 mock.patch.object(baton.shutil, "which", return_value="/bin/age"), \
                 mock.patch.object(baton, "fetch_sessions", return_value=(None, {w: None for w in keys})), \
@@ -1166,14 +1166,93 @@ class Hardening(unittest.TestCase):
                 self.assertIsNone(keys, machines)
                 self.assertTrue("CHANGED" in why or "NEW machine" in why, why)      # what makes cmd_push refuse
 
-    def test_with_other_people_on_the_repo_a_plain_push_is_as_before(self):
-        """Encrypted only to you, a teammate without a key couldn't open a handoff meant for them."""
+    def test_with_other_people_on_the_repo_a_push_that_names_nobody_asks_who_its_for(self):
+        """Encrypted only to you, a teammate without a key couldn't open it. Unencrypted, anyone who can push could
+        turn your encryption off by adding a made-up teammate."""
         both = {"laptop": self.K1, "desktop": self.K2}
         for others, refs in ((("leo", "ana"), ""), ((), "refs/baton-remote/ana/policy\n")):
-            keys, why, _ = self.own_plan(both, {"desktop": self.K2}, others=others, refs=refs)
-            self.assertIsNone(keys)
+            for machines in (both, {"laptop": self.K1}):        # also when your approved key is gone as well
+                keys, why, _ = self.own_plan(machines, {"desktop": self.K2}, others=others, refs=refs)
+                self.assertIsNone(keys)
+                self.assertTrue(why.startswith(baton.WHO_IS_IT_FOR), why)
             self.assertIn("--to leo", why)
-            self.assertEqual(self.own_plan(both, to="leo", others=others, refs=refs)[1], ["leo"])
+            self.assertEqual(self.own_plan(both, {"desktop": self.K2}, to="leo", others=others, refs=refs)[1], ["leo"])
+            baton.save_known_keys({})
+            keys, why, _ = self.own_plan(both, others=others, refs=refs)     # nothing approved: as before
+            self.assertEqual((keys, why), (None, "no teammate has published an encryption key yet"))
+
+    def test_a_new_teammates_key_isnt_used_until_you_name_them(self):
+        pol = {"ghost": {"machines": {"x": {"age": self.K3, "label": "x"}}},
+               "leo": {"machines": {"desktop": {"age": self.K2, "label": "desktop"}}}}
+        def plan(to=None):
+            with mock.patch.object(baton, "my_age_key", return_value=self.K1), \
+                    mock.patch.object(baton.shutil, "which", return_value="/bin/age"), \
+                    mock.patch.object(baton, "fetch_sessions", return_value=(None, {"ghost": ("ref", {})})), \
+                    mock.patch.object(baton, "read_policy", side_effect=lambda store, who: pol.get(who)), \
+                    mock.patch.object(baton, "sgit", return_value=""), mock.patch.object(baton, "say"):
+                return baton.plan_encryption(None, {"name": "leo", "encrypt": "auto"}, to)
+        baton.save_known_keys({"leo": {"desktop": self.K2}})
+        keys, why, _ = plan()
+        self.assertIsNone(keys)
+        self.assertTrue(why.startswith(baton.WHO_IS_IT_FOR), why)
+        self.assertNotIn("ghost", baton.load_known_keys())
+        self.assertEqual(plan("ghost")[1], ["leo", "ghost"])
+        self.assertEqual(plan()[1], ["leo", "ghost"])       # someone you've sent to by name before
+
+    def test_when_the_repo_cant_be_checked_an_approved_machine_never_means_plaintext(self):
+        baton.save_known_keys({"leo": {"desktop": self.K2}})
+        with mock.patch.object(baton, "my_age_key", return_value=self.K1), \
+                mock.patch.object(baton.shutil, "which", return_value="/bin/age"), \
+                mock.patch.object(baton, "fetch_sessions", return_value=(None, {})), \
+                mock.patch.object(baton, "read_policy", return_value={"machines": {"desktop": {"age": self.K2}}}), \
+                mock.patch.object(baton, "sgit", side_effect=baton.BatonError("no")), mock.patch.object(baton, "say"):
+            keys, why, _ = baton.plan_encryption(None, {"name": "leo", "encrypt": "auto"}, None)
+        self.assertIsNone(keys)
+        self.assertTrue(why.startswith(baton.WHO_IS_IT_FOR), why)
+
+    def test_no_early_problem_means_plaintext_once_a_machine_is_approved(self):
+        """No age, no key of your own, or teammates' keys that can't be fetched: those used to go out unencrypted."""
+        def plan(to, **broken):
+            with mock.patch.object(baton, "my_age_key", return_value=broken.get("mine", self.K1)), \
+                    mock.patch.object(baton.shutil, "which", return_value=broken.get("age", "/bin/age")), \
+                    mock.patch.object(baton, "fetch_sessions", side_effect=baton.BatonError("offline")), \
+                    mock.patch.object(baton, "say"):
+                return baton.plan_encryption(None, {"name": "leo", "encrypt": broken.get("mode", "auto")}, to)
+        for broken in ({}, {"mine": None}, {"age": None}):
+            baton.save_known_keys({"leo": {"desktop": self.K2}})
+            for to in (None, "leo"):
+                keys, why, _ = plan(to, **broken)
+                self.assertIsNone(keys)
+                self.assertTrue(why.startswith(baton.NOT_IN_THE_OPEN), why)
+            self.assertFalse(plan("eli", **broken)[1].startswith(baton.NOT_IN_THE_OPEN))      # named: as before
+            self.assertFalse(plan(None, mode="off", **broken)[1].startswith(baton.NOT_IN_THE_OPEN))   # your choice
+            baton.save_known_keys({})
+            self.assertFalse(plan(None, **broken)[1].startswith(baton.NOT_IN_THE_OPEN))
+
+    def approve(self, pubs, ending=None, answers=None):
+        with mock.patch.object(baton, "tty", return_value=answers is not None), mock.patch.object(baton, "say") as say, \
+                mock.patch.object(baton, "confirm", side_effect=answers) as c:
+            rc = baton.trust_own_machine("leo", {m: (k, m) for m, k in pubs.items()}, baton.load_known_keys(), ending)
+        return rc, " ".join([x[0][0] for x in say.call_args_list] + [x[0][0] for x in c.call_args_list])
+
+    def test_your_machines_are_approved_one_key_at_a_time(self):
+        """Someone else's key published under your name isn't approved along with your own."""
+        pubs, end = {"desktop": self.K2, "evil": self.K3}, self.K2[-baton.KEY_ENDING:]
+        with self.assertRaises(baton.BatonError) as e:       # nobody to ask: it lists the endings and approves none
+            self.approve(pubs)
+        self.assertIn("baton keys trust leo " + end, str(e.exception))
+        for bad in (end[-6:], "x" * baton.KEY_ENDING):
+            with self.assertRaises(baton.BatonError):
+                self.approve(pubs, bad)
+        self.assertEqual(baton.load_known_keys(), {})
+        self.assertEqual(self.approve(pubs, end)[0], 0)
+        self.assertEqual(baton.load_known_keys(), {"leo": {"desktop": self.K2}})
+        rc, said = self.approve(pubs, answers=[False])       # only the new one is asked about
+        self.assertEqual((rc, baton.load_known_keys()), (1, {"leo": {"desktop": self.K2}}))
+        self.assertIn(self.K3[-baton.KEY_ENDING:], said)
+        baton.save_known_keys({})
+        self.assertEqual(self.approve(pubs, answers=[True, False])[0], 0)
+        self.assertEqual(baton.load_known_keys(), {"leo": {"desktop": self.K2}})
 
     def test_pq_only_says_why_your_classic_machine_is_left_out(self):
         pq = "age1pq1" + "q" * 1500
@@ -2169,6 +2248,10 @@ class SetupPublishesYourKey(unittest.TestCase):
             machines = self.policy("dana")["machines"]
             self.assertEqual((len(machines), "legacy" in machines), (2, legacy))
 
+    def approve_machine(self, here, there, who="sam"):
+        key = baton.re.search(r"your key: +(\S+)", self.baton(there, "keys")).group(1)
+        return self.baton(here, "keys", "trust", who, key[-baton.KEY_ENDING:])
+
     def test_one_person_two_machines_is_encrypted_once_you_approve_the_other(self):
         """What the README and docs/REFERENCE.md say about your own two machines."""
         laptop, desk = self.clone("laptop"), self.clone("desk")
@@ -2180,7 +2263,8 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.assertIn("NOT encrypted", self.baton(laptop, *push, "--preview"))
         self.assertIn("baton keys trust sam", self.baton(laptop, *push, "--preview"))
         self.assertIn("encryption is required", self.baton(laptop, *push, "--yes", ok=False, BATON_ENCRYPT="required"))
-        self.assertIn("baton keys", self.baton(laptop, "keys", "trust", "sam"))
+        self.assertIn("check the key first", self.baton(laptop, "keys", "trust", "sam", ok=False))
+        self.assertIn("is approved", self.approve_machine(laptop, desk))
         for to in ((), ("--to", "sam")):
             self.assertIn("encrypted so only sam can read it", self.baton(laptop, *push, *to, "--preview"))
         self.baton(laptop, *push, "--yes")
@@ -2193,7 +2277,7 @@ class SetupPublishesYourKey(unittest.TestCase):
         for app in (laptop, desk):
             self.baton(app, "setup", "--name", "sam")
         self.work(laptop)
-        self.baton(laptop, "keys", "trust", "sam")
+        self.approve_machine(laptop, desk)
         ref, bad = "refs/baton/sam/policy", self.d / "bad"
         pol = self.policy("sam")
         shown = self.baton(laptop, "keys")
@@ -2207,8 +2291,25 @@ class SetupPublishesYourKey(unittest.TestCase):
         push = ("push", "--session", self.SID, "--yes")
         self.assertIn("CHANGED", self.baton(laptop, *push, ok=False))
         self.assertNotIn("refs/baton/sam/session", self.git(self.d, "--git-dir=" + str(self.remote), "for-each-ref"))
+        self.assertIn("publishes no key", self.baton(laptop, "keys", "trust", "sam", "q" * baton.KEY_ENDING, ok=False))
+        self.assertIn("CHANGED", self.baton(laptop, *push, ok=False))       # naming a key that isn't there forgets nothing
         self.assertIn("forgot", self.baton(laptop, "keys", "trust", "sam"))       # you retired that machine yourself
         self.assertIn("NOT encrypted", self.baton(laptop, *push[:-1], "--preview"))
+
+    def test_a_made_up_teammate_doesnt_turn_your_encryption_off(self):
+        laptop, desk = self.clone("laptop"), self.clone("desk")
+        for app in (laptop, desk):
+            self.baton(app, "setup", "--name", "sam")
+        self.work(laptop)
+        self.approve_machine(laptop, desk)
+        self.git(self.d, "--git-dir=" + str(self.remote), "update-ref", "refs/baton/ghost/policy", "main")
+        push = ("push", "--session", self.SID, "--yes")
+        for extra in ((), ("--auto",)):
+            out = self.baton(laptop, *push, *extra, ok=False)
+            self.assertIn("baton push --to sam", out)
+        self.assertNotIn("refs/baton/sam/session", self.git(self.d, "--git-dir=" + str(self.remote), "for-each-ref"))
+        self.baton(laptop, *push, "--to", "sam")
+        self.assertNotIn("session.jsonl", self.session_files("sam"))
 
     def run_automatic(self, app, sid, ok=True):
         """Claude Code at 96% usage, about to compact: runs the statusline and every hook setup installed, then what

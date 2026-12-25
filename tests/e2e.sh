@@ -984,7 +984,10 @@ out="$(cd "$B" && aseli "$BATON" push --session "$S5" --to leo --preview --force
 check "eli doesn't see leo's key as CHANGED when leo adds a machine" bash -c '! grep -q CHANGED <<<"$1" && grep -q "only eli and leo can read" <<<"$1" && grep -q "leo has a new machine" <<<"$1"' _ "$out"
 out="$(cd "$A" && asleo "$BATON" push --session "$S13" --to eli --force 2>&1)" || { echo "$out"; fail "push with an untrusted own machine failed"; }
 check "leo's laptop says how to let his desktop read his handoffs" grep -q "your other machine .* baton keys trust leo" <<<"$out"
-(cd "$A" && asleo "$BATON" keys trust leo >/dev/null 2>&1)
+out="$(cd "$A" && asleo "$BATON" keys trust leo 2>&1)" && fail "approved a machine without its key being checked" || true
+check "approving your own machine asks for the end of its key" grep -q "baton keys trust leo ............ " <<<"$out"
+ending="$(asdesk "$BATON" keys | sed -n 's/^your key: *//p' | tail -c 13)"
+(cd "$A" && asleo "$BATON" keys trust leo "$ending" >/dev/null 2>&1) || fail "approving leo's desktop by its key's ending failed"
 (cd "$A" && asleo "$BATON" push --session "$S13" --to eli --force >/dev/null 2>&1) || fail "push after trusting own machine failed"
 (cd "$C" && asdesk "$BATON" pull --mine --force >/dev/null 2>&1) || fail "desktop pull --mine (encrypted) failed"
 check "leo's desktop reads his encrypted conversation" grep -q "purple-otter-42" "$LEO2/.claude/projects/$(ENC "$(cd "$C" && pwd -P)")/$S13.jsonl"

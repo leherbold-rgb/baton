@@ -406,16 +406,19 @@ on the other machine then picks up your latest handoff, conversation included.
 
 **Approve your other machine once, and handoffs between them are encrypted.** With age installed, setup on each
 machine makes its own encryption key and publishes it next to the others; nothing secret is copied between machines.
-Then run `baton keys trust leo` on each. Check that the ending it prints matches what `baton keys` shows on the other
-machine. baton never approves a key by itself: anyone who can push to the repo could add one under your name.
+Then, on each machine, run `baton keys trust leo`. It shows the end of the other machine's key and asks if it matches
+what `baton keys` shows over there. baton never approves a key by itself, because anyone who can push to the repo could
+add one under your name. Without a terminal, give the ending yourself: `baton keys trust leo <last 12 characters>`.
 
-- **Until you approve it, a push for just you goes unencrypted.** The preview and the receipt say so, and how to
-  change it. `baton init --encrypt required` makes baton refuse to send instead.
-- **After that a plain `baton push` is encrypted to your machines**, when nobody else uses baton on the repo. If
-  others do, it might be meant for them, so say it's for you: `baton push --to leo`. A handoff to a teammate is
-  encrypted to them and to the machines of yours you've approved.
-- **If an approved machine's key changes or disappears from the repo, baton won't send** until you run
+- **Until you approve it, a push that names nobody goes unencrypted,** unless a teammate on the repo has a key. The
+  preview and the receipt say so, and how to change it. `baton init --encrypt required` makes baton refuse instead.
+- **Once you have, a push that names nobody is never sent unencrypted.** If nobody else uses baton on the repo, it's
+  encrypted to your machines. If others do, but none of them has a key yet or one is new to you, baton asks you to say
+  who it's for: `baton push --to leo` for yourself, `baton push --to eli` for Eli. An automatic handoff isn't sent then,
+  only saved on your computer, and you get a notification. A `--partner` set at setup counts as naming someone.
+- **If an approved machine's key changes or disappears from the repo, handoffs for just you stop** until you run
   `baton keys trust leo` again. Otherwise someone who can push could turn your encryption off.
+- A handoff to a teammate is encrypted to them and to the machines of yours you've approved.
 - Teammates see your new machine as new, not as a changed key. Their baton keeps using the keys
   they already trust and tells them to run `baton keys trust leo` to add it.
 - A key that changes on a machine someone already knows still blocks sending until they confirm it.

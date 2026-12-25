@@ -4,11 +4,13 @@
 
 - **Handoffs between your own two computers can now be encrypted without extra steps each time.** Run
   `baton keys trust <you>` once on each, and a plain `baton push` is encrypted to your other machine. Before, it went
-  unencrypted even then, unless you added `--to <you>`. Until you approve the other machine it still goes unencrypted,
-  and the preview, the receipt and `baton setup` on the second machine say how to change that. When others use baton on
-  the repo too, add `--to <you>` for a handoff that's only for you.
-- **A key of yours that changes or disappears from the repo stops those handoffs** instead of sending them unencrypted.
-  If you retired that machine yourself, run `baton keys trust <you>` again.
+  unencrypted even then, unless you added `--to <you>`. Until you approve the other machine it still goes unencrypted;
+  the preview, the receipt and `baton setup` on the second machine say how to change that.
+- **With another machine approved, a push that names nobody is never sent unencrypted.** If others
+  are on the repo but none has a key yet, or one is new to you, baton asks you to add `--to <name>`. If your approved machine's key changes or
+  disappears from the repo, handoffs for just you stop until you run `baton keys trust <you>` again.
+- **`baton keys trust <you>` now shows the end of each key and asks.** It used to approve every key published under your
+  name at once, and anyone who can push to the repo can publish one. In a script, add the last 12 characters of the key.
 - **An encrypted handoff no longer shows its title or your last prompt to everyone with repo access.** They were
   readable next to the encrypted conversation (the title in the commit message too). Your teammate's `baton pull`
   reads the title from the conversation. Before that, and in a baton older than this one, it says "untitled";
