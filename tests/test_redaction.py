@@ -5,7 +5,9 @@ Every secret below is fake but shaped exactly like the real thing. Run: python3 
 import importlib.machinery
 import importlib.util
 import json
+import re
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -93,7 +95,13 @@ QUOTED = [t.replace("PW", PASSWORD) for t in (
     'sshpass -p "PW" ssh deploy@prod', 'docker login -u bot -p "PW" registry', 'mysql -u root -p"PW" prod',
     "mysql -u root -p'PW' prod", 'curl -u "deploy:PW" https://api.example.com', 'echo "DB_PASSWORD=PW" >> .env',
     'psql "postgres://admin:PW@db.example.com/app"', 'line one\nDB_PASSWORD="PW"\nline three',
-)]
+    'os.environ["API_KEY"] = "PW"', "config['password'] = 'PW'", 'gh auth login --token "PW"',
+    "first\nmysql -u root -pPW prod", "first\nsshpass -p PW ssh deploy@prod", "first\n\tsshpass -p 'PW' ssh deploy@prod",
+    "first\r\ndocker login -u bot -p PW registry",
+)] + ["Authorization:\nBearer " + PASSWORD + "0123456789abcdef"]
+# Values that hold what usually ends one.
+WHOLE = ["hunter22,production", 'abc\\"def12345', "hunter22;x)y", "hunter22 production", "a'b'c12345", "ends-in-1\\\\",
+         "string1234567890", "true12345678"]
 # Code around passwords that holds no password.
 SAFE_CODE = [
     'password = input("Password: ")', 'password = input()', "password: str = \"\"", 'def login(user, password: Optional[str] = None):',
@@ -104,6 +112,12 @@ SAFE_CODE = [
     'print("password: %s" % password)', '{"password": password, "api_key": api_key}', '<input type="password" name="password">',
     'interface Login { "password": string; "token": string }', '{"password": null, "token": ""}', 'PASSWORD="changeme"',
     '{"type": "object", "required": ["password"], "properties": {"password": {"type": "string"}}}',
+    'secret_fields = "password,api_key,token"', 'url = "https://x.dev/?password=" + pw1 + "&user=" + user1',
+    "q = \"password='\" + escape(password1) + \"'\"", 'PASSWORD_HINT = "Use 8 characters or more, 1 of them a number"',
+    'PASSWORD_PATTERN = r"^(?=.*\\d).{8,}$"', 'const passwordPattern = "^(?=.*\\d).{8,}$";', 'PASSWORD=""\nNEXT_PUBLIC_SITE_1="app"', 'password = "\nnext_line_2 = "x"',
+    'os.environ["API_KEY"] = api_key_from_vault_2', 'if config["password"] == "": pass', 'run --token "$TOKEN"',
+    'config["password"] = os.environ["DB_PASSWORD_2"]', "use --token to pass a token\nBearer tokens are fine",
+    'mysql is down\nmkdir -p build/output2', 'password: "string(255)"', '{"token_type": "bearer", "max_tokens": "12345678"}',
 ]
 
 
@@ -141,7 +155,7 @@ class Corpus(unittest.TestCase):
                 with self.subTest(text=text, depth=depth):
                     out, n = baton.redact(nest(text, depth), CFG, jsonl=depth > 0)
                     # still valid JSON at every level, and only the password changed
-                    self.assertEqual(unnest(out, depth), text.replace(PASSWORD, baton.REDACTED))
+                    self.assertEqual(unnest(out, depth), re.sub(PASSWORD + r"\w*", baton.REDACTED, text))
                     self.assertEqual(n, 1)
                     self.assertEqual(baton.redact(out, CFG, jsonl=depth > 0)[0], out)
 
@@ -178,6 +192,65 @@ class Corpus(unittest.TestCase):
                 self.assertEqual(json.loads(baton.redact(json.dumps(row, separators=seps), CFG, jsonl=True)[0]), want)
                 nested = baton.redact(nest(json.dumps(row, separators=seps), 1), CFG, jsonl=True)[0]
                 self.assertEqual(json.loads(unnest(nested, 1)), want)
+
+    def test_the_whole_quoted_value_goes(self):
+        for value in WHOLE:
+            for start, end in (('DB_PASSWORD="', '" ./run'), ('{"password": "', '", "user": "bot"}'),
+                               ('login --password "', '" prod'), ('curl -u "deploy:', '" https://api.example.com')):
+                for depth in range(4):
+                    with self.subTest(text=start + value + end, depth=depth):
+                        out, _ = baton.redact(nest(start + value + end, depth), CFG, jsonl=depth > 0)
+                        self.assertEqual(unnest(out, depth), start + baton.REDACTED + end)
+        for text in ("DB_PASSWORD='hunter22,production' ./run", "DB_PASSWORD='abc\\'def12345' ./run"):
+            for depth in range(3):
+                with self.subTest(text=text, depth=depth):
+                    out, _ = baton.redact(nest(text, depth), CFG, jsonl=depth > 0)
+                    self.assertEqual(unnest(out, depth), "DB_PASSWORD='%s' ./run" % baton.REDACTED)
+
+    def test_a_row_that_was_valid_json_stays_valid(self):
+        nested = json.loads("[" * 10 + "false" + "]" * 10)
+        for row in ({"password": nested}, {"password": [[[["a", 1]]]]}, ["PASSWORD=", 1234567890, "x"],
+                    {"secrets": [[{"a": [[[[[[[[[1]]]]]]]]]}]]}):
+            for seps in ((",", ":"), (", ", ": ")):
+                with self.subTest(row=row, seps=seps):
+                    raw = json.dumps(row, separators=seps)
+                    self.assertEqual(json.loads(baton.redact(raw, CFG, jsonl=True)[0]), row)
+        # your own pattern can match anything: the row is still readable and the match is still gone
+        cfg = dict(CFG, redact_patterns=[r'ACME-\d+"', r'"door": "\w+"'])
+        raw = ('{"a": "ACME-4711", "password": "hunter22xyz", "pin": {"password": 1234567890}, "b": "x", '
+               '"door": "blue"}')
+        for text in (raw + "\n" + '{"c": 1}\n', json.dumps(json.loads(raw), indent=2)):       # rows, or one whole file
+            out = baton.redact(text, cfg, jsonl=True)[0]
+            row = json.loads(out if text.startswith("{\n") else out.split("\n")[0])
+            self.assertEqual(row["password"], baton.REDACTED)
+            self.assertEqual(row["pin"], {"password": baton.REDACTED})
+            self.assertEqual((row["b"], row["door"]), ("x", baton.REDACTED))
+            self.assertNotIn("4711", out)
+        spans = dict(CFG, redact_patterns=[r'\["blue", "green"\]'])       # nothing in the row can be replaced on its own
+        out = baton.redact('{"doors": ["blue", "green"]}\n{"c": 1}\n', spans, jsonl=True)[0].split("\n")
+        self.assertNotIn("blue", out[0])
+        self.assertEqual([bool(json.loads(x)) for x in out[:2]], [True, True])
+
+    def test_settings_named_after_tokens_stay_and_numeric_credentials_go(self):
+        row = {"tokenizer": "cl100k_base", "token_limit": "12345678", "max_tokens": 12345678}
+        text = json.dumps(row)
+        for depth in range(3):
+            self.assertEqual(json.loads(unnest(baton.redact(nest(text, depth), CFG, jsonl=True)[0], depth)), row)
+        for name in ("access_token_id", "tokens_password", "tokens_secret"):
+            for depth in range(3):
+                out = baton.redact(nest(json.dumps({name: 1234567890}), depth), CFG, jsonl=True)[0]
+                self.assertEqual(json.loads(unnest(out, depth)), {name: baton.REDACTED})
+        self.assertNotIn("12345678", baton.redact("https://tokens:12345678@example.com/x", CFG)[0])
+
+    def test_long_runs_of_backslashes_take_no_time(self):
+        run = "\\" * 100000
+        for text in ("-----BEGIN PRIV" + "ATE KEY-----" + run + "x", 'DB_PASSWORD="' + run + "x", '"password"=' + run + '"' + PASSWORD,
+                     "password" + run + "x", 'password="' + "\\\\'" * 30000, "mysql -p" + run + "x"):
+            for jsonl in (False, True):
+                with self.subTest(text=text[:40], jsonl=jsonl):
+                    start = time.time()
+                    baton.redact(text, CFG, jsonl=jsonl)
+                    self.assertLess(time.time() - start, 2)
 
     def test_counts_by_kind(self):
         stats = {}

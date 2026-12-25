@@ -213,52 +213,139 @@ def key_machine():
 _ENV_VALUE_SKIP = re.compile(r"^(?:process\.env|os\.environ|os\.getenv|import\.meta|env\(|getenv|\$|<|\{|%|None|null|true|false|undefined|string|str|your[_-])", re.I)
 
 
+# In quotes only a whole type name is one: "string1234567890" is a value.
+_QUOTED_VALUE_SKIP = re.compile(r"^(?:process\.env|os\.environ|os\.getenv|import\.meta|env\(|getenv\(|\$|<|\{|%|your[_-]|"
+                                r"(?:None|null|true|false|undefined|string|str)(?:\(\d*\)?|\[\])?$)", re.I)
 # "name": value with no quotes around the value, so a number, a list or (in code) a variable or a type.
-_QUOTED_NAME = re.compile(r"(\\*[\"'])\s*[=:]\s*$")
+_QUOTED_NAME = re.compile(r"(?<!\\)(\\*[\"'])\s*[=:]\s*$")
 _JSON_NUMBER = re.compile(r"(\[*)-?\d[\d.eE+\-]*([}\]]*)$")
-_TOKEN_COUNT = re.compile(r"(?i)tokens|token_?(?:count|ids?\b)")
+# Settings and counts that only have "token" in their name.
+_NAME = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z0-9_]+)(?:\\*[\"'])?\]?\s*[=:]\s*(?:\\*[\"'])?$")
+_TOKENIZER = re.compile(r"(?i)[a-z0-9_]*tokeni[sz]er(?:_?(?:name|path|type|model|class|file|config|dir))?$")
+_TOKEN_COUNT = re.compile(r"(?i)[a-z0-9_]*(?:tokens|token_?(?:count|limit|budget|usage|type|ids?))$")
+_CREDENTIAL = re.compile(r"(?i)secret|passw|key|auth|access")
+
+
+def _token_setting(name, value):
+    return not _CREDENTIAL.search(name) and bool(
+        _TOKENIZER.match(name) or _TOKEN_COUNT.match(name) and _JSON_NUMBER.match(value))
+
+
+def _secret_value(value, quoted):
+    skip = _QUOTED_VALUE_SKIP if quoted else _ENV_VALUE_SKIP
+    return not skip.match(value) and bool(re.search(r"[0-9]", value) or len(value) >= 16)
 
 
 def _keep_prefix(m):
-    value = m.group(2)
-    name = _QUOTED_NAME.search(m.group(1))
-    if name:
-        number = _JSON_NUMBER.match(value)
-        if number and _TOKEN_COUNT.search(m.group(1)):
-            return m.group(0)
-        if number:                  # keep the brackets and add quotes, or the row is no longer valid JSON
-            return m.group(1) + number.group(1) + name.group(1) + REDACTED + name.group(1) + number.group(2)
-        if len(name.group(1)) > 1:  # code quoted inside a conversation: {"password": password}
-            return m.group(0)
-    if _ENV_VALUE_SKIP.match(value) or not re.search(r"[0-9]", value) and len(value) < 16:
+    if not _secret_value(m.group(2), m.group(1)[-1:] in ("'", '"')):
         return m.group(0)
     return m.group(1) + REDACTED + (m.group(3) if m.lastindex and m.lastindex >= 3 else "")
 
 
+def _keep_name(m):
+    """_keep_prefix for NAMED_SECRET, where the name can say what the value is."""
+    value, name, quoted_name = m.group(2), _NAME.search(m.group(1)), _QUOTED_NAME.search(m.group(1))
+    if name and _token_setting(name.group(1), value):
+        return m.group(0)
+    if quoted_name:
+        number, q = _JSON_NUMBER.match(value), quoted_name.group(1)
+        if number:                  # keep the brackets and add quotes, or the row is no longer valid JSON
+            return m.group(1) + number.group(1) + q + REDACTED + q + number.group(2)
+        if len(q) > 1:              # code quoted inside a conversation: {"password": password}
+            return m.group(0)
+    return _keep_prefix(m)
+
+
 # Conversations are redacted as raw JSON lines, where a quote inside the text is \" (and \\\" one level deeper), so
-# wherever a quote may stand, let any backslashes before it through. Values stop at a quote or a backslash.
+# wherever a quote may stand, let any backslashes before it through. A new line is \n there: the word after it still
+# starts a word (_WORD).
+_WORD = r"(?:\b|(?<=\\[nrt]))"
+_QUOTE = r"(?P<esc>\\*)(?P<q>[\"'])"
+_SECRET_NAME = r"[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH_?KEY)[A-Z0-9_]*"
+# (up to and including the opening quote, the shortest value that counts): the value goes up to its closing quote.
+QUOTED_SECRETS = [(re.compile(p), n) for p, n in (
+    (_WORD + r"mysql(?:dump|admin)?\b[^\n\"]*?\s-p" + _QUOTE, 4),
+    (r"\s(?:-u|--user)\s+" + _QUOTE + r"[^\s:'\"\\]+:", 4),
+    (r"(?i)--pass(?:word)?[= ]" + _QUOTE, 4),
+    (r"(?i)--token[= ]" + _QUOTE, 8),
+    (_WORD + r"sshpass\s+-p\s*" + _QUOTE, 4),
+    (_WORD + r"docker\s+login\b[^\n\"]*?\s-p\s+" + _QUOTE, 4),
+    # FOO_SECRET="...", "api_key": "...", os.environ["PASSWORD"] = "..."
+    (r"(?i)\b(?P<name>" + _SECRET_NAME + r")(?:\\*[\"']\]?)?\s*[=:]\s*" + _QUOTE, 8),
+)]
+_QUOTE_OR_NEWLINE = re.compile(r"(?<!\\)(\\+)[nr]|(?<!\\)(\\*)([\"'])|\n")
+_PATTERN_LIKE = re.compile(r"^\^|\(\?|\{\d+,\d*\}")      # passwordPattern = "^(?=.*\d).{8,}$"
+
+
+def _closing_quote(text, start, esc, q):
+    """Where a quoted value that starts here ends, or None if its line or the string around it ends first. esc: how many
+    backslashes its opening quote has. The closing one has as many; a quote inside the value has more."""
+    for m in _QUOTE_OR_NEWLINE.finditer(text, start, start + 4096):
+        if m.group(3) is None:
+            if m.group(1) is None or len(m.group(1)) in ([(esc + 1) // 2] if q == '"' else (1, 2, 4)):
+                return None
+            continue
+        n = len(m.group(2))
+        if m.group(3) != q:
+            if q == "'":            # may be the end of the string this is in
+                return None
+            continue
+        if n < esc:
+            return None
+        inside = (n - esc) // (esc + 1) % 2 if q == '"' else n - esc in (1, 2, 4)
+        if not inside:
+            return m.end() - 1 - esc
+    return None
+
+
+def _quoted_secret(value, shortest):
+    value_ = re.split(r"[\s\\,;)]", value)[0]
+    # Text with spaces, lists and patterns are ordinary unless they start like a password.
+    if not re.search(r"\s", value) and not _PATTERN_LIKE.search(value) and value[:1] not in (",", ";", ")") and \
+            (value_ == value or re.search(r"[0-9]", value)):
+        value_ = value
+    return len(value_) >= shortest and value != REDACTED and _secret_value(value_, True)
+
+
+def _redact_quoted(pat, shortest, text):
+    out, done, pos, n = [], 0, 0, 0
+    while True:
+        m = pat.search(text, pos)
+        if not m:
+            break
+        pos = m.end()
+        end = _closing_quote(text, pos, len(m.group("esc")), m.group("q"))
+        if end is None or not _quoted_secret(text[pos:end], shortest) or \
+                "name" in pat.groupindex and _token_setting(m.group("name"), text[pos:end]):
+            continue
+        out += [text[done:pos], REDACTED]
+        done = pos = end
+        n += 1
+    return "".join(out) + text[done:], n
+
+
+# FOO_SECRET=..., api_key: "...", PASSWORD = '...'
+NAMED_SECRET = re.compile(r"(?i)\b(" + _SECRET_NAME + r"(?:\\*[\"'])?\s*[=:]\s*(?:\\*[\"'])?)([^\s\"'\\,;)]{8,})")
 PREFIXED_SECRETS = [
     # scheme://user:PASSWORD@host  (user may be empty, as in redis://:pass@host)
     re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{1,20}://[^/\s:@\"'<>]*:)([^@\s/\"'<>]{3,})(@)"),
     # Azure connection strings
     re.compile(r"(?i)((?:AccountKey|SharedAccessKey)=)([A-Za-z0-9+/=]{20,})"),
     # passwords on command lines
-    re.compile(r"(\bmysql(?:dump|admin)?\b[^\n\"]*?\s-p(?:\\*['\"])?)([^\s\"'\\]{4,})"),
+    re.compile(r"(" + _WORD + r"mysql(?:dump|admin)?\b[^\n\"]*?\s-p(?:\\*['\"])?)([^\s\"'\\]{4,})"),
     re.compile(r"(\s(?:-u|--user)\s+(?:\\*['\"])?[^\s:'\"\\]+:)([^\s'\"\\]{4,})"),
     re.compile(r"(?i)(--pass(?:word)?[= ](?:\\*['\"])?)([^\s'\"\\]{4,})"),
-    re.compile(r"(\bsshpass\s+-p\s*(?:\\*['\"])?)([^\s'\"\\]{4,})"),
-    re.compile(r"(\bdocker\s+login\b[^\n\"]*?\s-p\s+(?:\\*['\"])?)([^\s'\"\\]{4,})"),
-    # FOO_SECRET=..., api_key: "...", PASSWORD = '...'
-    re.compile(r"(?i)\b([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH_?KEY)"
-               r"[A-Z0-9_]*(?:\\*[\"'])?\s*[=:]\s*(?:\\*[\"'])?)([^\s\"'\\,;)]{8,})"),
+    re.compile(r"(" + _WORD + r"sshpass\s+-p\s*(?:\\*['\"])?)([^\s'\"\\]{4,})"),
+    re.compile(r"(" + _WORD + r"docker\s+login\b[^\n\"]*?\s-p\s+(?:\\*['\"])?)([^\s'\"\\]{4,})"),
+    NAMED_SECRET,
     # Authorization: Bearer ... / Basic ...
-    re.compile(r"(?i)(\bBearer\s+)([A-Za-z0-9\-._~+/]{20,}=*)"),
-    re.compile(r"(?i)(\bBasic\s+)([A-Za-z0-9+/]{16,}={0,2})"),
+    re.compile(r"(?i)(" + _WORD + r"Bearer\s+)([A-Za-z0-9\-._~+/]{20,}=*)"),
+    re.compile(r"(?i)(" + _WORD + r"Basic\s+)([A-Za-z0-9+/]{16,}={0,2})"),
 ]
 # Private keys. In JSONL a key sits inside one JSON string (newlines are escaped), so never cross a real
 # newline or a closing quote (or take the backslash of an escaped one): that would swallow whole transcript rows.
 # Plain text may span lines.
-PEM_JSONL = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[^\n\"]*?(?:-----END [A-Z ]*PRIVATE KEY-----|(?=\\*[\"\n]|$))")
+PEM_JSONL = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[^\n\"]*?(?:-----END [A-Z ]*PRIVATE KEY-----|(?=(?<!\\)\\*[\"\n]|$))")
 PEM_TEXT = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]{0,12000}?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)")
 
 LOCKFILES = [
@@ -528,8 +615,65 @@ def random_looking(tok):
     return _entropy(core) >= 4.0 and digits >= 3
 
 
+def _your_patterns(cfg):
+    out = []
+    for p in (cfg or {}).get("redact_patterns") or []:
+        try:
+            out.append(re.compile(p))
+        except re.error:
+            pass
+    return out
+
+
+def _redact_parsed(v, cfg, name=""):
+    """Redact a parsed row value by value: slower than the raw text, but it can't break the row."""
+    if isinstance(v, dict):
+        return {_redact_parsed(k, cfg): _redact_parsed(x, cfg, k) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_redact_parsed(x, cfg, name) for x in v]
+    if v is None or isinstance(v, bool):
+        return v
+    named = re.search(r"(?i)" + _SECRET_NAME, name) and not _token_setting(name, str(v))
+    if named and len(str(v)) >= 8 and (_quoted_secret(v, 8) if isinstance(v, str) else True):
+        return REDACTED
+    new = redact(v, cfg)[0] if isinstance(v, str) else v
+    pairs = [json.dumps({name: new}, separators=s, ensure_ascii=a)[1:-1] for s in ((", ", ": "), (",", ":")) for a in (True, False)]
+    return REDACTED if any(p.search(x) for p in _your_patterns(cfg) for x in pairs) else new
+
+
+def _keep_rows_valid(before, after, cfg):
+    """after, with every JSON row that redaction broke (a list under "password", a pattern of yours that takes a quote)
+    redacted value by value instead."""
+    def parse(s_):
+        try:
+            return json.loads(s_)
+        except (ValueError, RecursionError):
+            return None
+
+    def fixed(old, new, indent=None):
+        if old == new or parse(new) is not None:
+            return new
+        row = parse(old)
+        if row is None:             # wasn't valid JSON before either
+            return new
+        text = json.dumps(_redact_parsed(row, cfg), indent=indent)
+        if any(p.search(text) for p in _your_patterns(cfg)):
+            return json.dumps({"redacted": REDACTED})
+        return text
+
+    if before == after:
+        return after
+    if isinstance(parse(before), dict):         # one JSON file (older Gemini CLI sessions), not rows
+        return fixed(before, after, indent=2)
+    old, new = before.split("\n"), after.split("\n")
+    if len(old) != len(new):        # a pattern of yours took a line break
+        text = "\n".join(redact(x, cfg, jsonl=True)[0] for x in old) if len(old) > 1 else after
+        return after if any(p.search(text) for p in _your_patterns(cfg)) else text
+    return "\n".join(fixed(x, y) for x, y in zip(old, new))
+
+
 def redact(text, cfg=None, jsonl=False, stats=None):
-    total = 0
+    total, before = 0, text
 
     def count(kind, n):
         if n and stats is not None:
@@ -542,8 +686,12 @@ def redact(text, cfg=None, jsonl=False, stats=None):
         text, n = pat.subn(REDACTED, text)
         total += n
         count(name, n)
+    for pat, shortest in QUOTED_SECRETS:
+        text, n = _redact_quoted(pat, shortest, text)
+        total += n
+        count("password or secret value", n)
     for pat in PREFIXED_SECRETS:
-        new = pat.sub(_keep_prefix, text)
+        new = pat.sub(_keep_name if pat is NAMED_SECRET else _keep_prefix, text)
         if new != text:
             n = max(new.count(REDACTED) - text.count(REDACTED), 0)
             total += n
@@ -570,7 +718,7 @@ def redact(text, cfg=None, jsonl=False, stats=None):
         text = _TOKEN_RX.sub(_maybe, text)
         total += hits[0]
         count("random-looking token", hits[0])
-    return text, total
+    return _keep_rows_valid(before, text, cfg) if jsonl else text, total
 
 
 def redactor(cfg):
