@@ -2086,9 +2086,9 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.baton(desk, "pull", "--mine")
         self.assertTrue(self.has_session(desk))
 
-    def run_automatic(self, app, sid):
+    def run_automatic(self, app, sid, ok=True):
         """Claude Code at 96% usage, about to compact: runs the statusline and every hook setup installed, then what
-        they start in the background. Returns {event: [what it started]}."""
+        they start in the background (ok: does that have to succeed). Returns {event: [what it started]}."""
         s = next((app.parent / ".claude" / "projects").glob("*/%s.jsonl" % sid))
         settings = json.loads((app.parent / ".claude" / "settings.json").read_text(encoding="utf-8"))
         commands = [(event, h["command"]) for event, groups in settings["hooks"].items() for g in groups for h in g["hooks"]]
@@ -2105,10 +2105,11 @@ class SetupPublishesYourKey(unittest.TestCase):
                     mock.patch.object(baton, "BATON_HOME", app.parent / ".baton"), \
                     mock.patch.object(baton, "spawn_detached", side_effect=started[event].append), \
                     mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
-                    mock.patch.object(sys, "stdout", io.StringIO()):
+                    mock.patch.object(sys, "stdout", io.StringIO()), mock.patch.object(sys, "stderr", io.StringIO()) as err:
                 self.assertEqual(baton.main(args), 0, command)
+            self.assertEqual(err.getvalue(), "", command)
             for argv in started[event]:
-                self.baton(app, *argv)
+                self.baton(app, *argv, ok=ok)
         return started
 
     def test_automatic_handoffs_do_what_init_auto_says(self):
@@ -2245,6 +2246,114 @@ class SetupPublishesYourKey(unittest.TestCase):
                          ["run the tests with " + baton.REDACTED, "review with " + baton.REDACTED])
         # Code is different: it arrives exactly as it was, so the docs never promise it's redacted
         self.assertIn(key, self.git(self.d, "--git-dir=" + str(self.remote), "cat-file", "blob", "refs/heads/baton/cory:wip.txt"))
+
+    def without_git(self):
+        """From here on nothing is on this sandbox's PATH, as on a computer without git."""
+        empty = self.d / "empty"
+        empty.mkdir()
+        self.path = str(empty)
+
+    def test_without_git_every_command_that_needs_it_says_so_in_one_line(self):
+        cory = self.clone("cory")
+        self.baton(cory, "init", "--name", "cory", "--partner", "dana")
+        self.work(cory)
+        self.without_git()
+        wrong = []
+        for cmd in (["try", "--fast"], ["setup"], ["setup", "--name", "cory"], ["push", "--session", self.SID, "--yes"],
+                    ["pull"], ["pull", str(self.remote)], ["list"], ["inbox"], ["team"], ["log"],
+                    ["why", "a.txt:1"], ["view", "--no-open"], ["export"], ["verify"], ["undo"], ["lend", "dana"],
+                    ["relay"], ["wake"], ["ask", "dana", "hi"], ["follow", "--once"], ["invite"], ["cloud", "announce"],
+                    ["init", "--private"], ["repo", "create", "--dry-run"], ["gate", "--owner", "dana"]):
+            out = self.baton(cory, *cmd, ok=None).strip()
+            if not (out.startswith("baton: git isn't installed") and len(out.splitlines()) == 1):
+                wrong.append((" ".join(cmd), out[-300:]))
+        self.assertFalse(wrong, "\n".join("%s: %s" % w for w in wrong))
+        self.assertFalse((cory.parent / ".claude" / "settings.json").exists(), "setup went halfway")
+        for cmd in (["doctor"],) + (() if os.name == "nt" else (["watch", "--once", "--dry-run"],)):    # these say more first
+            out = self.baton(cory, *cmd, ok=False)
+            self.assertNotIn("Traceback", out)
+            self.assertTrue(out.strip().splitlines()[-1].startswith("baton: git isn't installed"), out)
+        new = self.d / "new"                                        # no clone of the repo yet: a link would make one
+        new.mkdir()
+        out = self.baton(new, "pull", str(self.remote), home=new, ok=False)
+        self.assertTrue(out.startswith("baton: git isn't installed") and len(out.strip().splitlines()) == 1, out)
+        self.assertFalse((new / "code").exists())
+        for cmd in ("guide", "status"):
+            self.baton(cory, cmd)                                  # what works without git still does
+
+    def stock_mac(self, app, tools_installed=False):
+        """Mocks a Mac whose git is Apple's /usr/bin/git, which without the command line tools only opens an install
+        dialog. Returns the list of programs that get started."""
+        ran, home = [], app.parent
+
+        def run(cmd, *a, **k):
+            ran.append(os.path.basename(cmd[0]))
+            ok = tools_installed and ran[-1] == "xcode-select"
+            err = "" if ok else "xcode-select: note: No developer tools were found, requesting install."
+            text = k.get("text")
+            return subprocess.CompletedProcess(cmd, 0 if ok else 1, "" if text else b"", err if text else err.encode())
+        for p in (mock.patch.dict(os.environ, baton.try_env(home), clear=True), mock.patch.object(sys, "platform", "darwin"),
+                  mock.patch.object(baton, "HOME", home), mock.patch.object(baton, "BATON_HOME", home / ".baton"),
+                  mock.patch.object(baton, "CLAUDE_HOME", home / ".claude"),
+                  mock.patch.object(shutil, "which", lambda name, **k: "/usr/bin/git" if name == "git" else None),
+                  mock.patch.object(subprocess, "run", run), mock.patch.object(baton, "_GIT_STUB", [])):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(str(app))
+        return ran
+
+    @unittest.skipIf(os.name == "nt", "about /usr/bin/git on a Mac")
+    def test_a_mac_without_the_command_line_tools_gets_the_same_line(self):
+        cory = self.clone("cory")
+        self.baton(cory, "init", "--name", "cory", "--partner", "dana")
+        self.work(cory)
+        ran = self.stock_mac(cory)
+        for cmd in (["try", "--fast"], ["setup"], ["push", "--session", self.SID, "--yes"], ["pull"], ["list"], ["team"],
+                    ["pull", str(self.remote)], ["why", "a.txt:1"], ["init", "--private"], ["export"]):
+            with self.subTest(cmd), mock.patch.object(sys, "stdout", io.StringIO()) as out, \
+                    mock.patch.object(sys, "stderr", io.StringIO()) as err:
+                self.assertEqual(baton.main(cmd), 1)
+                self.assertEqual((out.getvalue(), err.getvalue()), ("", "baton: %s\n" % baton.NO_GIT))
+        self.assertEqual(ran, ["xcode-select"])     # asked once, and Apple's git, which opens a dialog, never started
+        self.assertTrue(list((cory.parent / ".baton" / "backups").glob("*/*/session.jsonl.gz")), "no local backup")
+
+    @unittest.skipIf(os.name == "nt", "about /usr/bin/git on a Mac")
+    def test_hooks_on_a_mac_never_ask_about_git(self):
+        cory = self.clone("cory")
+        self.baton(cory, "setup", "--name", "cory", "--partner", "dana", "--continue", "off")
+        self.work(cory)
+        ran = self.stock_mac(cory)
+        event = json.dumps({"session_id": self.SID, "cwd": str(cory), "context_window": {"used_percentage": 96}})
+        for cmd in (["statusline"], ["hook", "session-start"], ["hook", "prompt"], ["push", "--hook", "--reason", "pre-compact"]):
+            with self.subTest(cmd), mock.patch.object(baton, "spawn_detached"), \
+                    mock.patch.object(sys, "stdin", io.StringIO(event)), mock.patch.object(sys, "stdout", io.StringIO()), \
+                    mock.patch.object(sys, "stderr", io.StringIO()) as err:
+                self.assertEqual((baton.main(cmd), err.getvalue()), (0, ""))
+        self.assertEqual(ran, [])
+
+    @unittest.skipIf(os.name == "nt", "about /usr/bin/git on a Mac")
+    def test_a_mac_with_the_command_line_tools_has_git(self):
+        ran = self.stock_mac(self.clone("cory"), tools_installed=True)
+        self.assertTrue(baton.has_git() and baton.has_git())
+        self.assertEqual(ran, ["xcode-select"])
+        with mock.patch.object(shutil, "which", lambda name, **k: "/opt/homebrew/bin/git"), \
+                mock.patch.object(baton, "_GIT_STUB", []):
+            self.assertTrue(baton.has_git())
+        self.assertEqual(ran, ["xcode-select"])     # another git isn't Apple's: nothing to ask
+
+    def test_without_git_claude_code_never_notices(self):
+        cory = self.clone("cory")
+        self.baton(cory, "setup", "--name", "cory", "--partner", "dana", "--continue", "off")
+        self.work(cory)
+        self.without_git()
+        started = self.run_automatic(cory, self.SID, ok=None)       # every hook and the statusline exit 0 and say nothing
+        self.assertTrue(started["PreCompact"] and started["statusline"])
+        shutil.rmtree(str(cory.parent / ".baton" / "state"))        # not "ran <2 min ago"
+        out = self.baton(cory, *started["PreCompact"][0], ok=False)     # in the background, so this only reaches the log
+        self.assertIn("git isn't installed", out)
+        self.assertNotIn("Traceback", out)
+        self.assertTrue(list((cory.parent / ".baton" / "backups").glob("*/*/session.jsonl.gz")), "no local backup")
 
     KEY = "gh" + "p_R8kL2mN9qX4vB7cZ1wE5tY3uI6oP0aS2dF4g"
 

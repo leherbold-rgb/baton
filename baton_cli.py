@@ -12,6 +12,7 @@ Standard library only. Python 3.8+.
 """
 import argparse
 import datetime as dt
+import errno
 import fnmatch
 import hashlib
 import importlib
@@ -194,6 +195,9 @@ if ON_WINDOWS:      # a pipe there is cp1252 and baton prints UTF-8 (▸, …): 
         if _stream is not None and hasattr(_stream, "reconfigure") and not _stream.isatty():
             _stream.reconfigure(encoding="utf-8", errors="replace")
 GH_INSTALL = "winget install --id GitHub.cli" if ON_WINDOWS else "brew install gh"
+NO_GIT = "git isn't installed or isn't on your PATH, and baton needs it. Install it with: " + (
+    "winget install --id Git.Git" if ON_WINDOWS else "xcode-select --install" if sys.platform == "darwin" else
+    "apt install git (or your system's package manager)")
 AGE_INSTALL = "winget install --id FiloSottile.age" if ON_WINDOWS else "brew install age / apt install age"
 
 
@@ -328,7 +332,34 @@ def _untext(b):
     return b.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
+_GIT_STUB = []      # whether git is Apple's stand-in, once asked
+
+
+def git_is_stub():
+    """A Mac without the command line tools still has /usr/bin/git: all it does is open a dialog to install them."""
+    if sys.platform != "darwin" or shutil.which("git") != "/usr/bin/git":
+        return False
+    if not _GIT_STUB:
+        try:
+            p = subprocess.run(["/usr/bin/xcode-select", "-p"], stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+            _GIT_STUB.append(p.returncode != 0)
+        except (OSError, subprocess.TimeoutExpired):
+            _GIT_STUB.append(False)             # can't tell: let git speak for itself
+    return _GIT_STUB[0]
+
+
+def has_git():
+    return bool(shutil.which("git")) and not git_is_stub()
+
+
+def refuse_git_stub():
+    """Before starting git: fail like a missing program, which main() explains."""
+    if git_is_stub():
+        raise FileNotFoundError(errno.ENOENT, NO_GIT, "git")
+
+
 def _run_git(args, cwd, env, input, timeout, text):
+    refuse_git_stub()
     # Bytes both ways: text-mode stdin on Windows writes "\n" as "\r\n", which mktree and update-index keep in names
     if isinstance(input, str):
         input = input.encode("utf-8")
@@ -435,6 +466,7 @@ def find_git_root(path):
 
 
 def repo_root(path):
+    refuse_git_stub()
     try:
         p = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=str(path),
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT)
@@ -2245,7 +2277,7 @@ def cmd_push(args, push=True):
                 prev = sgit(store_for(root), "cat-file", "blob", parent + ":HANDOFF.md")
                 marker = "\n\n_(carried over from an earlier handoff; nothing newer was written)_\n"
                 brief = prev if prev.rstrip().endswith(marker.strip()) else prev.rstrip() + marker
-        except BatonError:
+        except (BatonError, FileNotFoundError):     # no git either: the backup below comes first
             pass
 
     if not brief and transcript and (SESSION_AGENT[0] != "claude" or getattr(args, "auto_brief", False)):
@@ -6362,6 +6394,8 @@ def cmd_install(args):
 
 def cmd_setup(args):
     """Everything in one go: identity, Claude Code wiring, health check, iCloud fix, invite line."""
+    if not has_git():                           # before anything is written
+        die(NO_GIT)
     cfg = load_config()
     fresh = not (BATON_HOME / "config.json").exists()
     if args.name:
@@ -6791,6 +6825,8 @@ def try_continue(agent, path, cwd, sid):
 
 
 def cmd_try(args):
+    if not has_git():
+        die(NO_GIT)
     agent = try_agent(args.agent)
     fmt = FORMAT_OF[agent]
     has_age = bool(shutil.which("age") and shutil.which("age-keygen"))
@@ -7028,6 +7064,8 @@ def same_remote(a, b):
 
 def clone_for_link(info, cfg):
     """Your clone of the link's repo: this one, one you already have, or a fresh one in ~/code. Returns its root."""
+    if not has_git():
+        die(NO_GIT)
     here = find_git_root(Path(os.getcwd()))
     if here and same_remote(remote_url(here, cfg["remote"]), info["url"]):
         return here
@@ -7941,6 +7979,7 @@ def cat_blobs(specs, cwd=None, gitdir=None):
     out = dict((x, None) for x in specs)
     if not specs:
         return out
+    refuse_git_stub()
     try:
         p = subprocess.run(["git"] + (["--git-dir=%s" % gitdir] if gitdir else []) + ["cat-file", "--batch"],
                            cwd=None if cwd is None else str(cwd), input=("\n".join(specs) + "\n").encode("utf-8"),
@@ -9083,6 +9122,11 @@ def main(argv=None):
         return args.fn(args) or 0
     except BatonError as e:
         say("baton: %s" % e, err=True)
+        return 1
+    except FileNotFoundError as e:      # not a BatonError: code that carries on after one would blame something else
+        if e.filename not in ("git", None) or has_git():      # Windows doesn't say which program
+            raise
+        say("baton: %s" % NO_GIT, err=True)
         return 1
     except KeyboardInterrupt:
         return 130

@@ -18,6 +18,9 @@
 - **The start of a key no longer slips through where baton shortens text.** The last prompt, last test command,
   automatic brief, live view and the title of a Codex or Gemini CLI session were cut to length first and redacted
   after, and half a key doesn't look like one. They're now redacted first. The live view (`baton follow`) also uses your own `redact_patterns`.
+- **Without git, baton now says so and how to install it.** `baton try`, `push`, `pull` and other commands that need git
+  ended in a Python traceback, and setup stopped halfway. On a Mac without the command line tools, some said you weren't
+  in a project repo. Now setup checks first, and a push still keeps a local backup of the conversation.
 - The README, reference and guide now say what redaction covers (the conversation, brief, notes and relay steps, not
   your code) and when a handoff can go to a repo baton can't confirm is private.
 - **`baton guide` follows `baton init --auto`.** It said baton hands off on its own even when you had set `off` or
