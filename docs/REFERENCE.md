@@ -27,17 +27,20 @@ runs `baton setup`, which:
 - takes your name from your GitHub login (or `--name`),
 - wires up Claude Code: the statusline, a `PreCompact` and a `SessionStart` hook, and the
   `/handoff` and `/pickup` skills (your `settings.json` is backed up first, and an existing
-  statusline is kept),
+  statusline is kept). A `handoff` or `pickup` skill of your own stays: setup says so, and you use `baton push` or
+  `baton pull` instead,
+- publishes your encryption key to the repo you run it in, if that repo is private and age is installed, so
+  teammates can encrypt handoffs to you,
 - checks every repo you've used Claude Code in and offers to move any that live in iCloud,
 - prints the one line to send your teammate (`baton invite` prints it again).
 
 Restart Claude Code or reload the VS Code window afterwards. Both of you need push access to the
-project repo. Requires git and Python 3.8+ (both ship with macOS's command line tools), plus the GitHub CLI
-(`gh`, logged in) for GitHub remotes: baton uses it to confirm a repo is private before pushing,
-and won't push if it can't. baton can't ask GitLab, Bitbucket or other hosts, so for those run
-`baton init --private` inside the repo once to confirm its remote is private (only that remote is
-trusted; `baton init --private off` takes it back). To push anywhere without checking, set
-`"allow_unverified": true` in `~/.baton/config.json`.
+project repo. Requires git and Python 3.8+ (both ship with macOS's command line tools). The GitHub CLI
+(`gh`, logged in) is optional: before pushing to GitHub, baton confirms the repo is private with `gh`, or
+else with GitHub's public API, and won't push if it can't ([exceptions](#threat-model)). baton can't ask GitLab,
+Bitbucket or other hosts, so for those run `baton init --private` inside the repo once to confirm its remote is
+private (only that remote is trusted; `baton init --private off` takes it back). To push wherever baton can't
+check, set `"allow_unverified": true` in `~/.baton/config.json`.
 
 ## Use
 
@@ -76,7 +79,7 @@ baton brief                 # this session's brief
 baton brief --set notes.md  # replace it (Claude does this itself; `baton brief --template` shows the headings)
 ```
 
-## When you're away: your teammate's agent keeps going (no credits on your side)
+## When you're away: your teammate's agent keeps going
 
 When your 5-hour or weekly usage runs out, or you hand off with `--wake`, the handoff carries a
 "please continue" flag. Your teammate's agent picks it up on **their** plan. There are two ways,
@@ -100,11 +103,15 @@ baton watch --install --from <your-name>     # on the teammate's machine; starts
 
 - **Zero credits until there's work.** It checks the remote every 2 minutes with `git ls-remote`.
   No AI runs until a "please continue" handoff arrives.
+- **Only what's meant for them.** A handoff addressed to someone else is skipped; one that names nobody runs.
+- **Off again** with `baton watch --uninstall`, or `baton setup --continue off`, which also unannounces a cloud
+  agent (below) they announced from that computer.
 - **Their checkout is never touched.** The run happens in a separate worktree, on a
   `baton/night-<you>-<time>` branch, resuming *your exact conversation* with
   `claude -p --resume --permission-mode auto`.
-- **Safe by default.** The run never pushes to main, merges, deploys or touches data, and it
-  stops to ask instead of guessing. When it's done it hands back as `<them>-night`, with a brief.
+- **Safe by default.** The run is told never to push to main, merge, deploy or delete data, and to stop and
+  explain instead of guessing. Common commands for that (`git push`, `git merge`, `npm publish` and others)
+  are also blocked. When it's done it hands back as `<them>-night`, with a brief.
 - **Doesn't fry the machine.** It waits while they're using Claude themselves, while the CPU is
   busy, or while memory is low, then runs once it's free. Only one run happens at a time.
 - **Usage caps.** The teammate decides how much of their usage your runs may use. These caps
@@ -120,7 +127,7 @@ baton watch --install --from <your-name>     # on the teammate's machine; starts
 - **Policy.** What an unattended agent on their usage may do goes into both the night-shift prompt
   and the cloud routine prompt. By default it may fix tests, lint, bugs and docs. It stops and
   reports before dependencies, migrations, architecture changes or anything needing a secret. It
-  never pushes to shared branches, merges, deploys or deletes data. Change it with
+  is told never to push to shared branches, merge, deploy or delete data. Change it with
   `baton policy --add-stop "changing the public API"`.
 
   baton reads live usage from the run's own rate-limit events, stops the run the moment a cap is
@@ -130,7 +137,7 @@ Context-full and pre-compaction handoffs never ask anyone to continue, because y
 yourself after a compaction.
 
 **Watching and talking to it while you're out of usage.** Everything here works from a plain
-terminal (git only), so it costs you no Claude credits. Open it in a second window:
+terminal and only uses git. Open it in a second window:
 
 ```bash
 baton follow <them>                                  # watch their Claude work, live: what it says, the tools it runs
@@ -164,12 +171,14 @@ pull-request label**. No API token is created, shared or stored.
   [Claude GitHub App](https://github.com/apps/claude) on the repo). Then `baton cloud announce`
   tells your baton it exists. That announcement is public policy and holds no secrets.
 - **Their limits, checked twice.** Your baton checks before labeling, and the cloud run's first step
-  is `baton gate`, which reads their rules (pause, runs per day) from the repo and stops itself if
-  they say so.
+  is `baton gate`, which reads their rules (pause, unannounce, runs per day) from the repo and stops
+  itself if they say so. It takes only handoffs addressed to them, or to nobody.
 - **Only your own PRs can start it,** because the trigger filters on PR author. To stop it, they
-  delete the trigger or run `baton cloud unannounce`. To stop sharing, you close the PR.
+  delete the trigger or run `baton cloud unannounce` (this also stops runs started with a token, below).
+  To stop sharing, you close the PR.
 
-The run starts from your PR's head commit, gets your brief and the end of your conversation, works
+The run starts from your PR's head commit, gets your brief (and the end of your conversation if that isn't
+encrypted: a cloud agent can't open one that is), works
 within their policy, and pushes the result to `claude/baton/<them>-cloud`. Then
 `baton pull --from <them>-cloud`.
 
@@ -205,6 +214,11 @@ The handoff goes to the first step. Agent steps run on the person's night shift 
 with the step's task in their prompt. When a step hands back, baton forwards it to the next step,
 and human steps show up in that person's inbox as "your step". When the last step is done, it comes
 back to you.
+
+After you pick up a step that's yours, your next `baton push` or `/handoff` in that repo finishes it and goes to the
+next person, not to your partner; the preview and the receipt say so. To send someone else something first, name them:
+`--to <name>` leaves your step open, and so does `baton ask`. A step is done once its handoff has gone out: a preview,
+a "no" at "Send it?" or a push that failed leaves it open.
 
 ## Why is this line here? (the record of agent work)
 
@@ -265,7 +279,7 @@ instead of installing Claude hooks, and pickups open in your tool by default.
 
 **No AI needed.** A handoff from a tool that can't write a brief gets an **automatic brief** written
 from the conversation itself (labelled as such); `baton push --auto-brief` does the same for Claude
-when you're out of usage. **`baton view`** turns any handoff into one readable page (the brief, the
+when you're out of usage. If the conversation is encrypted, that brief leaves out what was said. **`baton view`** turns any handoff into one readable page (the brief, the
 diff and the whole conversation) for a reviewer, a manager or a cofounder who doesn't use an AI.
 
 **Formats change.** Codex and Gemini CLI store sessions in internal formats that change without
@@ -323,7 +337,7 @@ so `/handoff` goes straight back to them.
 | `baton push --wake` | hand off and start it in one go |
 | `baton watch [--install]` | run teammates' "please continue" handoffs with your own Claude |
 | `baton lend [who] --weekly N --session N` | cap how much of your usage teammates' runs may use |
-| `baton ask <who> "..."` | send an instruction to a teammate's agent (no credits on your side) |
+| `baton ask <who> "..."` | send an instruction to a teammate's agent |
 | `baton team` | who's on this repo: watchers online, busy or idle, usage |
 | `baton follow <who>` / `baton chat <who>` | watch a teammate's night run live / and keep prompting it |
 | `baton brief [--set FILE]` | this session's living brief |
@@ -337,10 +351,10 @@ so `/handoff` goes straight back to them.
 | `baton init --repo PATH` | hand off sessions that aren't inside a repo through this one |
 | `baton init --private [off]` | confirm this repo's remote is private, for hosts baton can't check (GitLab, Bitbucket) |
 | `baton init --webhook URL` | tell Slack, Discord or any webhook about handoffs |
-| `baton guide` (or `/baton:help`) | a tour of every command, with your names filled in |
+| `baton guide [--all]` (or `/baton:help`) | the few commands you'll use most, with your names filled in (`--all`: every command) |
 | `baton update` | pull the latest baton |
 | `baton init --threshold 90 --watch context,five_hour --auto push\|snapshot\|off` | tune the auto-handoff |
-| `baton uninstall` | remove hooks, statusline and skills (config and backups stay) |
+| `baton uninstall` | remove baton's hooks, statusline and skills (config, backups and your own skills stay) |
 
 ## If your repo is in iCloud
 
@@ -388,18 +402,55 @@ It's safe to re-run, and you can delete the old folder when you're happy.
 
 ## Two machines, one person
 
-Use the same name on both (`baton init --name leo`). Each machine makes its own encryption key and
-publishes it next to the others; nothing secret is copied between machines.
+Use the same name on both: run `baton setup --name leo` inside the shared repo on each. `baton pull --mine`
+on the other machine then picks up your latest handoff, conversation included. If that machine can't open the
+conversation, you get the code and brief, and `baton pull` says what to run on which computer to get the rest.
 
-- The first time one machine sees the other's key, it asks you to confirm it once:
-  `baton keys trust leo` (run it on each machine). Until then, handoffs still go out, encrypted to
-  the machines you've already trusted.
-- `baton pull --mine` on the other machine then picks up your latest handoff, conversation included.
+**Approve your other machine once, and handoffs between them are encrypted.** With age installed, setup on each
+machine makes its own encryption key and publishes it next to the others; nothing secret is copied between machines.
+Then, on each machine, run `baton keys trust leo`. It shows the end of the other machine's key and asks if it matches
+what `baton keys` shows over there. baton never approves a key by itself, because anyone who can push to the repo could
+add one under your name. Without a terminal, give the ending yourself: `baton keys trust leo <last 12 characters>`.
+
+- **Until you approve it, a push that names nobody goes unencrypted,** unless a teammate on the repo has a key. The
+  preview and the receipt say so, and how to change it. `baton init --encrypt required` makes baton refuse instead.
+  If it's encrypted to a teammate, a machine of yours you haven't approved gets only the code and brief.
+  Anyone who can push can publish a key, so a new one is only used when nobody else has handed off here and the
+  conversation would otherwise go unencrypted. baton names everyone it's encrypting to, and doesn't remember their key
+  until you name them (`--to eli`), run `baton keys trust eli`, or push after they've handed off here.
+- **Once you have, a push that names nobody is never sent unencrypted.** If nobody else uses baton on the repo, it's
+  encrypted to your machines. If others do, but none of them has a key yet or one is new to you, baton asks you to say
+  who it's for: `baton push --to leo` for yourself, `baton push --to eli` for Eli. An automatic handoff isn't sent then,
+  only saved on your computer, and you get a notification. A `--partner` set at setup counts as naming someone.
+- **If an approved machine's key changes or disappears from the repo, handoffs for just you stop** until you run
+  `baton keys trust leo` again. Otherwise someone who can push could turn your encryption off.
+- **A conversation you pulled encrypted isn't sent on unencrypted,** back to you or to anyone else. Approve
+  the machine it came from, or have the teammate run `baton setup` with age installed; until then it's only saved on your
+  computer. Turning encryption off yourself (`baton init --encrypt off`) still sends it. baton remembers this on the
+  machine that pulled, for the session the pull imported (with `--cloud` or `--briefing`, also the Claude session that
+  ran it). Not covered: a fork of that session, or a Codex or Gemini session already open that only read the briefing.
+- A handoff to a teammate is encrypted to them and to the machines of yours you've approved.
 - Teammates see your new machine as new, not as a changed key. Their baton keeps using the keys
   they already trust and tells them to run `baton keys trust leo` to add it.
 - A key that changes on a machine someone already knows still blocks sending until they confirm it.
 - Update baton on all your machines: baton 0.10 and older publish one key per person, which
   replaces the others.
+
+**Lost a computer? Remove its access to your git host first.** baton has no command yet to take one computer off your
+handoffs, so this is what stops it. On GitHub, delete the SSH key or token that computer uses, its `gh` login included. If
+your other computers use the same one, they need a new one. Sign out its browser from your git host too. If the repo
+is public, removing access doesn't stop it from reading: anyone can fetch from a public repo.
+
+- **Until you do,** whoever can use that computer can fetch new handoffs, open the ones encrypted to its key (yours
+  if you approved it, and your teammates' to you if they trust it), and hand off under your name.
+- **After that,** its baton can't fetch or push any more. New handoffs are still encrypted to its key: your computers
+  and your teammates' keep trusting it, and new teammates will too. So don't give that computer access again unless you
+  have it back.
+- **What you can't undo:** it keeps what it already had, such as your clone, your conversations, baton's backups and the
+  handoffs it fetched. Its encryption key has no password, so it also opens any handoff encrypted to it that someone gets
+  another way, from another clone for instance.
+- **Tokens saved there work without the repo.** If you ran `baton cloud add` on it, ask that teammate to replace the
+  token: it can still start their cloud agent. If you set a `--webhook`, replace that URL too.
 
 ## Post-quantum encryption
 
@@ -422,8 +473,40 @@ age makes classic X25519 keys.
   locally.
 - `baton keys` shows whether your key and each trusted key is post-quantum.
 
-What is and isn't covered: only the conversation is encrypted. The code and the brief travel like
-a pushed branch, protected by your git host's TLS and access control.
+## What is and isn't encrypted
+
+When the receipt says `only … can read the conversation`, this is **encrypted**: the conversation, with its title,
+your prompts, the replies, tool calls and their output, and its side files (subagents, big tool results).
+
+Everything else travels like a pushed branch, protected by your git host's TLS and access control. **Anyone who
+can read the repo can read:**
+
+- your code, uncommitted changes included;
+- the brief, `--note`, the tasks of a `--relay`, and messages sent with `baton ask`;
+- **the last test command** run in the conversation (up to 120 characters) and whether it passed, because your
+  teammate's baton offers to re-run it. The preview shows it. If they do re-run it, their result is there too;
+- the handoff's details: who, to whom, when and why; the names of changed files and of files kept back because
+  they look like secrets; the branch; the folder paths of your repo, your home folder and the session; the variable
+  names (never values) in your `.env` files; which AI, the session's id, size and number of messages; how many
+  secrets were redacted; your plan usage in percent, your GitHub login and your public key;
+- what a teammate's watcher shows live (`baton follow`, `baton chat`): what their Claude says and the tools it runs;
+- what you publish once: your public key with your computer's name, your lending rules, and your watcher's status.
+
+A brief your AI writes, or you do, is sent as written, so keep out of it what only your teammate should read. An
+**automatic brief** next to an encrypted conversation repeats nothing from it. Someone who can't open the
+conversation, a cloud agent for instance, then has only your `--note` to go on. (When a push starts a cloud
+agent with a token, `baton cloud add`, that agent still gets the longer automatic brief, sent to it directly and not
+through the repo. Started later with `baton wake`, it gets the short one, so add `--note` there too.)
+
+baton 0.12.1 and older also left the conversation's title and the start of your last prompt readable, and copied
+requests and replies into automatic briefs. Handoffs already sent stay as they were, and a new handoff of the same
+session can keep earlier encrypted ones in its history.
+
+**A conversation you sent unencrypted before can't be taken back.** An encrypted handoff doesn't carry the earlier
+readable ones along in its history (baton 0.12.1 and older did). But copies can remain: on the git host, which may keep
+replaced commits, in a teammate's own handoff of it, and on every computer that fetched it. When baton knows of an
+earlier one, the preview and the receipt say `earlier copy`. It goes by the handoffs this computer has seen, so no such
+line isn't proof that there was none.
 
 ## Threat model
 
@@ -433,12 +516,24 @@ treats every handoff as untrusted input:
 - metadata is validated before anything is written;
 - text from a teammate is stripped of terminal control characters, and framed as teammate text
   when it's shown to Claude;
-- files that can run code (`.claude/`, `.github/`, `package.json`, hooks and so on) are listed on
-  every pull for you to review.
+- changed files that can run code (`.claude/`, `.github/`, `package.json`, hooks and so on) are listed when
+  you pick up into Claude Code. A pickup into another tool or a cloud agent doesn't list them, so check the
+  changes yourself.
 
-Secrets are redacted before anything leaves your machine, and transcripts only go to repos baton
-can confirm are private. Redaction is pattern-based, so only use private repos with people you
-trust.
+Secrets are redacted from the conversation and from what you write for a handoff (brief, notes, relay
+steps) before they leave your machine, unless you set `"redact": false` in `~/.baton/config.json`.
+Your code is not redacted: it's sent as it is, except git-ignored files and new files whose names look
+like secrets (`.env`, `*.pem` and similar), which stay behind.
+Redaction is pattern-based, so only use private repos with people you trust.
+
+A handoff only goes to a repo baton can confirm is private, with these exceptions:
+
+- `baton init --private` vouches for one remote on a host baton can't ask (GitLab, Bitbucket).
+- `"allow_unverified": true` in `~/.baton/config.json` sends when baton can't check. A GitHub repo it knows
+  is public is still refused.
+- `"allow_public": true` there turns the check off, for public repos too.
+- A Claude cloud session that can't check a GitHub repo warns and sends.
+- A remote that's a folder on disk (a local path or `file://`) is never checked, wherever that folder is.
 
 ## What a handoff costs
 
@@ -454,9 +549,9 @@ The auto-handoff can fire every day, so it's built to stay small. Measured on a 
 | local backups | one compressed copy | newest 3 per session, 10 per repo, 200 MB cap |
 
 How it stays small: each push is chained onto the previous one for the same session, so git sends
-a delta rather than the whole transcript. A chain restarts after 30 versions, or when you start a
-new session, and old versions become garbage that git collects. Code snapshots contain only your
-changed files.
+a delta rather than the whole transcript. A chain restarts after 30 versions, when you start a
+new session, or when an encrypted handoff follows an unencrypted one, and old versions become garbage
+that git collects. Code snapshots contain only your changed files.
 
 ## How it works
 
@@ -473,9 +568,13 @@ changed files.
   `~/.claude/projects/<your clone>/`.
 - **Auto.** Claude Code passes the statusline `context_window.used_percentage` and, for Pro and
   Max plans, `rate_limits.five_hour` and `rate_limits.seven_day`. baton fires once per crossing.
-  Context re-arms after a compaction; plan limits fire once per reset window. It runs detached,
-  never blocks the statusline, skips the push when nothing changed, and every git call has a
-  timeout.
+  Context re-arms after a compaction; plan limits fire once per reset window. The `PreCompact` hook
+  does the same just before Claude Code compacts a conversation on its own, whatever `--threshold` and
+  `--watch` say. Both follow `baton init --auto`: `push` hands off, `snapshot` only keeps a local
+  backup, `off` does nothing. An automatic handoff runs in the background, never blocks the statusline,
+  skips the push when nothing changed, and every git call has a timeout. If it isn't sent because
+  encryption is required and your teammate has no key yet, macOS and Linux show a notification. If it was sent
+  but the conversation isn't encrypted, the notification says that and why.
 
 ## Caveats
 

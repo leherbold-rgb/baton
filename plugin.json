@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "baton",
-  "version": "0.12.1",
+  "version": "0.13.0",
   "description": "Hand your AI coding session (conversation + uncommitted code) to a teammate or their AI, and back. Encrypted, through your private git repo.",
   "author": {
     "name": "Leo Herbold"

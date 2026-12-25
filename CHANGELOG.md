@@ -1,5 +1,174 @@
 # Changelog
 
+## 0.13.0
+
+Handoffs between your own two computers can be encrypted, encrypted handoffs give less away, and pauses and limits hold
+on every computer you use.
+
+- **Handoffs between your own two computers can now be encrypted without extra steps each time.** Run
+  `baton keys trust <you>` once on each, and a plain `baton push` is encrypted to your other machine. Before, it went
+  unencrypted even then, unless you added `--to <you>`. Until you approve the other machine it still goes unencrypted;
+  the preview, the receipt and `baton setup` on the second machine say how to change that.
+- **With another machine approved, a push that names nobody is never sent unencrypted.** If others
+  are on the repo but none has a key yet, or one is new to you, baton asks you to add `--to <name>`. If your approved machine's key changes or
+  disappears from the repo, handoffs for just you stop until you run `baton keys trust <you>` again.
+- **A conversation that came to you encrypted is no longer sent on unencrypted.** Handing back from a computer that hadn't
+  approved the other one, or handing a teammate's conversation to someone without a key, used to put it in the repo for
+  everyone with access. baton now refuses, saves it on your computer and says what to run. This covers
+  conversations you pull from this version on, in the session baton imports them into; `baton init --encrypt off` still
+  sends everything unencrypted.
+- **A teammate who has run `baton setup` but never handed off now counts.** A push that named nobody said "no teammate has
+  published an encryption key yet" and went unencrypted. Now, if nobody else has handed off on the repo, it's encrypted
+  to them and baton names them, unless you've approved another computer or require encryption: then it asks you to name
+  them first. A computer of yours you haven't approved gets only the code and brief from such a handoff.
+- **An encrypted handoff no longer carries earlier unencrypted ones along.** If you handed off a conversation
+  unencrypted and later encrypted, the readable version stayed in the history of the new handoff, while the receipt said
+  only you or your teammate could read it. The first encrypted handoff now starts a fresh history. baton can't take back
+  what was already sent: a copy can still be on the git host and in clones. The preview and the receipt now say so when
+  this computer knows of an earlier unencrypted handoff.
+- **The reference now says what to do when you lose a computer:** what it can still open, what stops it, and what can't be
+  undone. baton can't take a computer off your handoffs yet.
+- **`baton keys trust <you>` now shows the end of each key and asks.** It used to approve every key published under your
+  name at once, and anyone who can push to the repo can publish one. In a script, add the last 12 characters of the key.
+- **An encrypted handoff no longer shows its title or your last prompt to everyone with repo access.** They were
+  readable next to the encrypted conversation (the title in the commit message too). Your teammate's `baton pull`
+  reads the title from the conversation. Before that, and in a baton older than this one, it says "untitled";
+  `baton log` shows the brief's first line. Handoffs already sent stay as they were.
+- **An automatic brief no longer repeats an encrypted conversation.** Handing off from Codex or Gemini CLI without a
+  brief (or with `--auto-brief`) copied your requests and the last reply into a brief anyone with repo access can read.
+  Next to an encrypted conversation it now leaves them out, and the receipt says so. A teammate's cloud agent can't
+  open the conversation, so add a `--note` for it. Without encryption nothing changes.
+- **The preview now shows the last test command too**, because it isn't encrypted: your teammate's baton offers to
+  re-run it. The reference now lists what is encrypted and what anyone with repo access can read.
+- **`--to` and `baton ask` no longer use up your relay step.** After you picked one up, your next push in that repo went
+  to the relay's next person even if you named someone else, and so did `baton ask`. Now naming someone else leaves the
+  step open. A push that names nobody still finishes the step, and the preview and receipt now say who it goes to and why.
+- **A relay step is done only once its handoff has gone out.** A preview, a "no" at "Send it?" or a push that failed used
+  to end it, so the real push went to your default partner.
+- **When `baton export --package` replaces an earlier package, nothing of the old one stays behind.** The earlier
+  conversation or patch stayed there when the new handoff had none.
+- **A handoff for someone else no longer starts your Claude.** With three people on a repo, `baton ask eli` could also
+  start Sam's, if Sam's `baton watch` or cloud agent takes work from the same person. Both now skip handoffs addressed
+  to someone else; one that names nobody still runs. They go by the name in your baton, so your teammate's `--partner`
+  or `--to` has to match it; if it doesn't, the watcher's log says who the handoff was for. `baton wake <name>` says so
+  when your last handoff was for someone else.
+- **`baton cloud unannounce` now stops your cloud agent.** Your teammates' baton stopped starting it, but its own check
+  let a run through if the `baton-continue` label was put on a PR by hand. It also stops runs started with a token
+  you gave a teammate. If you unannounced with an older baton, run it once more. It now names the repos it reached,
+  says so when it couldn't be shared, and names other repos where this computer last saw your agent announced.
+- **Answering 3, "not now", to "keep their work going?" stops what an earlier yes started on that computer**: the
+  background watcher (for every teammate it covers) and your announced cloud agent. `baton setup --continue off` does the
+  same. Before, both kept running. Pressing Enter turns nothing on or off. If something is on, setup says so instead of
+  saying their work won't continue, also when an earlier `unannounce` didn't get through. A cloud agent you announced
+  only from another machine stays on, and you're told where and how to turn it off. If you started a `baton watch`
+  yourself, you're told it's still running. A typo is asked again.
+- **Two cloud runs at once can't both use the last run of the day.** Each run is now counted before it starts, one at a
+  time, and one that can't be counted doesn't start. A damaged count, or damaged rules on the repo, stop a cloud run too.
+- **A newer handoff from someone you haven't allowed no longer keeps your cloud agent from an allowed one.**
+- **A message to a watcher whose last worktree was deleted now starts from the sender's work.** It used to carry on in a
+  new worktree without their code. If that worktree is there but can't be opened, or the message itself can't be
+  read or is empty, it waits instead of being dropped or run without its text.
+- A cloud agent uses the baton version named in its prompt: after updating, paste `baton cloud prompt` into your routine
+  again to get these checks there. (`unannounce` works without that, if the prompt already has the `baton gate` step.)
+- **`baton init --auto off` now stops every automatic handoff of your sessions.** The one just before Claude Code
+  compacts a conversation ignored the setting and still sent the conversation and code; with `--auto snapshot` it
+  sent them too. Now `off` sends nothing and `snapshot` only keeps a local backup. Once updated, there's nothing to
+  set up again, and `baton push` works as before. Setup no longer says "auto handoff at 95%" when you've turned it off.
+- **An automatic handoff no longer wakes a cloud agent you added with `baton cloud add --no-auto`.** If that teammate
+  had also run `baton cloud announce`, baton still started their agent through your handoff PR. `baton push --wake`
+  still wakes it.
+- **You're told when an automatic handoff is held back.** If encryption is required and your teammate has no key, their
+  key changed, or nobody on the repo uses that name, nothing was sent and only a log file said so. On macOS and Linux
+  a notification now says why. The conversation is still backed up locally.
+- **A key baton recognizes in a relay step is now redacted.** The text you gave `baton push --relay` was sent as you
+  typed it, readable in the repo by anyone with access. It's now cleaned like notes and briefs, and one that came in
+  with an older handoff isn't sent again in your next handoff. If you ever put a real key in a relay step, change it.
+- **The start of a key no longer slips through where baton shortens text.** The last prompt, last test command,
+  automatic brief, live view and the title of a Codex or Gemini CLI session were cut to length first and redacted
+  after, and half a key doesn't look like one. They're now redacted first. The live view (`baton follow`) also uses your own `redact_patterns`.
+- **What `try`, `setup`, `push`, `pull`, `undo` and `doctor` print is shorter and plainer.** Setup now ends with the line to
+  send your teammate, and in Claude Code, `baton pull` shows how to hand back before how to resume. `baton doctor` no
+  longer says the GitHub CLI is needed: it's optional.
+- **Your own `handoff` or `pickup` skill is no longer overwritten or deleted.** `baton setup`, `install` and `update`
+  replaced a Claude Code skill of that name without a word, and `baton uninstall` deleted its whole folder. Now baton
+  leaves a skill that isn't its own, says so and names the command to use instead. The same goes for a skill called
+  `baton` in the folders `baton connect` writes to. If you edited baton's own skill, an update still replaces it, but
+  your copy is saved in `~/.baton/backups/skills` first and you're told where (except by the `baton update` that brings
+  you this version: the older baton runs that one). If the copy can't be saved, baton leaves the skill as it is and says
+  so. `baton guide` lists `/handoff` and `/pickup` only where they're baton's.
+- **Working alone on two computers, baton now tells you the next command.** The receipt said "your teammate runs", and
+  on your other computer `baton pull` said there was nothing to pull. The receipt of a push that names nobody, that error,
+  `baton inbox pick` and `/pickup` now name `baton pull --mine`, and setup without a partner says how to add your other computer.
+- **A computer of yours that can't open a conversation now says how to fix it.** It used to say "encrypted for leo, not
+  you" to Leo. Now it names what's missing (age, setup, or approval from the computer that sent it) and what to run where.
+- **The notification of an automatic handoff now says when the conversation wasn't encrypted, and why.** Before, only
+  the terminal output said so, and nobody is watching that.
+- **Clearer messages about keys.** A push stopped by a changed key no longer says "encryption is required" unless you
+  set that. The receipt no longer calls this computer's key old when it's your other computer's. `baton keys upgrade`
+  reminds you to approve the new key on your other computers, and `baton keys trust <you>` says to check the ending, or
+  to run setup on the other computer first.
+- **Without git, baton now says so and how to install it.** `baton try`, `push`, `pull` and other commands that need git
+  ended in a Python traceback, and setup stopped halfway. On a Mac without the command line tools, some said you weren't
+  in a project repo. Now setup checks first, and a push still keeps a local backup of the conversation.
+- **A password in double quotes in a conversation is now redacted like one without quotes.** `DB_PASSWORD="..."`,
+  `API_KEY: "..."` and `--password "..."` were caught in a brief or note but not in the conversation itself. If one
+  was in a conversation you handed off, change it. A comma or an escaped quote in the password no longer leaves part
+  of it behind, and `os.environ["API_KEY"] = "..."` and `--token "..."` are caught too.
+- **`mysql -p...`, `sshpass -p ...`, `docker login` and `Bearer ...` at the start of a line in a conversation are now
+  redacted.** They were only caught further into a line.
+- **Redaction no longer damages lines of a conversation.** A random-looking token at the start of a line, a quoted
+  `-----BEGIN ... PRIVATE KEY-----` or a token count in the millions could leave that line of the session file
+  unreadable, so the message could be missing for your teammate. Token counts and limits now stay as they are.
+- The README, reference and guide now say what redaction covers (the conversation, brief, notes and relay steps, not
+  your code) and when a handoff can go to a repo baton can't confirm is private.
+- **`baton guide` follows `baton init --auto`.** It said baton hands off on its own even when you had set `off` or
+  `snapshot`.
+- **The pickup warning no longer misses a file you've changed too.** `baton pull --preview` and the heads-up
+  before a pull skipped the first file in `git status` when it was modified or deleted but not staged. Your
+  version was stashed either way; now you're told first.
+- **Setup publishes your encryption key to the private repo you run it in, whatever you answer.** Answering "not
+  now" to "keep their work going?", or running setup with nobody there to answer, used to skip it, so a teammate's
+  first handoff to you went unencrypted. Run outside a repo, setup now says the key isn't published yet. Lending
+  rules you already published from another machine are kept. (`setup --cloud` still publishes no key.)
+- **A second machine no longer hides the first one's key.** If your first machine had only ever pushed, publishing
+  a key from another one made teammates' baton stop sending, or encrypt to the new machine only. Both keys are
+  now published, and teammates keep using the one they already trust.
+- **Two of your machines publishing at the same moment no longer drop each other's key.** The last one used to
+  replace what the other had just written. baton now replaces only the version it read; if that changed, it
+  reads again and adds to it.
+- **A pause set on one machine is no longer lifted by another.** `baton lend <name>`, `baton cloud announce`,
+  `baton keys upgrade` and turning on "keep their work going" shared all of that machine's rules, so they could undo
+  a `baton lend --pause` and the limits you had set elsewhere. Now a command changes only its own setting, and the
+  newest `--pause` or `--resume` counts, whichever machine it came from. Update baton on all your machines: an older
+  one still shares everything it has.
+- **A running `baton watch` obeys rule changes right away.** It read your settings once, when it started. A pause,
+  a resume or a new limit now counts from its next check, and so does a pause from your other machine. A run that
+  has already started isn't stopped.
+- **Setup tells you when another machine already uses your name in that repo.** Its key is kept, so a laptop that
+  only ever pushed isn't shut out. If it isn't yours, you now know to pick another name.
+- **`baton export --check` no longer calls a package broken because you can't read its conversation.** For a handoff
+  encrypted to someone else it now says that part can't be checked.
+- **The webhook no longer gets a password saved in the remote's address.** The repo address it sends is now cleaned the
+  same way as everywhere else.
+- **If you were shown a teammate's test command, `baton verify --yes` won't run a different one.** When they pushed
+  another since `baton pull` or `baton verify` showed you theirs, it shows the new one and stops. If you weren't shown
+  one yet, `--yes` still runs it. A command with a `..` path (`tests/../x.sh`, `pytest "../tests"`) now always needs a
+  person to read it first.
+- **`baton export --package` never overwrites files it didn't write, or that you changed since.** Pick an empty folder,
+  or a package from this version on that you haven't edited, `handoff.json` included. baton can't tell whether a
+  package from an older version was edited, so it leaves that one alone too.
+- **A `baton init --private` confirmation no longer covers other ports on the same host**, which can be another server.
+  Ports 22, 80 and 443 still count as the plain address. If your git server uses another port, run it once more.
+- **On Windows, running setup twice no longer puts baton's statusline inside itself** (if it already did, run setup once
+  more), and `baton setup --continue local` says the background watcher needs WSL instead of trying to install it.
+- **On Windows, setup run with no input no longer stops with an error at its question.** Windows reports "no input"
+  as a terminal, so baton asked and got no answer. It now carries on as it does on macOS and Linux.
+- The README now says a teammate has to be named for encryption, how to check before sending, when a wrong
+  partner name is caught, and the terminal commands for `/handoff` and `/pickup`.
+- The README's `baton try` demo is re-recorded: its last step shows today's install command,
+  `pipx install baton-handover`, instead of a git URL.
+- Corrected the 0.10.0 note on the weekly format check: only Gemini CLI can fail it; Codex gets a warning.
+
 ## 0.12.1
 
 Handoff package checks now cover every file: a dropped file or an edited conversation is caught too.
@@ -186,8 +355,9 @@ Any AI, Claude optional: work moves between people and between tools.
 - **No AI needed.** Handoffs from tools that can't write a brief get an automatic one, written from
   the conversation and labelled as such (`--auto-brief` for Claude when you're out of usage).
   `baton view` opens any handoff as one readable page: brief, diff and conversation.
-- **Format drift is watched.** CI installs the newest Gemini CLI and Codex every Monday and checks
-  that they open the sessions baton writes (`tests/compat.sh`).
+- **Format drift is watched.** Every Monday CI installs the newest Gemini CLI and Codex and tries them on
+  sessions baton wrote (`tests/compat.sh`). It fails if Gemini CLI doesn't list the session. For Codex it
+  only prints a warning when the session doesn't seem to load, because Codex can't list sessions offline.
 - **Post-quantum encryption.** New baton keys are post-quantum (age's ML-KEM-768 + X25519 hybrid,
   `age1pq1…`) wherever age 1.3+ is installed, so handoffs recorded today stay private even against a
   future quantum computer. Older age falls back to classic keys, and keys made before 0.10 are kept.

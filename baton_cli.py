@@ -12,6 +12,7 @@ Standard library only. Python 3.8+.
 """
 import argparse
 import datetime as dt
+import errno
 import fnmatch
 import hashlib
 import importlib
@@ -56,7 +57,7 @@ gzip, tarfile, tempfile = _Lazy("gzip"), _Lazy("tarfile"), _Lazy("tempfile")
 queue, threading, difflib = _Lazy("queue"), _Lazy("threading"), _Lazy("difflib")
 urllib = _LazyPackage("urllib")
 
-VERSION = "0.12.1"
+VERSION = "0.13.0"
 REPO_SLUG = "leherbold-rgb/baton"
 INSTALL_URL = "https://raw.githubusercontent.com/%s/main/install.sh" % REPO_SLUG
 HOME = Path.home()
@@ -136,7 +137,8 @@ DEFAULTS = {
     "lend": {},                    # per teammate: {"leo": {"five_hour": 50, "seven_day": 50, "runs_per_day": 3}}
     "lend_default": {"five_hour": 50, "seven_day": 25, "runs_per_day": 3},   # for teammates not listed
     "lend_ceiling": 90,            # never start or continue a night run once YOUR usage is at this %
-    "cloud_pr_from": [],           # teammates whose 'please continue' handoffs may start your PR-triggered cloud agent
+    "cloud_pr_from": None,         # teammates whose 'please continue' handoffs may start your PR-triggered cloud agent
+                                   # (None: never announced from this computer; []: announced, naming nobody)
     "github_login": None,          # your GitHub login, published in handoffs so teammates can filter their trigger
     "night_disallowed": ["Bash(git push:*)", "Bash(git merge:*)", "Bash(git rebase:*)", "Bash(gh pr merge:*)",
                          "Bash(gh release:*)", "Bash(npm publish:*)", "Bash(vercel:*)", "Bash(netlify deploy:*)",
@@ -144,6 +146,7 @@ DEFAULTS = {
                          "Bash(kubectl apply:*)", "Bash(terraform apply:*)"],   # enforced in night runs
     "lend_unknown_charge": 5,      # % charged per capped window when a run reports no usage (conservative)
     "lend_paused": False,          # baton lend --pause: no teammate runs at all (local or cloud) until --resume
+    "lend_paused_at": 0,           # when you last paused or resumed here: the newest one counts across your machines
     "continue_policy": {           # what an unattended agent running on YOUR usage may do (night shift + cloud)
         "continue": ["run the tests and fix what fails", "fix lint and type errors",
                      "investigate and fix bugs that are part of the task", "write docs and comments"],
@@ -193,6 +196,9 @@ if ON_WINDOWS:      # a pipe there is cp1252 and baton prints UTF-8 (▸, …): 
         if _stream is not None and hasattr(_stream, "reconfigure") and not _stream.isatty():
             _stream.reconfigure(encoding="utf-8", errors="replace")
 GH_INSTALL = "winget install --id GitHub.cli" if ON_WINDOWS else "brew install gh"
+NO_GIT = "git isn't installed or isn't on your PATH, and baton needs it. Install it with: " + (
+    "winget install --id Git.Git" if ON_WINDOWS else "xcode-select --install" if sys.platform == "darwin" else
+    "apt install git (or your system's package manager)")
 AGE_INSTALL = "winget install --id FiloSottile.age" if ON_WINDOWS else "brew install age / apt install age"
 
 
@@ -212,34 +218,149 @@ def key_machine():
 _ENV_VALUE_SKIP = re.compile(r"^(?:process\.env|os\.environ|os\.getenv|import\.meta|env\(|getenv|\$|<|\{|%|None|null|true|false|undefined|string|str|your[_-])", re.I)
 
 
+# In quotes only a whole type name is one: "string1234567890" is a value.
+_QUOTED_VALUE_SKIP = re.compile(r"^(?:process\.env|os\.environ|os\.getenv|import\.meta|env\(|getenv\(|\$|<|\{|%|your[_-]|"
+                                r"(?:None|null|true|false|undefined|string|str)(?:\(\d*\)?|\[\])?$)", re.I)
+# "name": value with no quotes around the value, so a number, a list or (in code) a variable or a type.
+_QUOTED_NAME = re.compile(r"(?<!\\)(\\*[\"'])\s*[=:]\s*$")
+_JSON_NUMBER = re.compile(r"(\[*)-?\d[\d.eE+\-]*([}\]]*)$")
+# Settings and counts that only have "token" in their name.
+_NAME = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z0-9_]+)(?:\\*[\"'])?\]?\s*[=:]\s*(?:\\*[\"'])?$")
+_TOKENIZER = re.compile(r"(?i)[a-z0-9_]*tokeni[sz]er(?:_?(?:name|path|type|model|class|file|config|dir))?$")
+_TOKEN_COUNT = re.compile(r"(?i)[a-z0-9_]*(?:tokens(?:_?(?:used|in|out|left|remaining|total|count|limit))?|token_?(?:count|limit|budget|usage|type|ids?))$")
+_CREDENTIAL = re.compile(r"(?i)secret|passw|key|auth|access")
+
+
+def _token_setting(name, value):
+    return not _CREDENTIAL.search(name) and bool(
+        _TOKENIZER.match(name) or _TOKEN_COUNT.match(name) and _JSON_NUMBER.match(value))
+
+
+def _secret_value(value, quoted):
+    skip = _QUOTED_VALUE_SKIP if quoted else _ENV_VALUE_SKIP
+    return not skip.match(value) and bool(re.search(r"[0-9]", value) or len(value) >= 16)
+
+
 def _keep_prefix(m):
-    value = m.group(2)
-    if _ENV_VALUE_SKIP.match(value) or not re.search(r"[0-9]", value) and len(value) < 16:
+    if not _secret_value(m.group(2), m.group(1)[-1:] in ("'", '"')):
         return m.group(0)
     return m.group(1) + REDACTED + (m.group(3) if m.lastindex and m.lastindex >= 3 else "")
 
 
+def _keep_name(m):
+    """_keep_prefix for NAMED_SECRET, where the name can say what the value is."""
+    value, name, quoted_name = m.group(2), _NAME.search(m.group(1)), _QUOTED_NAME.search(m.group(1))
+    if name and _token_setting(name.group(1), value):
+        return m.group(0)
+    if quoted_name:
+        number, q = _JSON_NUMBER.match(value), quoted_name.group(1)
+        if number:                  # keep the brackets and add quotes, or the row is no longer valid JSON
+            return m.group(1) + number.group(1) + q + REDACTED + q + number.group(2)
+        if len(q) > 1:              # code quoted inside a conversation: {"password": password}
+            return m.group(0)
+    return _keep_prefix(m)
+
+
+# Conversations are redacted as raw JSON lines, where a quote inside the text is \" (and \\\" one level deeper), so
+# wherever a quote may stand, let any backslashes before it through. A new line is \n there: the word after it still
+# starts a word (_WORD).
+_WORD = r"(?:\b|(?<=\\[nrt]))"
+_QUOTE = r"(?P<esc>\\*)(?P<q>[\"'])"
+_SECRET_NAME = r"[A-Z0-9_]{0,200}(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH_?KEY)[A-Z0-9_]{0,200}"
+_SAME_COMMAND = r"(?:(?!(?<!\\)\\n)[^\n\"]){0,200}?"        # up to a new line, unless it follows a backslash
+
+
+def _command(word):
+    """_WORD, with the name first: the search skips to it, so long text stays fast."""
+    return word + r"(?:(?<!\w%s)|(?<=\\[nrt]%s))" % (word, word)
+
+
+# (up to and including the opening quote, the shortest value that counts): the value goes up to its closing quote.
+QUOTED_SECRETS = [(re.compile(p), n) for p, n in (
+    (_command("mysql") + r"(?:dump|admin)?\b" + _SAME_COMMAND + r"\s-p" + _QUOTE, 4),
+    (r"\s(?:-u|--user)\s+" + _QUOTE + r"[^\s:'\"\\]+:", 4),
+    (r"(?i)--pass(?:word)?[= ]" + _QUOTE, 4),
+    (r"(?i)--token[= ]" + _QUOTE, 8),
+    (_command("sshpass") + r"\s+-p\s*" + _QUOTE, 4),
+    (_command("docker") + r"\s+login\b" + _SAME_COMMAND + r"\s-p\s+" + _QUOTE, 4),
+    # FOO_SECRET="...", "api_key": "...", os.environ["PASSWORD"] = "..."
+    (r"(?i)\b(?P<name>" + _SECRET_NAME + r")(?:\\*[\"']\]?)?\s*[=:]\s*" + _QUOTE, 8),
+)]
+_QUOTE_OR_NEWLINE = re.compile(r"(?<!\\)(\\+)[nr]|(?<!\\)(\\*)([\"'])|\n")
+_PATTERN_LIKE = re.compile(r"^\^|\(\?|\{\d+,\d*\}")      # passwordPattern = "^(?=.*\d).{8,}$"
+
+
+def _closing_quote(text, start, esc, q):
+    """Where a quoted value that starts here ends, or None if its line or the string around it ends first. esc: how many
+    backslashes its opening quote has. The closing one has as many; a quote inside the value has more."""
+    for m in _QUOTE_OR_NEWLINE.finditer(text, start, start + 4096):
+        if m.group(3) is None:
+            if m.group(1) is None or len(m.group(1)) in ([(esc + 1) // 2] if q == '"' else (1, 2, 4)):
+                return None
+            continue
+        n = len(m.group(2))
+        if m.group(3) != q:
+            if q == "'":            # may be the end of the string this is in
+                return None
+            continue
+        if n < esc:
+            return None
+        inside = (n - esc) // (esc + 1) % 2 if q == '"' else n - esc in (1, 2, 4)
+        if not inside:
+            return m.end() - 1 - esc
+    return None
+
+
+def _quoted_secret(value, shortest):
+    value_ = re.split(r"[\s\\,;)]", value)[0]
+    # Text with spaces, lists and patterns are ordinary unless they start like a password.
+    if not re.search(r"\s", value) and not _PATTERN_LIKE.search(value) and value[:1] not in (",", ";", ")") and \
+            (value_ == value or re.search(r"[0-9]", value)):
+        value_ = value
+    return len(value_) >= shortest and value != REDACTED and _secret_value(value_, True)
+
+
+def _redact_quoted(pat, shortest, text):
+    out, done, pos, n = [], 0, 0, 0
+    while True:
+        m = pat.search(text, pos)
+        if not m:
+            break
+        pos = m.end()
+        end = _closing_quote(text, pos, len(m.group("esc")), m.group("q"))
+        if end is None or not _quoted_secret(text[pos:end], shortest) or \
+                "name" in pat.groupindex and _token_setting(m.group("name"), text[pos:end]):
+            continue
+        out += [text[done:pos], REDACTED]
+        done = pos = end
+        n += 1
+    return "".join(out) + text[done:], n
+
+
+# FOO_SECRET=..., api_key: "...", PASSWORD = '...'
+NAMED_SECRET = re.compile(r"(?i)\b(" + _SECRET_NAME.replace("{0,200}", "*") + r"(?:\\*[\"'])?\s*[=:]\s*(?:\\*[\"'])?)([^\s\"'\\,;)]{8,})")
 PREFIXED_SECRETS = [
     # scheme://user:PASSWORD@host  (user may be empty, as in redis://:pass@host)
     re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{1,20}://[^/\s:@\"'<>]*:)([^@\s/\"'<>]{3,})(@)"),
     # Azure connection strings
     re.compile(r"(?i)((?:AccountKey|SharedAccessKey)=)([A-Za-z0-9+/=]{20,})"),
-    # passwords on command lines
-    re.compile(r"(\bmysql(?:dump|admin)?\b[^\n\"]*?\s-p)([^\s\"'\\]{4,})"),
-    re.compile(r"(\s(?:-u|--user)\s+['\"]?[^\s:'\"\\]+:)([^\s'\"\\]{4,})"),
-    re.compile(r"(?i)(--pass(?:word)?[= ]['\"]?)([^\s'\"\\]{4,})"),
-    re.compile(r"(\bsshpass\s+-p\s*['\"]?)([^\s'\"\\]{4,})"),
-    re.compile(r"(\bdocker\s+login\b[^\n\"]*?\s-p\s+['\"]?)([^\s'\"\\]{4,})"),
-    # FOO_SECRET=..., api_key: "...", PASSWORD = '...'
-    re.compile(r"(?i)\b([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH_?KEY)"
-               r"[A-Z0-9_]*[\"']?\s*[=:]\s*[\"']?)([^\s\"'\\,;)]{8,})"),
+    # passwords on command lines: any distance from the command, then right after a new line in a conversation
+    re.compile(r"(\bmysql(?:dump|admin)?\b[^\n\"]*?\s-p(?:\\*['\"])?)([^\s\"'\\]{4,})"),
+    re.compile(r"(\bdocker\s+login\b[^\n\"]*?\s-p\s+(?:\\*['\"])?)([^\s'\"\\]{4,})"),
+    re.compile(r"(" + _command("mysql") + r"(?:dump|admin)?\b" + _SAME_COMMAND + r"\s-p(?:\\*['\"])?)([^\s\"'\\]{4,})"),
+    re.compile(r"(\s(?:-u|--user)\s+(?:\\*['\"])?[^\s:'\"\\]+:)([^\s'\"\\]{4,})"),
+    re.compile(r"(?i)(--pass(?:word)?[= ](?:\\*['\"])?)([^\s'\"\\]{4,})"),
+    re.compile(r"(" + _command("sshpass") + r"\s+-p\s*(?:\\*['\"])?)([^\s'\"\\]{4,})"),
+    re.compile(r"(" + _command("docker") + r"\s+login\b" + _SAME_COMMAND + r"\s-p\s+(?:\\*['\"])?)([^\s'\"\\]{4,})"),
+    NAMED_SECRET,
     # Authorization: Bearer ... / Basic ...
-    re.compile(r"(?i)(\bBearer\s+)([A-Za-z0-9\-._~+/]{20,}=*)"),
-    re.compile(r"(?i)(\bBasic\s+)([A-Za-z0-9+/]{16,}={0,2})"),
+    re.compile(r"(?i)(" + _WORD + r"Bearer\s+)([A-Za-z0-9\-._~+/]{20,}=*)"),
+    re.compile(r"(?i)(" + _WORD + r"Basic\s+)([A-Za-z0-9+/]{16,}={0,2})"),
 ]
 # Private keys. In JSONL a key sits inside one JSON string (newlines are escaped), so never cross a real
-# newline or a closing quote: that would swallow whole transcript rows. Plain text may span lines.
-PEM_JSONL = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[^\n\"]*?(?:-----END [A-Z ]*PRIVATE KEY-----|(?=[\"\n]|$))")
+# newline or a closing quote (or take the backslash of an escaped one): that would swallow whole transcript rows.
+# Plain text may span lines.
+PEM_JSONL = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[^\n\"]*?(?:-----END [A-Z ]*PRIVATE KEY-----|(?=(?<!\\)\\*[\"\n]|$))")
 PEM_TEXT = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]{0,12000}?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)")
 
 LOCKFILES = [
@@ -254,6 +375,7 @@ ENV_FILES = (".env", ".env.local", ".env.development", ".env.development.local")
 FIRE_URL_RX = re.compile(r"^https://api\.anthropic\.com/v1/claude_code/routines/[A-Za-z0-9_]+/fire$")
 ROUTINE_BETA = "experimental-cc-routine-2026-04-01"
 CONTINUE_LABEL = "baton-continue"   # re-applied to a sender's handoff PR to start a PR-triggered cloud agent
+NOBODY = "(nobody)"     # cloud_pr_from after `baton cloud unannounce`: no name slug() makes, so older batons stop at it too
 
 
 class BatonError(Exception):
@@ -327,7 +449,34 @@ def _untext(b):
     return b.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
+_GIT_STUB = []      # whether git is Apple's stand-in, once asked
+
+
+def git_is_stub():
+    """A Mac without the command line tools still has /usr/bin/git: all it does is open a dialog to install them."""
+    if sys.platform != "darwin" or shutil.which("git") != "/usr/bin/git":
+        return False
+    if not _GIT_STUB:
+        try:
+            p = subprocess.run(["/usr/bin/xcode-select", "-p"], stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+            _GIT_STUB.append(p.returncode != 0)
+        except (OSError, subprocess.TimeoutExpired):
+            _GIT_STUB.append(False)             # can't tell: let git speak for itself
+    return _GIT_STUB[0]
+
+
+def has_git():
+    return bool(shutil.which("git")) and not git_is_stub()
+
+
+def refuse_git_stub():
+    """Before starting git: fail like a missing program, which main() explains."""
+    if git_is_stub():
+        raise FileNotFoundError(errno.ENOENT, NO_GIT, "git")
+
+
 def _run_git(args, cwd, env, input, timeout, text):
+    refuse_git_stub()
     # Bytes both ways: text-mode stdin on Windows writes "\n" as "\r\n", which mktree and update-index keep in names
     if isinstance(input, str):
         input = input.encode("utf-8")
@@ -434,6 +583,7 @@ def find_git_root(path):
 
 
 def repo_root(path):
+    refuse_git_stub()
     try:
         p = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=str(path),
                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT)
@@ -479,6 +629,7 @@ def notify(title, msg):
 
 
 _TOKEN_RX = re.compile(r"(?<![A-Za-z0-9+/_\-])[A-Za-z0-9+/_\-]{24,}={0,2}(?![A-Za-z0-9+/_\-])")
+_ESCAPE_REST = re.compile(r"(?:u[0-9a-fA-F]{4}|[bfnrt/])?")
 _UUIDISH = re.compile(r"^[0-9a-fA-F\-]+$")
 
 
@@ -508,8 +659,65 @@ def random_looking(tok):
     return _entropy(core) >= 4.0 and digits >= 3
 
 
+def _your_patterns(cfg):
+    out = []
+    for p in (cfg or {}).get("redact_patterns") or []:
+        try:
+            out.append(re.compile(p))
+        except re.error:
+            pass
+    return out
+
+
+def _redact_parsed(v, cfg, name=""):
+    """Redact a parsed row value by value: slower than the raw text, but it can't break the row."""
+    if isinstance(v, dict):
+        return {_redact_parsed(k, cfg): _redact_parsed(x, cfg, k) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_redact_parsed(x, cfg, name) for x in v]
+    if v is None or isinstance(v, bool):
+        return v
+    named = re.search(r"(?i)" + _SECRET_NAME, name) and not _token_setting(name, str(v))
+    if named and len(str(v)) >= 8 and (_quoted_secret(v, 8) if isinstance(v, str) else True):
+        return REDACTED
+    new = redact(v, cfg)[0] if isinstance(v, str) else v
+    pairs = [json.dumps({name: new}, separators=s, ensure_ascii=a)[1:-1] for s in ((", ", ": "), (",", ":")) for a in (True, False)]
+    return REDACTED if any(p.search(x) for p in _your_patterns(cfg) for x in pairs) else new
+
+
+def _keep_rows_valid(before, after, cfg):
+    """after, with every JSON row that redaction broke (a list under "password", a pattern of yours that takes a quote)
+    redacted value by value instead."""
+    def parse(s_):
+        try:
+            return json.loads(s_)
+        except (ValueError, RecursionError):
+            return None
+
+    def fixed(old, new, indent=None):
+        if old == new or parse(new) is not None:
+            return new
+        row = parse(old)
+        if row is None:             # wasn't valid JSON before either
+            return new
+        text = json.dumps(_redact_parsed(row, cfg), indent=indent)
+        if any(p.search(text) for p in _your_patterns(cfg)):
+            return json.dumps({"redacted": REDACTED})
+        return text
+
+    if before == after:
+        return after
+    if isinstance(parse(before), dict):         # one JSON file (older Gemini CLI sessions), not rows
+        return fixed(before, after, indent=2)
+    old, new = before.split("\n"), after.split("\n")
+    if len(old) != len(new):        # a pattern of yours took a line break
+        text = "\n".join(redact(x, cfg, jsonl=True)[0] for x in old) if len(old) > 1 else after
+        return after if any(p.search(text) for p in _your_patterns(cfg)) else text
+    return "\n".join(fixed(x, y) for x, y in zip(old, new))
+
+
 def redact(text, cfg=None, jsonl=False, stats=None):
-    total = 0
+    total, before = 0, text
 
     def count(kind, n):
         if n and stats is not None:
@@ -522,8 +730,12 @@ def redact(text, cfg=None, jsonl=False, stats=None):
         text, n = pat.subn(REDACTED, text)
         total += n
         count(name, n)
+    for pat, shortest in QUOTED_SECRETS:
+        text, n = _redact_quoted(pat, shortest, text)
+        total += n
+        count("password or secret value", n)
     for pat in PREFIXED_SECRETS:
-        new = pat.sub(_keep_prefix, text)
+        new = pat.sub(_keep_name if pat is NAMED_SECRET else _keep_prefix, text)
         if new != text:
             n = max(new.count(REDACTED) - text.count(REDACTED), 0)
             total += n
@@ -540,14 +752,22 @@ def redact(text, cfg=None, jsonl=False, stats=None):
         hits = [0]
 
         def _maybe(m):
-            if random_looking(m.group(0)):
+            tok, esc = m.group(0), ""
+            if text[m.start() - 1:m.start()] == "\\":      # \n or \u2019 before it: that letter isn't part of the token
+                esc = _ESCAPE_REST.match(tok).group(0)
+            if random_looking(tok[len(esc):]):
                 hits[0] += 1
-                return REDACTED
-            return m.group(0)
+                return esc + REDACTED
+            return tok
         text = _TOKEN_RX.sub(_maybe, text)
         total += hits[0]
         count("random-looking token", hits[0])
-    return text, total
+    return _keep_rows_valid(before, text, cfg) if jsonl else text, total
+
+
+def redactor(cfg):
+    """What text goes through before any of it is cut off: half a key no longer looks like one."""
+    return (lambda t: redact(t, cfg)[0]) if cfg.get("redact", True) else str
 
 
 def is_windows_path(p):
@@ -632,7 +852,18 @@ def rmtree(path):
 
 
 def tty():
-    return sys.stdin is not None and sys.stdin.isatty()
+    """Somebody is there to answer. Windows calls NUL (no input at all) a terminal too, so ask the console itself."""
+    if sys.stdin is None or not sys.stdin.isatty():
+        return False
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        import msvcrt
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(sys.stdin.fileno()))
+        return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(ctypes.c_ulong())))
+    except (OSError, ValueError):      # no real file behind stdin
+        return True
 
 
 def confirm(question, default=True):
@@ -860,7 +1091,7 @@ def projects_dir():
     return CLAUDE_HOME / "projects"
 
 
-def transcript_info(path):
+def transcript_info(path, scrub=str):
     """cwd, title and message counts from a transcript without loading it all."""
     info = {"cwd": None, "title": None, "user": 0, "assistant": 0, "last_prompt": None}
     with open(path, encoding="utf-8", errors="replace") as f:
@@ -881,9 +1112,11 @@ def transcript_info(path):
             elif t == "last-prompt":
                 lp = row.get("lastPrompt") or row.get("prompt")
                 if isinstance(lp, str):
-                    info["last_prompt"] = lp[:200]
+                    info["last_prompt"] = lp
             elif t in ("user", "assistant") and not row.get("isSidechain"):
                 info[t] += 1
+    if info["last_prompt"]:
+        info["last_prompt"] = scrub(info["last_prompt"])[:200]
     return info
 
 
@@ -1205,12 +1438,13 @@ def real_host(host):
 
 
 def private_key(url):
-    """One spelling per remote (scheme, user, credentials, .git and case ignored) for `baton init --private`."""
+    """One spelling per remote (scheme, user, credentials, .git, case and default ports ignored) for
+    `baton init --private`. Another port can be another server, so it needs its own yes."""
     u = scrub_url(url or "").strip().lower()
     u = re.sub(r"^[a-z][a-z0-9+.\-]*://", "", u)
     u = re.sub(r"^[^/@:]+@", "", u)
     u = re.sub(r"^([^/:]+):(?!\d+/)", r"\1/", u)      # scp-like host:org/repo
-    u = re.sub(r"^([^/:]+):\d+/", r"\1/", u)          # an explicit port
+    u = re.sub(r"^([^/:]+):(?:22|80|443)/", r"\1/", u)    # a default port, written out
     return re.sub(r"(\.git)?/*$", "", u)
 
 
@@ -1290,6 +1524,23 @@ def my_age_key():
     return pub if AGE_PUB_RX.match(pub) else None
 
 
+def my_age_keys():
+    """The public halves of this machine's key and of the ones `baton keys upgrade` retired here. None if any
+    of them can't be read."""
+    pubs = []
+    for f in age_identity_files():
+        try:
+            p = subprocess.run(["age-keygen", "-y", str(f)], capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        pub = p.stdout.strip()
+        if p.returncode != 0 or not AGE_PUB_RX.match(pub):
+            return None
+        pubs.append(pub)
+    return pubs
+
+
 def known_keys_file():
     return BATON_HOME / "known-keys.json"
 
@@ -1338,15 +1589,16 @@ def teammate_keys(store, metas, who, first_sight=True, skip=None):
     is refused; a new machine needs `baton keys trust <who>`. With first_sight=False nothing is pinned on sight.
     """
     pubs = {m: v for m, v in published_keys(store, metas, who).items() if v[0] != skip}
-    if not pubs and skip:
-        return [], [], None
     known = load_known_keys()
+    if not pubs and skip and not set((known.get(who) or {}).values()) - {skip}:
+        return [], [], None
     if not pubs and known.get(who):     # trusted keys that vanished: refuse, or anyone who can push turns encryption off
         return [], [], ("%s's encryption key CHANGED: you trust %d key(s) of theirs but they publish none now. If they "
                         "turned encryption off, run `baton keys trust %s`; if not, someone may be trying to read your "
                         "handoff" % (who, len(known[who]), who))
     if not pubs:
-        return [], [], "%s hasn't published an encryption key yet (they get one by running `baton setup` with age installed)" % who
+        return [], [], ("%s hasn't published an encryption key yet (running `baton setup` inside this repo does it, with age "
+                        "installed and the latest baton: `baton update` there first)" % who)
     pinned = known.get(who)
     if pinned is None:
         if not first_sight:
@@ -1459,7 +1711,22 @@ def session_extras(store, ref):
     return None
 
 
+WHO_IS_IT_FOR = "it isn't clear who"        # plan_encryption's marker for a push that has to name someone
+NOT_IN_THE_OPEN = "baton won't send this unencrypted"       # and for one that could only go in plain text
 UNKNOWN_RECIPIENT = "Nobody called"     # plan_encryption's marker for a --to name nobody on the repo uses
+
+
+def others_on_repo(store, metas, but):
+    """Everyone who has sent a handoff or published a key or rules here, leaving out the names in but."""
+    seen = {r.split("/")[2] for r in sgit(store, "for-each-ref", "--format=%(refname)",
+                                          "refs/baton-remote/").splitlines() if r.count("/") >= 3}
+    return sorted(set(base_name(w) for w in set(metas) | seen) - set(but))
+
+
+def say_who(me, others):
+    """Your other machine is approved, so a push that names nobody is never sent unencrypted, nor to someone new."""
+    return ("%s it's for: %s, and you've approved another machine of yours. Only for you: `baton push --to %s`. "
+            "For a teammate: `baton push --to <name>`" % (WHO_IS_IT_FOR, others, me))
 
 
 def unknown_recipient_ok(enc_info, to, args):
@@ -1475,7 +1742,33 @@ def unknown_recipient_ok(enc_info, to, args):
                    "UNENCRYPTED?" % to, default=False)
 
 
-def plan_encryption(root, cfg, to):
+def came_encrypted(store, ref, meta):
+    """Did this handoff's conversation come encrypted? Then, once you've opened it, it must not go back out in the
+    open. Yes unless git finds it in plain text, so a failed lookup never counts as "it was in the open"."""
+    return bool(meta.get("encrypted")) or not any(
+        git_ok("--git-dir=%s" % store, "cat-file", "-e", ref + ":session.jsonl" + x) for x in ("", ".gz"))
+
+
+def mark_encrypted(sid):
+    """Remember it before the text lands in that session, so a crash in between can't lose it."""
+    save_state(sid, dict(load_state(sid), came_encrypted=True))
+
+
+def plan_encryption(root, cfg, to, private=False):
+    """plan_or_reason, except that nothing on the way there sends a handoff for just you, or for nobody by name,
+    unencrypted once you've approved another machine of yours; nor a conversation that came to you encrypted
+    (private), whoever it's for. Turning encryption off yourself still does."""
+    keys, info, classic = plan_or_reason(root, cfg, to, private)
+    me = base_name(cfg["name"])
+    if (not keys and cfg.get("encrypt", "auto") != "off"
+            and not any(x in info for x in ("CHANGED", "NEW machine", WHO_IS_IT_FOR))
+            and (private or ((not to or base_name(to) == me) and load_known_keys().get(me)))):
+        info = "%s, because %s, and %s" % (NOT_IN_THE_OPEN, "this conversation came to you encrypted" if private else
+                                           "you've approved another machine of yours", info)
+    return keys, info, classic
+
+
+def plan_or_reason(root, cfg, to, private=False):
     """Who a handoff's conversation will be encrypted to.
 
     Returns (recipient keys, names, classic): classic names the people whose copy uses a classic (not
@@ -1500,18 +1793,42 @@ def plan_encryption(root, cfg, to):
     me = base_name(cfg["name"])
     keys, names, classic, why = [mine], [me], [], None
     # Your other machines: only the ones you've trusted here (`baton keys trust <you>`), never on first sight.
-    own, own_new, _ = teammate_keys(store, metas, me, first_sight=False, skip=mine)
-    if pq_only and any(not is_pq_key(k) for k in own):
+    own, own_new, own_why = teammate_keys(store, metas, me, first_sight=False, skip=mine)
+    own_classic = pq_only and any(not is_pq_key(k) for k in own)
+    if own_classic:
         say("baton ▸ pq-only: your other machine's key is classic, so it won't get this conversation. "
             "Run `baton keys upgrade` there, then `baton keys trust %s` here" % me, err=True)
         own = [k for k in own if is_pq_key(k)]
     keys += own
     if not is_pq_key(mine) or any(not is_pq_key(k) for k in own):
         classic.append(me)
-    if own_new:
+    # Only for you: you named yourself, or nobody else uses baton here. With others on the repo a push that names
+    # nobody may be meant for them, and one who has no key yet couldn't open a conversation encrypted to you alone.
+    approved = bool(own or own_why or own_classic)      # own_why: approved, then changed or gone
+    if to:
+        just_you = base_name(to) == me
+    else:
+        try:
+            others = others_on_repo(store, metas, [me])
+        except BatonError:
+            if approved:
+                return None, say_who(me, "baton couldn't check who else is on this repo"), []
+            others = [""]
+        just_you = not others
+        if approved:    # anyone who can push can add a "teammate" too, so someone new is only sent to by name
+            known = load_known_keys()
+            new_here = [w for w in others if w not in known and published_keys(store, metas, w)]
+            if new_here:
+                return None, say_who(me, "%s is new here" % ", ".join(new_here[:5])), []
+    if own_new and (own or not just_you):
         say("baton ▸ your other machine (%s) published a key. To let it read your handoffs, run here: "
             "baton keys trust %s" % (", ".join(own_new), me), err=True)
-    targets = [base_name(to)] if to else sorted(set(base_name(w) for w in metas) - {me})
+    if to:
+        targets, unvouched = [base_name(to)], []
+    else:       # who has handed off here, and people you know. A key that's only published: see below
+        known = load_known_keys()
+        targets = sorted((set(base_name(w) for w in metas) | set(w for w in others if w in known)) - {me})
+        unvouched = [w for w in others if w and w == slug(w) and w not in targets and published_keys(store, metas, w)]
     blocked = None      # a key that CHANGED or a NEW machine: with no --to too, never fall back to plaintext over it
     for who in targets:
         if who == me:
@@ -1539,16 +1856,48 @@ def plan_encryption(root, cfg, to):
             why = err
             if err and "hasn't published" in err and who not in metas:
                 try:
-                    seen = {r.split("/")[2] for r in sgit(store, "for-each-ref", "--format=%(refname)",
-                                                          "refs/baton-remote/").splitlines() if r.count("/") >= 3}
+                    others = others_on_repo(store, metas, [me, who])
                 except BatonError:
-                    seen = set()
-                others = sorted(set(base_name(w) for w in set(metas) | seen) - {me, who})
+                    others = sorted(set(base_name(w) for w in metas) - {me, who})
                 if others:
                     why += (". " + UNKNOWN_RECIPIENT + " %s uses baton on this repo yet, but %s does: if that's who you "
                             "meant, send with `--to %s` (and `baton init --partner %s` to make it the default)"
                             % (who, ", ".join(others[:5]), others[0], others[0]))
-    if why or (len(names) < 2 and not (to and base_name(to) == me and len(keys) > 1)):
+    if unvouched and not blocked:
+        # Anyone who can push can publish a key under any name. So one you haven't confirmed only ever takes the place
+        # of sending in the open, never locks out someone who has handed off here, is always named on screen, and
+        # isn't pinned.
+        new_here = ", ".join(unvouched[:5])
+        trust = "baton keys trust %s" % (unvouched[0] if len(unvouched) == 1 else "<name>")
+        if len(names) > 1:
+            say("baton ▸ %s has a key here that you haven't confirmed, so they won't be able to read this. If you "
+                "know them, run: %s" % (new_here, trust), err=True)
+        elif mode == "auto" and not private and not targets:
+            for who in unvouched:
+                got = [pub for _, (pub, _) in sorted(published_keys(store, metas, who).items())]
+                keys += got
+                names.append(who)
+                if any(not is_pq_key(k) for k in got):
+                    classic.append(who)
+            say("baton ▸ encrypting to %s, whose key you haven't confirmed: better than readable by everyone with repo "
+                "access. If you know them, run: %s" % (", ".join(unvouched), trust), err=True)      # all who can read it
+        else:
+            no_key = "%s has no key baton can use yet, and " % ", ".join(targets[:5]) if targets else ""
+            return None, ("%s%s is new here. If it's for them, name them: `baton push --to %s`"
+                          % (no_key, new_here, unvouched[0])), []
+    if just_you and not own:
+        if own_why:         # an approved machine's key changed or is gone: never fall back to plaintext over it
+            return None, own_why, []
+        if own_classic:
+            return None, "your other machine's key is classic and encryption is set to pq-only. Run `baton keys upgrade` there, then `baton keys trust %s` here" % me, []
+        if own_new:
+            return None, ("your other machine (%s) isn't approved here yet. To encrypt your handoffs to it, run: "
+                          "baton keys trust %s" % (", ".join(own_new), me)), []
+        return None, ("no other key is on this repo yet. Run `baton setup` in it on your other computer, or have your "
+                      "teammate do it. It needs the latest baton: `baton update` there first"), []
+    if why or (len(names) < 2 and not just_you):
+        if approved and not to and not blocked:
+            return None, say_who(me, "%s can't open an encrypted handoff yet" % ", ".join(others[:5])), []
         return None, why or blocked or "no teammate has published an encryption key yet", []
     return keys, names, classic
 
@@ -1557,10 +1906,50 @@ def enc_strength(names, classic, me):
     """How strong the conversation's encryption is, in a few honest words."""
     if not classic:
         return "post-quantum"
-    whose = " and ".join("your" if n == me else n + "'s" for n in classic)
+    elsewhere = me in classic and is_pq_key(my_age_key())       # this computer's key is fine: it's another one of yours
+    whose = " and ".join(("your other computer's" if elsewhere else "your") if n == me else n + "'s" for n in classic)
     return "classic, not post-quantum: %s key%s older (%s)" % (
         whose, "s are" if len(classic) > 1 else " is",
-        "run `baton keys upgrade`" if classic == [me] else "`baton keys upgrade` fixes it")
+        "`baton keys upgrade` fixes it" if classic != [me] else
+        "run `baton keys upgrade` there" if elsewhere else "run `baton keys upgrade`")
+
+
+KEY_ENDING = 12     # characters to compare: too many to make a lookalike key for
+
+
+def trust_own_machine(who, pubs, known, ending):
+    """Approve another machine of yours, each key by its ending: anyone who can push can publish one under your name."""
+    had = known.get(who) or {}
+    new = {m: v for m, v in pubs.items() if v[0] not in had.values()}
+    if ending:
+        end = ending.strip().lstrip("….").lower()
+        if len(end) < KEY_ENDING:
+            die("give the last %d characters of the key that `baton keys` shows on your other machine" % KEY_ENDING)
+        picked = {m: v for m, v in new.items() if v[0].endswith(end)}
+        if not picked and not any(v[0].endswith(end) for v in pubs.values()):
+            die("no key under your name on this repo ends in %s: check the ending (`baton keys` on your other machine "
+                "shows it). If it's right, that machine hasn't published its key here: inside this repo there, run "
+                "`baton setup --name %s` with the latest baton (`baton update` there first)" % (clean(end), who))
+    elif new and tty():
+        say("baton ▸ on your other machine, run `baton keys` and compare the end of \"your key\"")
+        picked = {m: v for m, v in sorted(new.items())
+                  if confirm("  Does it end in %s (%s)?" % (v[0][-KEY_ENDING:], v[1]), default=False)}
+    elif new:
+        die("check the key first: on your other machine `baton keys` shows \"your key\". If its ending is here, approve it:\n"
+            + "\n".join("    baton keys trust %s %s      (%s)" % (who, v[0][-KEY_ENDING:], v[1]) for _, v in sorted(new.items())))
+    else:
+        picked = {}
+    if new and not picked and not ending:
+        say("baton ▸ nothing approved. A key under your name that isn't yours means someone else can push to this repo as you")
+        return 1
+    known[who] = dict({m: v[0] for m, v in pubs.items() if v[0] in had.values()}, **{m: v[0] for m, v in picked.items()})
+    save_known_keys(known)
+    for m, pub in sorted(known[who].items()):
+        say("baton ▸ your machine %s is approved: its key ends in %s" % (pubs[m][1], pub[-KEY_ENDING:]))
+    if picked:
+        say("  · handoffs only for you are now encrypted, and that machine can open them. Approve this one there too, "
+            "for the way back: baton keys trust %s" % who)
+    return 0
 
 
 def cmd_keys(args):
@@ -1569,7 +1958,7 @@ def cmd_keys(args):
         return keys_upgrade(cfg)
     if args.action == "trust":
         if not args.name:
-            die("baton keys trust <teammate>")
+            die("baton keys trust <teammate>, or your own name for your other machine")
         root = repo_root(Path(os.getcwd()))
         if not root:
             die("run inside the shared repo.")
@@ -1579,14 +1968,27 @@ def cmd_keys(args):
         if who == base_name(cfg["name"]):
             pubs = {m: v for m, v in pubs.items() if v[0] != my_age_key()}
         known = load_known_keys()
-        if not pubs and who != base_name(cfg["name"]) and known.get(who):
+        ending = getattr(args, "ending", None)
+        there = (" from another machine. On that machine, inside this repo, run `baton setup --name %s` with the latest "
+                 "baton (`baton update` there first)" % who if who == base_name(cfg["name"]) else "")
+        if not pubs and ending:
+            die("%s publishes no key on this repo%s" % (who, there))
+        if not pubs and who == base_name(cfg["name"]) and known.get(who):
+            del known[who]
+            save_known_keys(known)
+            say("baton ▸ no other machine of yours publishes a key now: forgot the ones you trusted. Handoffs only for "
+                "you won't be encrypted until one does and you trust it")
+            return 0
+        if not pubs and known.get(who):
             del known[who]
             save_known_keys(known)
             say("baton ▸ %s publishes no encryption key now: forgot the keys you trusted. Handoffs to them won't be "
                 "encrypted until they publish one again" % who)
             return 0
         if not pubs:
-            die("%s hasn't published a key%s." % (who, " from another machine" if who == base_name(cfg["name"]) else ""))
+            die("%s hasn't published a key%s." % (who, there))
+        if who == base_name(cfg["name"]):
+            return trust_own_machine(who, pubs, known, ending)
         known[who] = {m: pub for m, (pub, _) in pubs.items()}
         save_known_keys(known)
         for m, (pub, label) in sorted(pubs.items()):
@@ -1644,13 +2046,15 @@ def keys_upgrade(cfg):
     if shared:
         publish_policy(root, cfg)
         say("  · teammates will see your key as CHANGED until each of them runs: baton keys trust %s\n"
-            "    (tell them yourself, out of band - that's what stops someone else faking an upgrade)"
+            "    (tell them yourself, out of band - that's what stops someone else faking an upgrade)\n"
+            "    So will any other computer of yours that approved this one: run it there too"
             % base_name(cfg["name"]))
         say("  · in your other shared repos, run `baton keys upgrade` there too: it publishes the same key")
     else:
-        say("  · run `baton keys upgrade` inside each shared repo to publish it, then ask teammates to run: "
-            "baton keys trust %s"
-            % base_name(cfg["name"]))
+        say("  · run `baton keys upgrade` inside each shared repo to publish it, then ask teammates to run this, and run "
+            "it on any other computer of yours: baton keys trust %s\n"
+            "    (ask them yourself, out of band, and have them check that it shows the new key's ending: …%s)"
+            % (base_name(cfg["name"]), pub[-6:]))
     return 0
 
 
@@ -1704,7 +2108,7 @@ def make_meta(root, transcript, cfg, code, brief, reason, usage, to, redactions,
     session, cwd = None, str(root)
     if transcript:
         sagent = SESSION_AGENT[0] if SESSION_AGENT else "claude"
-        info = agent_session_info(sagent, transcript)
+        info = agent_session_info(sagent, transcript, redactor(cfg))
         cwd = info["cwd"] or str(root)
         rel = os.path.relpath(cwd, str(root)).replace(os.sep, "/") if root and within(cwd, root) else None
         scrub_txt = (lambda t: redact(t, cfg)[0] if t and cfg["redact"] else t)  # noqa: E731
@@ -1949,6 +2353,25 @@ def chain_parent(store, sid):
     return None, 0, 0
 
 
+def open_in_chain(store, tip):
+    """Does this handoff, or any it's chained onto, hold a conversation in plain text? Yes if git can't say."""
+    try:
+        return bool(sgit(store, "rev-list", "--max-count=1", tip, "--", "session.jsonl", "session.jsonl.gz", "extra",
+                         "session-extra.tar.gz"))
+    except BatonError:
+        return True
+
+
+EARLIER_COPY = ("this conversation also went out unencrypted before. This handoff leaves that copy out, but it can still "
+                "be on the git host and in clones")
+
+
+def went_out_open(root, cfg, sid):
+    """Did a handoff of this conversation that this computer knows of (yours or a teammate's) go out unencrypted?"""
+    return any((h["meta"].get("session") or {}).get("id") == sid and not h["meta"]["encrypted"]
+               for h in handoff_history(root, cfg, store_for(root)))
+
+
 def record_chain(store, sid, tip, length, nbytes):
     sgit(store, "update-ref", "refs/mine/session", tip)
     chain_file(store).write_text(json.dumps({"sid": sid, "tip": tip, "len": length, "bytes": nbytes}), encoding="utf-8")
@@ -2122,9 +2545,12 @@ def cmd_push(args, push=True):
     if args.hook and os.environ.get("BATON_NIGHT"):
         return 0                                # inside a night run: the watcher hands back, not the hooks
     if args.hook:
-        # Called from a Claude Code hook: grab the payload and get out of Claude's way.
+        # Called from a Claude Code hook: grab the payload and get out of Claude's way. Nobody asked for this one, so
+        # `baton init --auto` decides, and only a plain "push" may send anything.
+        if cfg["auto_action"] not in ("push", "snapshot"):
+            return 0
         data = read_hook_stdin()
-        argv = ["push" if push else "snapshot", "--auto", "--reason",
+        argv = ["push" if push and cfg["auto_action"] == "push" else "snapshot", "--auto", "--reason",
                 args.reason or data.get("hook_event_name", "hook").lower()]
         for flag, key in (("--session", "session_id"), ("--transcript", "transcript_path"), ("--cwd", "cwd")):
             if data.get(key):
@@ -2169,6 +2595,8 @@ def cmd_push(args, push=True):
             "  It will be handed over anyway (it lands in the repo root on the other side)." % (short(sid), scwd), err=True)
     to = args.to or cfg.get("partner")
     reason = args.reason or ("auto" if args.auto else "manual")
+    if cfg["redact"]:
+        reason = redact(reason, cfg)[0]
 
     st = load_state(sid)
     if args.auto:
@@ -2191,8 +2619,6 @@ def cmd_push(args, push=True):
         save_living_brief(sid, brief)
     if brief is None:
         brief = living_brief(sid)
-    if brief and cfg["redact"]:
-        brief = redact(brief, cfg)[0]
     try:
         usage = json.loads(args.usage) if args.usage else None
     except ValueError:
@@ -2205,16 +2631,19 @@ def cmd_push(args, push=True):
                 prev = sgit(store_for(root), "cat-file", "blob", parent + ":HANDOFF.md")
                 marker = "\n\n_(carried over from an earlier handoff; nothing newer was written)_\n"
                 brief = prev if prev.rstrip().endswith(marker.strip()) else prev.rstrip() + marker
-        except BatonError:
+        except (BatonError, FileNotFoundError):     # no git either: the backup below comes first
             pass
 
+    quoted = brief if brief and AUTO_BRIEF_RX.search(brief) and not (args.brief or args.note) else None
     if not brief and transcript and (SESSION_AGENT[0] != "claude" or getattr(args, "auto_brief", False)):
         try:
-            brief = auto_brief(read_turns(FORMAT_OF[SESSION_AGENT[0]], read_session_raw(transcript)), None, SESSION_AGENT[0])
+            brief = auto_brief(read_turns(FORMAT_OF[SESSION_AGENT[0]], read_session_raw(transcript)), None, SESSION_AGENT[0],
+                               redactor(cfg))
         except (OSError, BatonError):
             brief = None
         if brief and cfg["redact"]:
             brief = redact(brief, cfg)[0]
+        quoted = brief          # the conversation's own words: they can't go next to an encrypted conversation
 
     del CONTINUE_FLAG[:]
     # Only "my AI is out of usage" means "please keep going": not context-full or pre-compact handoffs,
@@ -2222,26 +2651,36 @@ def cmd_push(args, push=True):
     usage_out = args.auto and re.match(r"^(five-hour|seven-day)", reason or "")
     if getattr(args, "wake", False) or (usage_out and cfg.get("auto_continue", True)):
         CONTINUE_FLAG.append(True)
-    relay = relay_id = relay_owner = None
+    relay = relay_id = relay_owner = relay_said = None
+    relay_done = False
     if getattr(args, "relay", None):
         relay = parse_relay(args.relay)
         relay_id, relay_owner = "%s-%s" % (base_name(cfg["name"]), snap_stamp()), base_name(cfg["name"])
         to = relay[0]["who"]
-    elif root and not args.auto:
+    elif root and not args.auto and not cfg["name"].endswith("-ask"):       # `baton ask` is a message, not your step
         try:
             carry = json.loads(relay_carry_file(root).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             carry = None
         active = next((x for x in (carry or {}).get("steps") or [] if x.get("status") == "active"), None)
         if active and active.get("who") == base_name(cfg["name"]):
-            relay, to, _agent = advance_relay(carry["steps"], carry.get("owner"))
-            relay_id, relay_owner = carry.get("id"), carry.get("owner")
-            relay_carry_file(root).unlink()
+            steps, then, _agent = advance_relay(carry["steps"], carry.get("owner"))
+            # A run by your watcher always names who asked for it, so there the relay decides.
+            if not args.to or base_name(slug(args.to)) == base_name(then) or os.environ.get("BATON_NIGHT"):
+                relay, to, relay_done = steps, then, True
+                relay_id, relay_owner = carry.get("id"), carry.get("owner")
+                relay_said = "this finishes your relay step, so it goes to %s" % then
+            else:
+                relay_said = "your relay step is still open. When it's done: baton push --to %s" % then
     if relay:
+        if cfg["redact"]:       # the steps also travel in meta.json
+            relay = [dict(x, task=redact(x.get("task") or "", cfg)[0]) for x in relay]
         nxt = next((x for x in relay if x.get("status") == "active"), None)
         if nxt and nxt["kind"] == "agent" and not CONTINUE_FLAG:
             CONTINUE_FLAG.append(True)
         brief = relay_step_note(relay) + ("\n" + brief if brief else "")
+    if brief and cfg["redact"]:     # last, so it covers everything put in above, wherever it came from
+        brief = redact(brief, cfg)[0]
     del RELAY_META[:]
     if relay:
         RELAY_META.extend([relay, relay_id, relay_owner])
@@ -2268,9 +2707,7 @@ def cmd_push(args, push=True):
         if transcript:
             try:
                 chk = handoff_checks(brief, (code or {}).get("changed"),
-                                     read_turns(FORMAT_OF[SESSION_AGENT[0]], read_session_raw(transcript)))
-                if chk.get("test") and cfg["redact"]:
-                    chk["test"]["cmd"] = redact(chk["test"]["cmd"], cfg)[0]
+                                     read_turns(FORMAT_OF[SESSION_AGENT[0]], read_session_raw(transcript), redactor(cfg)))
                 meta["checks"] = chk
             except Exception:   # the checks are a courtesy: never let them stop a handoff
                 pass
@@ -2315,7 +2752,8 @@ def cmd_push(args, push=True):
             eligible = [n for n in wake_targets(cfg, to, auto_only=args.auto and not getattr(args, "wake", False))]
             try:
                 rstore, _ = fetch_sessions(root, cfg)
-                if to not in eligible and pr_agent(rstore, cfg, to):
+                only_when_asked = to not in eligible and to in wake_targets(cfg, to)    # `baton cloud add --no-auto`
+                if to not in eligible and not only_when_asked and pr_agent(rstore, cfg, to):
                     eligible.append(to)
                     pr_wake = True
                 refused = {n: cloud_wake_refusal(root, cfg, n) for n in eligible}
@@ -2335,19 +2773,44 @@ def cmd_push(args, push=True):
             say("baton: %s isn't a git repo, so this is a local backup only." % cwd, err=True)
         enc_keys, enc_info, enc_classic = (None, None, [])
         if push and root and transcript:
-            enc_keys, enc_info, enc_classic = plan_encryption(root, cfg, to)
+            enc_keys, enc_info, enc_classic = plan_encryption(root, cfg, to, bool(load_state(sid).get("came_encrypted")))
             if not enc_keys and (cfg.get("encrypt") in ("required", "pq-only") or "CHANGED" in (enc_info or "")
                                  or "NEW machine" in (enc_info or "")):
-                die("not sent: encryption is required and %s.\n  The conversation is backed up: %s" % (enc_info, local))
+                if args.auto:
+                    notify("baton couldn't hand off", "Not sent, only saved locally: %s." % enc_info)
+                die("not sent: %s%s.\n  The conversation is backed up: %s" % (
+                    "encryption is required and " if cfg.get("encrypt") in ("required", "pq-only") else "", enc_info, local))
+            if not enc_keys and enc_info.startswith((WHO_IS_IT_FOR, NOT_IN_THE_OPEN)):
+                if args.auto:
+                    notify("baton couldn't hand off", "Not sent, only saved locally: %s." % enc_info)
+                die("not sent: %s.\n  The conversation is backed up: %s" % (enc_info, local))
             if not enc_keys and not unknown_recipient_ok(enc_info, to, args):
+                if args.auto:
+                    notify("baton couldn't hand off", "Not sent, only saved locally: %s."
+                           % enc_info[enc_info.index(UNKNOWN_RECIPIENT):])
                 die("not sent: %s.\n  If %s really is a new teammate, they run `baton setup` in this repo first; then "
                     "your handoff is encrypted to them.\n  The conversation is backed up: %s" % (enc_info, to, local))
             meta["encrypted"] = ({"to": enc_info, "format": "age/v1", "pq": not enc_classic}
                                  if enc_keys else None)
             meta_bytes = (json.dumps(meta, indent=2) + "\n").encode("utf-8")
             (local / "meta.json").write_bytes(meta_bytes)
+        title, full_brief = (meta["session"] or {}).get("title"), brief
+        if enc_keys:            # what's said in the conversation goes only inside it; your local backup has it all
+            title = None
+            shared = dict(meta, session=dict(meta["session"], title=None, last_prompt=None))
+            if quoted:
+                brief = brief.replace(quoted, AUTO_BRIEF_ENCRYPTED)
+                if "unmentioned" in (meta.get("checks") or {}):
+                    shared["checks"] = dict(meta["checks"], unmentioned=handoff_checks(brief, code["changed"], None)["unmentioned"])
+            meta_bytes = (json.dumps(shared, indent=2) + "\n").encode("utf-8")
         if push and root:
-            pf = preflight_lines(cfg, code, red_stats, nbytes, transcript, brief, enc_keys, enc_info, to, enc_classic)
+            pf = preflight_lines(cfg, code, red_stats, nbytes, transcript, brief, enc_keys, enc_info, to, enc_classic,
+                                 (meta.get("checks") or {}).get("test"))
+            earlier_copy = bool(enc_keys) and went_out_open(root, cfg, sid)
+            if earlier_copy:
+                pf.append("  earlier copy  " + EARLIER_COPY)
+            if relay_said:
+                pf.append("  relay         " + relay_said + (" (for someone else: --to <name>)" if relay_done else ""))
             (local / "preflight.txt").write_text("\n".join(pf) + "\n", encoding="utf-8")
             if getattr(args, "preview", False):
                 say("baton ▸ preview: this is what `baton push` would send%s (nothing sent)" % (" to " + to if to else ""))
@@ -2363,7 +2826,7 @@ def cmd_push(args, push=True):
         if push and root:
             try:
                 check_visibility(root, cfg)
-                msg = "baton: %s -> %s | %s | %s" % (cfg["name"], to or "?", (meta["session"] or {}).get("title") or sid, reason)
+                msg = "baton: %s -> %s | %s | %s" % (cfg["name"], to or "?", title or sid, reason)
                 store = store_for(root)
                 parent, length, prev_bytes = chain_parent(store, sid)
                 blobs = {"meta.json": meta_bytes}
@@ -2379,6 +2842,8 @@ def cmd_push(args, push=True):
                     blobs["HANDOFF.md"] = brief.encode("utf-8")
                 with Lock("store-" + Path(store).name, wait=120):
                     parent, length, prev_bytes = chain_parent(store, sid)
+                    if parent and enc_keys and open_in_chain(store, parent):
+                        parent, length, prev_bytes = None, 0, 0     # its history would still show the conversation
                     bundle = write_bundle_commit(store, root, blobs, msg, parent)
                     crash_point("push:after-bundle")
                     pushed = push_handoff(store, root, cfg, code["wip"], bundle, also_branch=bool(cfg.get("wake")))
@@ -2395,6 +2860,12 @@ def cmd_push(args, push=True):
                 if args.auto:
                     notify("baton couldn't hand off", "Push failed; conversation saved locally. Run `baton doctor`.")
                 die("%s\n  The conversation itself is backed up: %s" % (e, local))
+            if relay_done:
+                try:                                        # only now: a step is done once its handoff went out
+                    if json.loads(relay_carry_file(root).read_text(encoding="utf-8")) == carry:     # not one picked up since
+                        relay_carry_file(root).unlink()
+                except (FileNotFoundError, ValueError):
+                    pass
         st = load_state(sid)
         st.update({"last_backup": time.time(), "to": to, "last_reason": reason, "last_error": None, "error": None,
                    "held_by": None})
@@ -2405,9 +2876,8 @@ def cmd_push(args, push=True):
     prefix = cfg.get("ref_prefix") or ""
     say("baton ▸ %s" % ("handed off%s" % (" to " + to if to else "") if pushed else "backed up locally"))
     if meta["session"]:
-        extra_bits = ["%d messages" % meta["session"]["messages"]]
-        if redactions:
-            extra_bits.append("%d secret(s) redacted" % redactions)
+        count = meta["session"]["messages"]
+        extra_bits = ["%d message%s" % (count, "" if count == 1 else "s")]
         if pushed and transcript:
             extra_bits.append("sent %s%s" % (human(sent), ", only what's new since the last handoff" if sent < nbytes else ""))
         tick("conversation", "%s \"%s\" · %s" % (short(sid), meta["session"]["title"] or "untitled", " · ".join(extra_bits)))
@@ -2417,6 +2887,13 @@ def cmd_push(args, push=True):
         tick("encrypted", "only %s can read the conversation (%s)" % (" and ".join(enc_info), enc_strength(
                  enc_info, enc_classic, base_name(cfg["name"]))) if enc_keys else
              "NO - %s. Anyone who can read the repo can read this conversation." % enc_info, mark="✓" if enc_keys else "!")
+    if pushed and earlier_copy:
+        tick("earlier copy", EARLIER_COPY, mark="!")
+    if pushed and enc_keys and quoted:
+        tick("brief", "automatic, without what was said: that's only in the encrypted conversation. For someone who "
+             "can't open it (a cloud agent), add --note \"...\"", mark="·")
+    if pushed and relay_said:
+        tick("relay", relay_said, mark="→")
     if redactions:
         tick("redacted", ", ".join("%s ×%d" % (k, v) for k, v in sorted(red_stats.items(), key=lambda kv: -kv[1])))
     if code:
@@ -2424,18 +2901,24 @@ def cmd_push(args, push=True):
         tick("code", "%s @ %s %s%s" % (code["branch"] or "detached", short(code["head"]), dirty,
                                        " → %s/%sbaton/%s" % (cfg["remote"], prefix, cfg["name"]) if pushed else ""))
         if code["skipped"]:
-            tick("kept here", "%s (look like secrets; untracked files like these never leave this machine)"
+            tick("kept here", "%s (untracked and look like secrets, so not sent)"
                  % ", ".join(code["skipped"]), mark="!")
     if pushed:
-        tick("verified", "both refs are on %s" % cfg["remote"] if verified else
-             "couldn't read the refs back from %s; run `baton list` to check" % cfg["remote"],
+        tick("verified", "what was pushed is on %s" % cfg["remote"] if verified else
+             "couldn't confirm the push reached %s; run `baton list` to check" % cfg["remote"],
              mark="✓" if verified else "!")
     tick("backup", str(local))
     if pushed:
-        tick("next", "%s:  baton pull --from %s" % ("you run" if to == "you" else "%s runs" % (to or "your teammate"), cfg["name"]), mark="→")
+        theirs = "baton pull --from %s" % cfg["name"]
+        mine = "on your other computer: %s" % ("baton pull --mine" if cfg["name"] == load_config()["name"] else theirs)
+        if to and base_name(to) == base_name(cfg["name"]):
+            tick("next", mine, mark="→")
+        else:
+            tick("next", "%s:  %s%s" % ("you run" if to == "you" else "%s runs" % (to or "your teammate"), theirs,
+                                        "" if to or cfg["name"] != load_config()["name"] else "  (or, %s)" % mine), mark="→")
         if to and first_handoff_to(root, to):
-            tick("new here?", "%s has never handed off on this repo. Send them this one line: it installs baton, "
-                 "clones the repo if needed, and picks this up:\n                  %s"
+            tick("new here?", "%s has never handed off on this repo. Send them this line: it installs baton, "
+                 "clones the repo if needed and picks this up:\n                  %s"
                  % (to, join_line(cfg, pickup_link(root, cfg))), mark="→")
         targets = wake_targets(cfg, to, auto_only=args.auto and not getattr(args, "wake", False))
         route = meta.get("route")
@@ -2461,7 +2944,7 @@ def cmd_push(args, push=True):
                     tick("woke", "didn't wake %s's cloud agent: %s" % (name, why_not), mark="!")
                     continue
                 try:
-                    url = fire_routine(cfg, name, wake_text(cfg, meta, brief, root, reason, getattr(args, "wake_note", None)))
+                    url = fire_routine(cfg, name, wake_text(cfg, meta, full_brief, root, reason, getattr(args, "wake_note", None)))
                     count_cloud_wake(name)
                     mark_cloud_fired(root, cfg, meta["created_ts"])
                     tick("woke", "%s's cloud agent%s" % (name, ": " + url if url else ""))
@@ -2471,7 +2954,9 @@ def cmd_push(args, push=True):
                 tick("woke", "no cloud agent registered%s - see `baton cloud add`" % (" for " + to if to else ""), mark="!")
         post_webhook(cfg, "handoff", meta, brief, root)
     if args.auto and pushed:
-        notify("baton", "Auto handoff (%s): session pushed%s." % (reason, " for " + to if to else ""))
+        notify("baton", "Auto handoff (%s): session pushed%s%s." % (
+            reason, " for " + to if to else ", encrypted to " + ", ".join(enc_info) if enc_keys else "",
+            ". The conversation is NOT encrypted: %s" % enc_info if transcript and not enc_keys else ""))
     return 0
 
 
@@ -2485,7 +2970,7 @@ def first_handoff_to(root, to):
     return not refs.strip() and base_name(to) not in load_known_keys()
 
 
-def preflight_lines(cfg, code, stats, nbytes, transcript, brief, enc_keys, enc_info, to, enc_classic=()):
+def preflight_lines(cfg, code, stats, nbytes, transcript, brief, enc_keys, enc_info, to, enc_classic=(), test=None):
     """Exactly what's about to leave this machine."""
     out = []
     if code:
@@ -2493,17 +2978,20 @@ def preflight_lines(cfg, code, stats, nbytes, transcript, brief, enc_keys, enc_i
         out.append("  files         %d uncommitted file(s)%s" % (len(ch), (": " + ", ".join(ch[:6]) + (" +%d more" % (len(ch) - 6)
                                                                                          if len(ch) > 6 else "")) if ch else ""))
         if code.get("skipped"):
-            out.append("  kept here     %s (look like secrets)" % ", ".join(code["skipped"]))
+            out.append("  kept here     %s (untracked and look like secrets, so not sent)" % ", ".join(code["skipped"]))
     if transcript:
         out.append("  conversation  %s, %s" % (human(nbytes), "encrypted so only %s can read it (%s)" % (
             " and ".join(enc_info), enc_strength(enc_info, list(enc_classic), base_name(cfg["name"])))
-            if enc_keys else "NOT encrypted (%s)" % enc_info))
+            if enc_keys else "NOT encrypted: %s" % enc_info))
     total = sum(stats.values()) if stats else 0
     out.append("  redacted      %s" % (", ".join("%s ×%d" % (k, v) for k, v in sorted(stats.items(), key=lambda kv: -kv[1]))
                                        if total else "nothing matched a secret pattern"))
     if brief:
         first = next((l.strip("#*- ").strip() for l in brief.splitlines() if l.strip("#*- ").strip()), "")
+        first = re.sub(r"^(Note from [^\s*]+:)\*\* ", r"\1 ", first)       # only the ** baton put there itself
         out.append("  brief         %s (readable by anyone who can read the repo)" % first[:80])
+    if test:
+        out.append("  last test     %s (readable by anyone who can read the repo)" % " ".join(test["cmd"].split()))
     return out
 
 
@@ -2581,7 +3069,7 @@ def post_webhook(cfg, event, meta, brief, root, extra=None):
         body = {"content": text}
     else:
         body = {"event": event, "text": text, "from": meta["from"], "to": meta.get("to"),
-                "repo": remote_url(root, cfg["remote"]) if root else None, "branch": code.get("branch"),
+                "repo": scrub_url(remote_url(root, cfg["remote"])) if root else None, "branch": code.get("branch"),
                 "headline": headline, "pull": "baton pull --from %s" % meta["from"], "link": link, "join": join}
     try:
         req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST",
@@ -2961,7 +3449,9 @@ def pick_handoff(handoffs, cfg, who):
     if cfg.get("partner") in others:
         return cfg["partner"]
     if not others:
-        die("nothing to pull - no one else has handed off on this repo yet.")
+        die("nothing to pull - no one else has handed off on this repo yet.%s" % (
+            "\n  To take over your own latest handoff, from your other computer:  baton pull --mine"
+            if cfg["name"] in handoffs else ""))
     return max(others, key=lambda k: others[k][1].get("created_ts", 0))
 
 
@@ -3096,6 +3586,34 @@ def import_session(root, store, ref, meta):
 IMPORT_NOTES = []
 
 
+def cant_open(store, meta, who):
+    """Why this computer can't open an encrypted conversation and, if it's for you, what to run to get it."""
+    name = load_config()["name"]
+    me = base_name(name)
+    to = meta["encrypted"].get("to") or ["someone else"]
+    if me not in to:
+        return "encrypted for %s, not you: you got the code and brief only" % " and ".join(to)
+    again = "`baton pull %s`" % ("--mine" if who == name else "--from " + who)
+    has_age, has_key = bool(shutil.which("age")), age_key_file().exists()
+    if has_key and not has_age:
+        return ("encrypted, and age isn't installed here to open it: you got the code and brief only. Install it (%s), "
+                "then run %s" % (AGE_INSTALL, again))
+    here = [] if has_age else ["install age here (%s)" % AGE_INSTALL]
+    if not has_key or my_age_key() not in [pub for pub, _ in published_keys(store, {}, me).values()]:
+        here.append("run `baton setup` here")
+    # --to, because baton 0.12.1 may send a push that names nobody unencrypted; --as, to replace this same handoff. Your
+    # own handoff for a teammate stays theirs: they may not have pulled it yet, and your approved computers can open it.
+    others, named = [w for w in to if w != me], base_name(slug(meta.get("to") or ""))
+    keep = named if named in others else others[0] if len(others) == 1 else me
+    trust, push = "run `baton keys trust %s`" % me, "`baton push%s --to %s`" % (
+        " --as " + who if who != base_name(who) else "", keep if base_name(who) == me else me)
+    here.append("on your other computer %s and then %s" % (trust, push) if base_name(who) == me else
+                "ask %s to %s (after checking with you that it's really your new computer) and then %s"
+                % (base_name(who), trust, push))
+    return ("encrypted, but not for this computer: you got the code and brief only. To get the conversation: %s, then "
+            "here %s" % (", ".join(here), again))
+
+
 def cmd_pull(args):
     cfg = load_config()
     if getattr(args, "link", None):
@@ -3149,6 +3667,10 @@ def cmd_pull(args):
             "stash": stash_after if stash_after and stash_after != stash_before else None}
     hints = setup_hints(root, old["head"], code["wip"], meta) if code else []
 
+    reader = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
+    if ((args.cloud or getattr(args, "briefing", False)) and SID_RX.match(reader) and meta.get("session")
+            and came_encrypted(store, ref, meta) and session_text(store, ref) is not None):
+        mark_encrypted(reader)      # the Claude session running this reads the conversation in the briefing
     if args.cloud:
         save_undo(root, undo)
         remember_relay(root, cfg, meta)
@@ -3164,16 +3686,22 @@ def cmd_pull(args):
         return hand_to_other_agent(root, store, ref, meta, who, brief, notes + hints, target,
                                    launch=not getattr(args, "no_launch", False))
     sid = dest_cwd = None
-    if meta.get("session") and meta.get("encrypted") and session_text(store, ref) is None:
-        notes.append("the conversation is encrypted for %s, not you: you got the code and brief only"
-                     % " and ".join(meta["encrypted"].get("to") or ["someone else"]))
-        meta = dict(meta, session=None)
+    if meta.get("session") and meta.get("encrypted"):
+        talk = session_text(store, ref)
+        if talk is None:
+            notes.append("the conversation is " + cant_open(store, meta, who))
+            meta = dict(meta, session=None)
+        elif not meta["session"].get("title"):      # it travels only inside the conversation
+            meta["session"]["title"] = clean(conversation_title(session_format(meta), talk))
     if meta.get("session"):
         sid = meta["session"]["id"]
         dest_cwd = session_dest(root, meta)
         target = projects_dir() / encode_project(dest_cwd) / ("%s.jsonl" % sid)
         undo["transcript"] = {"path": str(target), "existed": target.exists()}
         save_undo(root, undo)
+        sealed = came_encrypted(store, ref, meta)
+        if sealed:
+            mark_encrypted(sid)
         try:
             sid, dest_cwd, _ = import_session(root, store, ref, meta)
             crash_point("pull:after-import")
@@ -3185,7 +3713,8 @@ def cmd_pull(args):
         del IMPORT_NOTES[:]
         undo["transcript"]["backup"] = latest_replaced(root, sid) if undo["transcript"]["existed"] else None
         st = load_state(sid)
-        st.update({"pulled_ts": meta.get("created_ts"), "pulled_from": who, "held_by": None})
+        st.update({"pulled_ts": meta.get("created_ts"), "pulled_from": who, "held_by": None,
+                   "came_encrypted": sealed})
         save_state(sid, st)
         pend = BATON_HOME / "pending"
         pend.mkdir(parents=True, exist_ok=True)
@@ -3200,14 +3729,16 @@ def cmd_pull(args):
     say("baton ▸ took over from %s%s\n%s" % (who, "" if sid else " (code + brief, no conversation)", describe(meta, brief)))
     say("")
     if code:
-        tick("code", "%s @ %s%s" % (code.get("branch") or "detached", short(code["head"]),
-                                    " + %d uncommitted file(s), restored unstaged" % len(code["changed"]) if code.get("changed") else ""))
-    tick("your work", next((n for n in notes if "stash" in n), "nothing uncommitted, nothing to put aside"))
+        own = who == cfg["name"]        # --mine: your own handoff, from this or another computer
+        tick("code", "%s in place%s" % ("the code you handed off is" if own else "their code is",
+                                        "; %s uncommitted changes are uncommitted here too" % ("its" if own else "their")
+                                        if code.get("changed") else ""))
+    tick("your work", next((n for n in notes if "stash" in n), "nothing to put aside"))
     for n in notes:
         if "stash" not in n:
             tick("note", n, mark="!")
     if sid:
-        tick("conversation", "imported with paths rewritten for this machine")
+        tick("conversation", "imported, with file paths changed to yours")
     for line in checks_lines(meta.get("checks")):
         bad = " - failed" in line or "edited after" in line or line.startswith("Changed but") or line.startswith("No test")
         tick("checked", line.replace("`", ""), mark="!" if bad else "✓")
@@ -3217,12 +3748,12 @@ def cmd_pull(args):
     if risky:
         tick("review", "these can run code on your machine, look before running anything: %s"
              % ", ".join(risky[:12]) + (" +%d more" % (len(risky) - 12) if len(risky) > 12 else ""), mark="!")
-    tick("undo", "baton undo  (puts everything back the way it was before this pull)", mark="↺")
+    tick("undo", "baton undo  (reverses this pull)", mark="↺")
+    tick("hand back", "when you're done: /handoff in Claude, or baton push%s" % (
+        " (it goes back to %s)" % back_to if back_to else ""), mark="→")
     if sid:
         tick("resume", "cd %s && claude --resume %s" % (shell_quote(str(dest_cwd)), shell_quote(sid)), mark="→")
         say("                  (VS Code: open the folder, then pick it from Claude's past conversations)")
-    tick("hand back", "/handoff in Claude, or baton push%s" % (": it goes back to %s" % back_to if back_to else ""),
-         mark="→")
     if not getattr(args, "branch_as", None) and not os.environ.get("BATON_NIGHT") and os.environ.get("CLAUDE_CODE_REMOTE") != "true":
         # never in watch, night or cloud runs: a teammate's command only runs when a person here says yes
         offer_proof(root, cfg, who, meta, dest_cwd or session_dest(root, meta),
@@ -3268,13 +3799,17 @@ def hand_to_other_agent(root, store, ref, meta, who, brief, notes, target, launc
     native = None
     raw = session_text(store, ref) if meta.get("session") else None
     if meta.get("session") and raw is None:
-        tick("conversation", "encrypted for %s, not you: you got the code and brief"
-             % " and ".join((meta.get("encrypted") or {}).get("to") or ["someone else"]), mark="!")
+        tick("conversation", cant_open(store, dict(meta, encrypted=meta.get("encrypted") or {}), who), mark="!")
     if raw is not None and target in ("codex", "gemini"):
         try:
+            sealed = came_encrypted(store, ref, meta)
+            if sealed:
+                mark_encrypted(meta["session"]["id"])
             native = install_for_agent(target, root, meta, raw, who)
+            crash_point("pull:after-import")
             st = load_state(native[0])      # so handing it back isn't mistaken for a clash with the sender
-            st.update({"pulled_ts": meta.get("created_ts"), "pulled_from": who, "held_by": None})
+            st.update({"pulled_ts": meta.get("created_ts"), "pulled_from": who, "held_by": None,
+                       "came_encrypted": sealed})
             save_state(native[0], st)
             src =agent_name(AGENT_OF_FORMAT.get(session_format(meta), "claude"))
             tick("conversation", "%s session %s%s" % (agent_name(target), short(native[0]),
@@ -3282,7 +3817,7 @@ def hand_to_other_agent(root, store, ref, meta, who, brief, notes, target, launc
         except (OSError, ValueError, BatonError) as e:
             tick("conversation", "couldn't write a %s session (%s); the briefing has the conversation" % (agent_name(target), e), mark="!")
     tick("briefing", str(f))
-    tick("undo", "baton undo  (puts everything back the way it was before this pull)", mark="↺")
+    tick("undo", "baton undo  (reverses this pull)", mark="↺")
     hand_back = "baton push --agent %s" % target if target != "any" else "baton push --agent <your tool> --brief <notes.md>"
     if native:
         tick("resume", native[2], mark="→")
@@ -3330,10 +3865,10 @@ def incoming_preview(root, code):
     out = {"stat": "", "files": [], "collisions": [], "behind": None, "diverged": False}
     if not git_ok("cat-file", "-e", wip + "^{commit}", cwd=root):
         return out
-    out["files"] = [x for x in git("diff", "--name-only", "-z", base, wip, cwd=root).split("\0") if x]
+    out["files"] = [x for x in _untext(git_bytes("diff", "--name-only", "-z", base, wip, cwd=root)).split("\0") if x]
     out["stat"] = git("diff", "--stat", base, wip, cwd=root)
     mine = set()
-    for line in git("status", "--porcelain", "-z", cwd=root).split("\0"):
+    for line in _untext(git_bytes("status", "--porcelain", "-z", cwd=root)).split("\0"):     # git() would strip " M"
         if len(line) > 3:
             mine.add(line[3:])
     out["collisions"] = sorted(set(out["files"]) & mine)
@@ -3355,9 +3890,9 @@ def print_preview(pv, who):
         say("  your branch would fast-forward %d commit(s)" % pv["behind"])
     if pv["diverged"]:
         say("  ! your local branch has commits %s doesn't: pull would stop (or --force keeps yours on a backup branch)" % who)
-    say("  uncommitted changes coming in:" if pv["stat"] else "  no uncommitted changes coming in")
+    say("\n  uncommitted changes coming in:" if pv["stat"] else "\n  no uncommitted changes coming in")
     for line in pv["stat"].splitlines():
-        say("    " + line)
+        say("    " + line.strip())
     if pv["collisions"]:
         say("  ! these are also changed in your working tree (yours would be stashed): " + ", ".join(pv["collisions"][:20]))
 
@@ -3434,7 +3969,7 @@ def cmd_undo(args):
             rmtree(tp.with_suffix(""))
     f.unlink()
     say("baton ▸ undid the pull from %s" % u["who"])
-    tick("code", "back on %s%s" % (old.get("branch") or "detached HEAD", ", your stashed changes re-applied" if u.get("stash") else ""))
+    tick("code", "back on %s%s" % (old.get("branch") or "detached HEAD", ", with your own uncommitted changes" if u.get("stash") else ""))
     if t:
         tick("conversation", "restored your previous copy" if t.get("existed") else "removed the imported copy")
     return 0
@@ -3546,7 +4081,9 @@ def rerun_command(checks):
         return None, "the recorded command was cut short"
     if not TEST_CMD_RX.search(cmd):
         return None, "the recorded command doesn't look like a test run"
-    return cmd, not SIMPLE_TEST_RX.match(cmd) or bool(SHELL_META_RX.search(cmd))
+    # tests/../deploy.sh isn't in tests/, and the shell drops quotes: "../x" is ../x
+    goes_up = ".." in re.split(r"[\s/\\=]", re.sub("[\"']", "", cmd))
+    return cmd, not SIMPLE_TEST_RX.match(cmd) or bool(SHELL_META_RX.search(cmd)) or goes_up
 
 
 def proof_consent(cmd, compound, who, mode):
@@ -3652,6 +4189,22 @@ def comment_proof_on_pr(root, cfg, sender, proof):
     return pr.get("html_url")
 
 
+def shown_commands(root, who=None, cmd=None):
+    """{teammate: the test command of theirs you were last shown in this repo}; with who and cmd, note a new one.
+    Once there is one, `baton verify --yes` won't run a different one."""
+    f = BATON_HOME / "state" / ("verify-shown-%s.json" % project_key(root))
+    try:
+        shown = json.loads(f.read_text(encoding="utf-8"))
+        shown = shown if isinstance(shown, dict) else {}
+    except (OSError, ValueError):
+        shown = {}
+    if who and shown.get(who) != cmd:
+        shown[who] = cmd
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(shown), encoding="utf-8")
+    return shown
+
+
 def offer_proof(root, cfg, who, meta, cwd, mode):
     """After a pickup: offer to re-run the sender's last test command here, and tell them the result."""
     cmd, why = rerun_command(meta.get("checks"))
@@ -3659,6 +4212,7 @@ def offer_proof(root, cfg, who, meta, cwd, mode):
         if mode == "yes":
             tick("verify", "nothing re-run: %s" % why, mark="!")
         return None
+    shown_commands(root, who, cmd)          # every way on from here prints it
     if not proof_consent(cmd, why, who, mode):
         tick("prove it", "baton verify  (re-runs `%s` here and tells %s the result; asks first)" % (cmd, who), mark="→")
         return None
@@ -3715,10 +4269,14 @@ def cmd_verify(args):
     if not cmd:
         say("baton ▸ nothing to re-run: %s." % why)
         return 0
-    if not args.yes and not (tty() and sys.stdout.isatty()):
+    changed = args.yes and shown_commands(root).get(who) not in (None, cmd)     # they pushed again after you read it
+    if changed:
+        say("baton ▸ %s has pushed again since: the command isn't the one you were shown." % who)
+    if changed or not args.yes and not (tty() and sys.stdout.isatty()):
+        shown_commands(root, who, cmd)
         say("baton ▸ %s's last test command:\n      %s\n  It's their command, so baton only runs it when you say so:"
             "  baton verify --yes" % (who, cmd))
-        return 0
+        return 1 if changed else 0
     proof = offer_proof(root, cfg, who, meta, session_dest(root, meta), "yes" if args.yes else "ask")
     return 0 if proof is None or proof["result"] == "passed" else 1
 
@@ -3742,9 +4300,40 @@ def brief_sections(brief):
     return {k: v.strip() for k, v in out.items() if v.strip()}
 
 
+PACKAGE_FILES = ("handoff.json", "brief.md", "conversation.md", "changes.patch", "transcript.jsonl")
+
+
+def package_json(pkg):
+    """handoff.json's text, with a hash of the rest of it, so a later export can tell whether you edited it."""
+    rest = {k: v for k, v in pkg.items() if k != "self_digest"}
+    digest = "sha256:" + hashlib.sha256(json.dumps(rest, indent=2).encode("utf-8")).hexdigest()
+    return json.dumps(dict(rest, self_digest=digest), indent=2) + "\n"
+
+
+def untouched_package_files(d):
+    """What an earlier `export --package` wrote in d and nobody changed since: a newer package may replace it."""
+    try:
+        raw = (d / "handoff.json").read_bytes()
+        pkg = json.loads(raw.decode("utf-8"))
+        if not str(pkg.get("format")).startswith("baton.handoff/"):
+            return set()
+        digests = pkg.get("digests") or {}      # none before 0.12: then nothing shows a file is unedited
+        same = {f for f in PACKAGE_FILES if f in pkg.get("files", []) and (d / f).is_file()
+                and digests.get(f) == file_digest(d / f)}
+        # Up to 0.12.1 handoff.json had no hash of its own, so nothing shows that one is unedited either.
+        return same | ({"handoff.json"} if raw == package_json(pkg).encode("utf-8") else set())
+    except (OSError, ValueError, AttributeError, TypeError):
+        return set()
+
+
 def write_package(root, store, ref, meta, who, brief, out_dir):
     """baton handoff package v1 (see FORMAT.md): readable by any agent or tool, not only Claude Code."""
     out = Path(out_dir)
+    old = untouched_package_files(out)
+    there = [n for n in PACKAGE_FILES if os.path.lexists(str(out / n)) and n not in old]
+    if there:
+        die("%s already has %s, which baton didn't write there or you may have changed since. Pick an empty folder: "
+            "baton export --package <folder>" % (out, ", ".join(there)))
     out.mkdir(parents=True, exist_ok=True)
     code = meta.get("code") or {}
     files = ["handoff.json", "brief.md", "conversation.md"]
@@ -3761,6 +4350,8 @@ def write_package(root, store, ref, meta, who, brief, out_dir):
         write_lf(out / "transcript.jsonl", convo)
         transcript = {"format": session_format(meta), "file": "transcript.jsonl", "session_id": meta["session"]["id"]}
         files.append("transcript.jsonl")
+    for f in old - set(files):          # an earlier package's conversation or patch isn't part of this one
+        (out / f).unlink()
     pkg = {"format": "baton.handoff/v1", "from": meta.get("from"), "to": meta.get("to"),
            "created_at": meta.get("created_at"), "agent": meta.get("agent") or "claude-code",
            "repo": scrub_url(remote_url(root, load_config()["remote"]) or ""),
@@ -3774,7 +4365,7 @@ def write_package(root, store, ref, meta, who, brief, out_dir):
            "digests": {f: file_digest(out / f) for f in files if f != "handoff.json"},
            "source": {"commit": sgit(store, "rev-parse", ref + "^{commit}"),
                       "brief": "HANDOFF.md" if meta.get("has_brief") else None}}
-    (out / "handoff.json").write_text(json.dumps(pkg, indent=2) + "\n", encoding="utf-8")
+    write_lf(out / "handoff.json", package_json(pkg))
     return out
 
 
@@ -3865,7 +4456,10 @@ def check_package(pkg_dir, root=None, store=None):
                 out.append((f, False, "handoff commit %s has no %s, so this file wasn't sent by %s" % (
                     at, "code changes" if f == "changes.patch" else "conversation", sender)))
         elif f not in files:
-            if f not in ("brief.md", "conversation.md"):   # those two are already reported above
+            if f == "transcript.jsonl" and want[f] is None:     # export leaves out what it can't read itself
+                out.append((f, None, "not in this package, and it can't be compared here: the conversation is encrypted "
+                                     "to someone else"))
+            elif f not in ("brief.md", "conversation.md"):   # those two are already reported above
                 out.append((f, False, "missing: handoff commit %s has one, and it was left out of the list" % at))
         elif f not in ok:
             continue
@@ -4027,10 +4621,8 @@ def wake_text(cfg, meta, brief, root, reason, note=None):
     if note:
         lines += ["", "note from %s: %s" % (meta["from"], note)]
     if brief:
-        lines += ["", "brief:", brief.strip()[:6000]]
-    text = "\n".join(lines)
-    if cfg.get("redact", True):
-        text = redact(text, cfg)[0]
+        lines += ["", "brief:", redactor(cfg)(brief).strip()[:6000]]
+    text = redactor(cfg)("\n".join(lines))
     # The routine wraps this in <routine-fire-payload>; never let the text close that wrapper.
     return re.sub(r"(?i)routine-fire-payload", "routine_fire_payload", clean(text))
 
@@ -4097,47 +4689,74 @@ def cmd_gate(args):
     store, metas = fetch_sessions(root, cfg)
     owner = slug(args.owner)
     cands = [(m["created_ts"], who) for who, (_r, m) in metas.items()
-             if m.get("continue") and base_name(who) != owner and not who.endswith(("-night", "-cloud"))]
+             if m.get("continue") and base_name(who) != owner and not who.endswith(("-night", "-cloud"))
+             and meant_for(m, owner)]
     if not cands:
-        print("stop: no 'please continue' handoff waiting")
+        print("stop: no 'please continue' handoff waiting for %s" % owner)
         return 0
-    _, newest = max(cands)
+    pol = read_policy(store, owner)
+    if pol is None and git_ok("--git-dir=%s" % store, "rev-parse", "-q", "--verify", "refs/baton-remote/%s/policy" % owner):
+        print("stop: %s's rules on the repo can't be read" % owner)
+        return 0
+    pol = pol or {}
+    if pol.get("paused"):
+        print("stop: %s has paused runs for teammates" % owner)
+        return 0
+    if cloud_turned_off(pol):
+        print("stop: %s turned this off (baton cloud unannounce)" % owner)
+        return 0
+    allowed = pol.get("cloud_pr_from") or []
+    ok = [c for c in cands if not allowed or base_name(c[1]) in allowed]
+    if not ok:
+        print("stop: %s hasn't allowed %s to start this agent" % (owner, base_name(max(cands)[1])))
+        return 0
+    _, newest = max(ok)
     who = base_name(newest)                  # an ask is a message for <who>'s latest handoff
+    if who in metas and not meant_for(metas[who][1], owner):
+        who = newest                         # ...unless that one is someone else's: then just the message and its code
     message = None
     if newest.endswith("-ask"):
         try:
             message = sgit(store, "cat-file", "blob", metas[newest][0] + ":HANDOFF.md")
         except BatonError:
             message = None
-    pol = read_policy(store, owner) or {}
-    if pol.get("paused"):
-        print("stop: %s has paused runs for teammates" % owner)
-        return 0
-    allowed = pol.get("cloud_pr_from") or []
-    if allowed and base_name(who) not in allowed:
-        print("stop: %s hasn't allowed %s to start this agent" % (owner, base_name(who)))
-        return 0
     caps = dict(pol.get("default") or {})
     caps.update((pol.get("lend") or {}).get(base_name(who)) or {})
     ref = "refs/heads/claude/baton/%s-cloud-runs" % owner
     url = store_remote(store, root, cfg)
-    _run_git(["--git-dir=%s" % store, "fetch", "-q", url, "+%s:refs/baton-runs/%s" % (ref, owner)],
-             None, net_env(root), None, NET_TIMEOUT, True)
-    try:
-        ledger = json.loads(sgit(store, "cat-file", "blob", "refs/baton-runs/%s:runs.json" % owner))
-    except (BatonError, ValueError):
-        ledger = {}
-    today = dt.date.today().isoformat()
-    done = int(((ledger.get(today) or {}) if isinstance(ledger, dict) else {}).get(base_name(who), 0))
-    limit = caps.get("runs_per_day")
-    if isinstance(limit, (int, float)) and done >= limit:
-        print("stop: %s's %d cloud run(s) for today are used" % (base_name(who), int(limit)))
-        return 0
-    ledger = {today: dict((ledger.get(today) or {}) if isinstance(ledger, dict) else {})}
-    ledger[today][base_name(who)] = done + 1
-    commit = write_bundle_commit(store, root, {"runs.json": json.dumps(ledger).encode()}, "baton cloud runs")
-    _run_git(["--git-dir=%s" % store, "push", "-q", "--no-verify", url, "+%s:%s" % (commit, ref)],
-             None, net_env(root), None, NET_TIMEOUT, True)
+    local = "refs/baton-runs/%s" % owner
+    for tries_left in (4, 3, 2, 1, 0):
+        today = dt.date.today().isoformat()
+        try:
+            seen, ledger = "", {}               # no such branch: no run counted yet
+            if sgit(store, "ls-remote", url, ref, timeout=NET_TIMEOUT, env=net_env(root)).strip():
+                sgit(store, "fetch", "-q", url, "+%s:%s" % (ref, local), timeout=NET_TIMEOUT, env=net_env(root))
+                seen = sgit(store, "rev-parse", local)
+                ledger = json.loads(sgit(store, "cat-file", "blob", local + ":runs.json"))
+            counts = ledger.get(today, {})
+            done = counts.get(base_name(who), 0)
+            if type(done) is not int or done < 0:
+                raise ValueError("not a count")
+        except (BatonError, ValueError, AttributeError):
+            print("stop: can't read how many runs %s's cloud agent did today (if this keeps happening, delete the branch %s "
+                  "to start the count again)" % (owner, ref[len("refs/heads/"):]))
+            return 0
+        limit = caps.get("runs_per_day")
+        if isinstance(limit, (int, float)) and done >= limit:
+            print("stop: %s's %d cloud run(s) for today are used" % (base_name(who), int(limit)))
+            return 0
+        ledger = {today: dict(counts, **{base_name(who): done + 1})}
+        # Unique, or two runs in the same second would write the same commit and both count as the one that got in.
+        commit = write_bundle_commit(store, root, {"runs.json": json.dumps(ledger).encode()},
+                                     "baton cloud runs %s" % uuid.uuid4().hex)
+        try:                # no "+" on the refspec: it would switch the lease off
+            sgit(store, "push", "-q", "--no-verify", "--force-with-lease=%s:%s" % (ref, seen), url,
+                 "%s:%s" % (commit, ref), timeout=NET_TIMEOUT, env=net_env(root))
+            break
+        except BatonError as e:
+            if not (tries_left and POLICY_MOVED_RX.search(str(e))):     # else another run got in first: count again
+                print("stop: couldn't count this run against %s's daily limit" % owner)
+                return 0
     print("go %s" % who)
     if message:
         print("message from %s: %s" % (who, clean(message).strip()[:1500]))
@@ -4176,21 +4795,32 @@ def cmd_cloud(args):
         delete_legacy_cloud_token(cfg)
         repos = policy_repos(cfg)
         for root in repos:
-            publish_policy(root, cfg)
+            publish_policy(root, cfg, changed={"cloud_pr_from": who})
         if not repos:
             die("run this inside the repo you share with your teammate.")
         say("baton ▸ your cloud agent now takes %s's 'please continue' handoffs. Nothing secret was shared: their"
             " baton labels their handoff PR, and your routine's GitHub trigger does the rest." % (", ".join(who) or "teammates'"))
         return 0
     if args.action in ("unannounce", "disconnect"):
-        cfg["cloud_pr_from"] = []
+        cfg["cloud_pr_from"] = [NOBODY]
         save_config(cfg)
         delete_legacy_cloud_token(cfg)
-        for root in policy_repos(cfg):
-            publish_policy(root, cfg)
-        say("baton ▸ your cloud agent no longer takes teammates' handoffs. To stop it fully, delete its GitHub trigger "
-            "(or the routine) at claude.ai/code/routines.")
-        return 0
+        repos = policy_repos(cfg)
+        shared = [r for r in repos if publish_policy(r, cfg, changed={"cloud_pr_from": [NOBODY]})]
+        if shared:
+            say("baton ▸ your cloud agent no longer takes teammates' handoffs on %s. To stop it fully, delete its GitHub "
+                "trigger (or the routine) at claude.ai/code/routines." % ", ".join(r.name for r in shared))
+        missed = [r.name for r in repos if r not in shared]
+        if missed:
+            say("  ! it can still take them on %s: this couldn't be shared there. Run it again once that works."
+                % ", ".join(missed))
+        elsewhere = still_announced(cfg, [remote_url(r, cfg["remote"]) for r in repos])
+        if elsewhere:
+            say("  ! as far as this computer knows it still takes them on %s: run this inside your clone of it too."
+                % ", ".join(scrub_url(u) for u in elsewhere))
+        if not repos:
+            die("saved here only, NOT shared, so your cloud agent still takes them: run this inside the repo you share.")
+        return 1 if missed else 0
     if args.action == "remove":
         cfg.get("wake", {}).pop(slug(args.name or ""), None)
         save_config(cfg)
@@ -4256,6 +4886,10 @@ def cmd_wake(args):
         die("no cloud agent registered%s. Your teammate runs `baton cloud prompt` to set one up."
             % (" for " + args.name if args.name else ""))
     for name in targets:
+        if not meant_for(meta, name):       # their agent would stop: it only takes handoffs to them
+            say("baton ▸ didn't wake %s's cloud agent: your last handoff is for %s. To hand it to %s:  baton push --to %s --wake"
+                % (name, meta["to"], name, name))
+            continue
         try:
             fetch_sessions(root, cfg)
         except BatonError:
@@ -4524,7 +5158,7 @@ def cmd_doctor(args):
     install_ok = (CLAUDE_HOME / "settings.json").exists() and str(SELF) in (CLAUDE_HOME / "settings.json").read_text(encoding="utf-8")
     say("baton %s doctor" % VERSION)
     check(install_ok, "Claude Code hooks + statusline", "" if install_ok else "not installed", "run: baton setup")
-    check(bool(shutil.which("gh")) or None, "GitHub CLI", "" if shutil.which("gh") else "needed to confirm GitHub repos are private before pushing")
+    check(bool(shutil.which("gh")) or None, "GitHub CLI", "" if shutil.which("gh") else "not installed (optional: makes the private-repo check more reliable)")
     bad = []
     for r in roots:
         say("")
@@ -4764,8 +5398,10 @@ def night_worktree(root, who):
     return wt
 
 
-def readable_event(line):
-    """Turn one line of `claude -p --output-format stream-json` into short human-readable lines."""
+def readable_event(line, cfg):
+    """Turn one line of `claude -p --output-format stream-json` into short human-readable lines, always redacted."""
+    def scrub(t):
+        return redact(clean(str(t)), cfg)[0]
     try:
         ev = json.loads(line)
     except ValueError:
@@ -4778,11 +5414,11 @@ def readable_event(line):
             if not isinstance(part, dict):
                 continue
             if part.get("type") == "text" and (part.get("text") or "").strip():
-                out.append("claude: " + clean(part["text"]).strip()[:600])
+                out.append("claude: " + scrub(part["text"]).strip()[:600])
             elif part.get("type") == "tool_use":
                 inp = part.get("input") or {}
                 hint = inp.get("command") or inp.get("file_path") or inp.get("description") or inp.get("pattern") or ""
-                out.append("  → %s %s" % (part.get("name"), clean(str(hint)).splitlines()[0][:160] if hint else ""))
+                out.append("  → %s %s" % (part.get("name"), scrub(hint).splitlines()[0][:160] if hint else ""))
     elif t == "user":
         for part in (ev.get("message") or {}).get("content") or []:
             if isinstance(part, dict) and part.get("type") == "tool_result" and part.get("is_error"):
@@ -4793,8 +5429,8 @@ def readable_event(line):
         if isinstance(u, (int, float)) and info.get("rateLimitType"):
             out.append("  (usage: %s %d%%)" % (info["rateLimitType"].replace("_", "-"), u * 100 if u <= 1.5 else u))
     elif t == "result":
-        out.append("result: " + clean(str(ev.get("result") or ev.get("subtype") or "done"))[:600])
-    return [redact(l)[0] for l in out]
+        out.append("result: " + scrub(ev.get("result") or ev.get("subtype") or "done")[:600])
+    return [redact(l, cfg)[0] for l in out]
 
 
 def publish_live(root, cfg, live):
@@ -4814,7 +5450,7 @@ def publish_live(root, cfg, live):
         pass
 
 
-def run_night_shift(root, cfg, who, meta, claude_bin, message=None, resume=None, ref=None):
+def run_night_shift(root, cfg, who, meta, claude_bin, message=None, resume=None, ref=None, pull_from=None):
     """Pull a 'please continue' handoff into a side worktree and let your own Claude take it from there.
     With `resume` (a previous run's {sid, wt, branch}) and a `message`, continue that run's conversation instead."""
     cfg_me = cfg["name"]
@@ -4838,7 +5474,7 @@ def run_night_shift(root, cfg, who, meta, claude_bin, message=None, resume=None,
             sid = resume.get("sid")
             lf.write("continuing the previous night run (session %s)\n" % sid)
         else:
-            p = subprocess.run(self_cmd() + ["pull", "--from", who, "--force", "--branch-as", branch],
+            p = subprocess.run(self_cmd() + ["pull", "--from", pull_from or who, "--force", "--branch-as", branch],
                                cwd=str(wt), stdout=lf, stderr=lf, env=env)
             if p.returncode != 0:
                 lf.write("pull failed\n")
@@ -4880,7 +5516,7 @@ def run_night_shift(root, cfg, who, meta, claude_bin, message=None, resume=None,
         reader = threading.Thread(target=lambda: [q_lines.put(l) for l in proc.stdout] and None, daemon=True)
         reader.start()
         live = {"who": who, "by": cfg_me, "started": time.time(), "status": "running", "branch": branch,
-                "lines": ["%s's Claude picked up %s's work%s" % (cfg_me, who, " with a message: " + clean(message)[:200]
+                "lines": ["%s's Claude picked up %s's work%s" % (cfg_me, who, " with a message: " + redact(clean(message), cfg)[0][:200]
                                                                    if message else "")]}
         publish_live(root, cfg, live)
         last_live, new_lines = time.time(), 0
@@ -4889,7 +5525,7 @@ def run_night_shift(root, cfg, who, meta, claude_bin, message=None, resume=None,
                 line = q_lines.get(timeout=1)
                 lf.write(line)
                 meter.feed(line)
-                rl = readable_event(line)
+                rl = readable_event(line, cfg)
                 live["lines"] += rl
                 new_lines += len(rl)
             except queue.Empty:
@@ -5025,33 +5661,146 @@ def private_enough(root, cfg):
         return False
 
 
-def publish_policy(root, cfg):
-    """Put your lending rules on the repo, so teammates' baton respects them before waking your cloud agent."""
+# git's words for "the ref isn't what you expected": from the lease check, or from a server that got two pushes at once
+POLICY_MOVED_RX = re.compile(r"stale info|cannot lock ref|failed to update ref|incorrect old value|already exists", re.I)
+
+
+def pause_now(cfg, pol):
+    """(paused, since): this machine's own setting or the published one, whichever was set last.
+    A published pause with no time (an older baton wrote it) counts until the next --resume."""
+    here, there = (t if finite(t) else 0 for t in (cfg.get("lend_paused_at"), pol.get("paused_at")))
+    ours, theirs = bool(cfg.get("lend_paused")), bool(pol.get("paused"))
+    if here == there or (theirs and not there):
+        return ours or theirs, max(here, there)
+    return (ours, here) if here > there else (theirs, there)
+
+
+def paused_on(root, cfg):
+    """Are teammate runs paused here, as far as this machine knows without asking the remote?"""
+    return pause_now(cfg, read_policy(store_for(root), cfg["name"]) or {})[0]
+
+
+def rules_to_publish(old, mine, changed, elsewhere):
+    """Your lending rules (all but the pause) as they should stand on the repo. old: what's there; mine: this
+    machine's config. elsewhere: another machine of yours publishes too, so what's there may be newer than this
+    machine's config: keep it, apart from what this command `changed`."""
+    if not elsewhere:
+        return dict(mine)
+    rules = {k: old[k] if isinstance(old.get(k), type(mine[k])) else mine[k] for k in mine}
+    if "cloud_pr_from" in changed:
+        rules.update((k, mine[k]) for k in ("cloud_pr", "cloud_pr_from"))
+    rules["lend"] = {w: e for w, e in rules["lend"].items() if isinstance(e, dict)}
+    for who, caps in (changed.get("lend") or {}).items():
+        rules["lend"][who] = dict(rules["lend"].get(who) or {}, **caps)
+    return rules
+
+
+def publish_policy(root, cfg, key_only=False, tries=3, changed=None, retry=False):
+    """Put your lending rules on the repo, so teammates' baton respects them before waking your cloud agent.
+    Your encryption key travels with them. key_only: rules you already published (maybe from another machine) stay.
+    changed: the rules this command set, see rules_to_publish. Its "paused" always takes effect.
+    True if they're on the repo now."""
     if not private_enough(root, cfg):
         say("  · not shared on %s (baton only writes to repos it can confirm are private)" % root.name)
         return
-    policy = {"name": cfg["name"], "ts": time.time(), "paused": bool(cfg.get("lend_paused")),
-              "lend": cfg.get("lend") or {}, "default": cfg.get("lend_default") or {},
-              "cloud_pr": bool(cfg.get("cloud_pr_from")), "cloud_pr_from": cfg.get("cloud_pr_from") or [],
-              "age": my_age_key(), "machine": key_machine()}
+    changed = changed or {}
+    mine = {"lend": cfg.get("lend") or {}, "default": cfg.get("lend_default") or {},
+            "cloud_pr": bool(cfg.get("cloud_pr_from")) and not cloud_turned_off(cfg),
+            "cloud_pr_from": cfg.get("cloud_pr_from") or []}
+    policy = dict(mine, name=cfg["name"], ts=time.time(), age=my_age_key(), machine=key_machine())
     try:
         store = store_for(root)
         try:    # keep the keys your other machines published; add or refresh this one's
-            fetch_sessions(root, cfg)
-            prev = (read_policy(store, cfg["name"]) or {}).get("machines")
+            metas = fetch_sessions(root, cfg)[1]
         except BatonError:
-            prev = None
+            if key_only:
+                raise           # never replace rules we couldn't read
+            metas = {}
+        # The version we build on, noted before reading it: the push below only replaces exactly this one.
+        seen = sgit(store, "for-each-ref", "--format=%(objectname)", "refs/baton-remote/%s/policy" % cfg["name"])
+        old = read_policy(store, cfg["name"])
+        if old is None and key_only and seen:
+            die("the lending rules you published there can't be read, so they were left alone (to replace them "
+                "with this machine's: baton lend <teammate>)")
+        old = old or {}
+        prev = old.get("machines")
         machines = {m: v for m, v in (prev.items() if isinstance(prev, dict) else ())
                     if isinstance(v, dict) and m != key_machine()}
+        # Every machine that ever published here, with or without a key ("machines" lists only those with one)
+        listed = old.get("publishers") if isinstance(old.get("publishers"), list) else []
+        others = set(machines) | {m for m in listed + [old.get("machine")] if isinstance(m, str)}
+        if old and not old.get("machine"):
+            others.add("earlier")       # written by a baton that didn't say which machine it was on
+        others = sorted(others - {key_machine()})
+        policy["publishers"] = others[:20] + [key_machine()]
+        if key_only:
+            policy.update((k, old[k]) for k in mine if k in old)
+        else:
+            policy.update(rules_to_publish(old, mine, changed, bool(others)))
+        policy["paused"], policy["paused_at"] = pause_now({} if key_only and old else cfg, old)
+        # This command's pause or resume counts, as the latest one even if the other machine's clock runs ahead. Only a
+        # pause that landed while we were publishing (so on a retry) beats a resume.
+        if "paused" in changed and not (retry and policy["paused"]):
+            before = old.get("paused_at") if finite(old.get("paused_at")) else 0
+            policy.update(paused=changed["paused"], paused_at=max(policy["paused_at"], before + 0.001))
         if policy["age"]:
+            # A machine that only ever pushed has its key in your latest handoff, which counts only while no machine
+            # is listed here: list it too, or this one would hide it. Unless it's a key this machine has or had.
+            earlier = published_keys(store, metas, cfg["name"]).get("legacy")
+            if earlier and earlier[0] == policy["age"]:
+                machines.pop("legacy", None)
+            elif earlier:
+                listed = (machines.get("legacy") or {}).get("age") == earlier[0]
+                machines["legacy"] = {"age": earlier[0], "label": "earlier machine"}
+                own = my_age_keys()     # None: can't tell whose it is. Listed, it stays; if not, publishing would hide it
+                if own is None and not listed:
+                    die("a key file in %s can't be read, so the repo was left as it was. Try again; if that doesn't "
+                        "help, move the broken age-key-retired-*.txt out of that folder (`age-keygen -y <file>` finds it)"
+                        % BATON_HOME)
+                if own and earlier[0] in own:
+                    del machines["legacy"]
             machines[key_machine()] = {"age": policy["age"], "label": nodename()[:40]}
         policy["machines"] = machines
+        stranger = "legacy" in machines
         commit = write_bundle_commit(store, root, {"policy.json": json.dumps(policy).encode()}, "baton policy")
-        sgit(store, "push", "-q", "--no-verify", store_remote(store, root, cfg),
-             "+%s:refs/baton/%s/policy" % (commit, cfg["name"]), timeout=NET_TIMEOUT, env=net_env(root))
-        say("  ✓ shared with your teammates on %s" % root.name)
+        ref = "refs/baton/%s/policy" % cfg["name"]      # no "+" on the refspec: it would switch the lease off
+        sgit(store, "push", "-q", "--no-verify", "--force-with-lease=%s:%s" % (ref, seen),
+             store_remote(store, root, cfg), "%s:%s" % (commit, ref), timeout=NET_TIMEOUT, env=net_env(root))
+        sgit(store, "update-ref", "refs/baton-remote/%s/policy" % cfg["name"], commit)      # what a fetch would now find
+        say("  ✓ your encryption key is on %s, so handoffs to you can be encrypted" % root.name if key_only else
+            "  ✓ shared with your teammates on %s" % root.name)
+        if stranger:
+            say("  · a machine that never ran setup already uses the name %s here, and new teammates will encrypt to its key "
+                "too. Not yours? Then someone else has your name: pick another with  baton setup --name <name>" % cfg["name"])
+        trusted = set((load_known_keys().get(base_name(cfg["name"])) or {}).values())
+        waiting = sorted(clean(str(v.get("label") or m))[:40] for m, v in machines.items() if isinstance(v, dict)
+                         and m not in (key_machine(), "legacy") and v.get("age") not in trusted)
+        if waiting and not stranger and shutil.which("age"):
+            say("  · your other machine (%s) has a key here too. To encrypt the handoffs between your machines, run on "
+                "each:  baton keys trust %s" % (", ".join(waiting), base_name(cfg["name"])))
+        if policy["paused"] and not cfg.get("lend_paused"):
+            say("  · teammate runs are still paused on %s, set earlier or on another machine (baton lend --resume)" % root.name)
+        return True
     except BatonError as e:
-        say("  ! couldn't share it on %s: %s" % (root.name, str(e).splitlines()[0]), err=True)
+        if tries > 1 and POLICY_MOVED_RX.search(str(e)):    # another machine of yours published meanwhile: add to that
+            return publish_policy(root, cfg, key_only, tries - 1, changed, True)
+        say("  ! couldn't share %s on %s: %s" % ("your encryption key" if key_only else "it", root.name,
+                                                 str(e).splitlines()[0]), err=True)
+
+
+def still_announced(cfg, covered):
+    """Remotes, apart from `covered`, where your rules as last fetched here announce your cloud agent."""
+    out = []
+    for store in sorted((BATON_HOME / "stores").glob("*.git")):
+        url = _run_git(["--git-dir=%s" % store, "config", "--get", "remote.origin.url"], None, None, None, None, True).stdout.strip()
+        if url and url not in covered and url not in out and (read_policy(store, cfg["name"]) or {}).get("cloud_pr"):
+            out.append(url)
+    return out
+
+
+def cloud_turned_off(rules):
+    """`baton cloud unannounce`, in a config or a published policy. An empty list only means never announced."""
+    return isinstance(rules.get("cloud_pr_from"), list) and NOBODY in rules["cloud_pr_from"]
 
 
 def read_policy(store, who):
@@ -5235,6 +5984,8 @@ def cloud_wake_refusal(root, cfg, name):
         return None
     if pol.get("paused"):
         return "%s has paused runs for teammates" % name
+    if cloud_turned_off(pol):
+        return "%s turned it off (baton cloud unannounce)" % name
     caps = dict(pol.get("default") or {})
     caps.update((pol.get("lend") or {}).get(base_name(cfg["name"])) or {})
     limit = caps.get("runs_per_day")
@@ -5337,31 +6088,32 @@ class UsageMeter:
 
 
 def cmd_lend(args):
-    cfg = load_config()
+    cfg, changed = load_config(), {}
     if args.who:
         who = slug(args.who)
-        entry = dict((cfg.get("lend") or {}).get(who) or {})
-        if args.off:
-            entry = {"five_hour": 0, "seven_day": 0, "runs_per_day": 0}
+        caps = {"five_hour": 0, "seven_day": 0, "runs_per_day": 0} if args.off else {}
         for key, val in (("five_hour", args.session), ("seven_day", args.weekly), ("runs_per_day", args.runs_per_day)):
             if val is not None:
-                entry[key] = val
-        cfg.setdefault("lend", {})[who] = entry
+                caps[key] = val
+        cfg.setdefault("lend", {})[who] = dict((cfg.get("lend") or {}).get(who) or {}, **caps)
+        changed["lend"] = {who: caps}
     if args.ceiling is not None:
         cfg["lend_ceiling"] = args.ceiling
     if args.pause or args.resume:
-        cfg["lend_paused"] = bool(args.pause)
+        cfg["lend_paused"] = changed["paused"] = bool(args.pause)
+        cfg["lend_paused_at"] = time.time()
     if args.who or args.ceiling is not None or args.pause or args.resume:
         save_config(cfg)
         repos = policy_repos(cfg)
         for root in repos:
-            publish_policy(root, cfg)
+            publish_policy(root, cfg, changed=changed)
         if not repos:
             say("  ! saved here only, NOT shared with teammates: run this inside your shared repo "
                 "(or start `baton watch` there first, so baton knows which repos to share it on).")
     ledger, usage = load_ledger(), latest_usage()
     say("baton ▸ how much of your Claude usage teammates' night runs may use (baton watch)")
-    if cfg.get("lend_paused"):
+    repos = policy_repos(cfg)
+    if any(paused_on(r, cfg) for r in repos) if repos else cfg.get("lend_paused"):
         say("  PAUSED    no teammate runs at all, local or cloud (baton lend --resume)")
     say("  ceiling   never run while your own usage is at %s%% or more" % cfg.get("lend_ceiling"))
     if usage:
@@ -5467,6 +6219,13 @@ def read_status(store, who):
 def base_name(name):
     """leo-ask / leo-night are leo for routing, caps and policy."""
     return re.sub(r"-(ask|night)$", "", name or "")
+
+
+def meant_for(meta, me):
+    """May `me`'s agent take this handoff? One that names nobody is for whoever takes its sender's work."""
+    def person(name):
+        return re.sub(r"-(ask|night|cloud)$", "", slug(name))
+    return not meta.get("to") or person(meta["to"]) == person(me)
 
 
 def route_for(store, cfg, who, has_cloud=None):
@@ -5713,7 +6472,9 @@ def cmd_inbox(args):
         if row.get("follow"):
             return main(["follow", row["follow"]])
         if row["status"] == "sent":
-            die("that's your own handoff; nothing to pick up.")
+            die("that's your own handoff; nothing to pick up.%s" % (
+                " If you made it on your other computer, take it over in %s with:  baton pull --mine" % row["repo"]
+                if row["who"] == cfg["name"] else ""))
         return main(["pull", "--from", row["who"]] + (["--force"] if args.force else []))
     rows = inbox_rows(cfg)
     last_f.parent.mkdir(parents=True, exist_ok=True)
@@ -5845,8 +6606,7 @@ CURRENT_RUN = []        # the night run's claude process, so a dying watcher can
 def cmd_watch(args):
     import signal
     if ON_WINDOWS:      # it runs Claude unattended in process groups and installs as a launchd/systemd service
-        die("`baton watch` (the background watcher that picks up and runs handoffs for you) needs macOS or Linux; "
-            "on Windows, run it inside WSL. Everything else works here: push, inbox, pull, view, try.")
+        die(WATCH_ON_WINDOWS)
     cfg = load_config()
     if args.install or args.uninstall:
         return watch_service(cfg, args)
@@ -5881,6 +6641,10 @@ def _watch_loop(args, cfg, roots, names, claude_bin):
     watch_names = names + ["%s-ask" % n for n in names]
     last_beacon, last_busy, deferred_msg = 0, None, {}
     while True:
+        try:
+            cfg = load_config()     # `baton lend` while we run: a pause, a resume or a new limit counts from now on
+        except BatonError:          # caught halfway through being saved: next time
+            pass
         busy = system_busy(cfg)
         busy_key = (busy or "").split(" (")[0]          # "CPU is busy (load 0.91)" -> "CPU is busy"
         if not args.dry_run and (time.time() - last_beacon > 600 or busy_key != last_busy):
@@ -5935,6 +6699,10 @@ def _watch_loop(args, cfg, roots, names, claude_bin):
                     done("baton ▸ new handoff from %s in %s (not asking to continue; `baton pull` when you're back)"
                          % (who, root.name))
                     continue
+                if not meant_for(meta, cfg["name"]):
+                    done("baton ▸ %s's handoff is for %s, not you (%s): not starting your Claude"
+                         % (base, meta["to"], cfg["name"]))
+                    continue
                 if meta.get("route") == "none":
                     done("baton ▸ %s's handoff wasn't sent to anyone (%s)" % (base, meta.get("route_why") or ""))
                     continue
@@ -5946,16 +6714,31 @@ def _watch_loop(args, cfg, roots, names, claude_bin):
                         wait(who, "meant for your cloud agent; running it here if that didn't happen in 10 minutes")
                         continue
                     say("baton ▸ %s's cloud wake never happened, so your machine takes it" % base)
-                why = lend_refusal(cfg, base) or system_busy(cfg)      # fresh checks right before running
+                mine = dict(cfg, lend_paused=paused_on(root, cfg))     # maybe paused or resumed on your other machine
+                why = lend_refusal(mine, base) or system_busy(cfg)      # fresh checks right before running
                 if why:
                     wait(who, why)
+                    continue
+                last = (st.get("last_night") or {}).get(base)
+                try:
+                    if last:
+                        os.stat(last["wt"])
+                        if who.endswith("-ask") and not os.access(last["wt"], os.R_OK | os.W_OK | os.X_OK):
+                            raise PermissionError("no permission: %s" % last["wt"])     # a message runs in that folder
+                except (FileNotFoundError, NotADirectoryError):
+                    last = None                         # its worktree is gone: nothing to continue, so pull afresh
+                except OSError as e:                    # it's there but can't be read now: keep the handoff for later
+                    wait(who, "can't open the folder of the last run for them (%s)" % e)
                     continue
                 ask = None
                 if who.endswith("-ask"):
                     try:
                         ask = sgit(store, "cat-file", "blob", metas[who][0] + ":HANDOFF.md")
-                    except BatonError:
-                        ask = "(empty message)"
+                        if not ask.strip():
+                            die("it's empty")
+                    except BatonError as e:
+                        wait(who, "can't read their message (%s)" % str(e).splitlines()[0])
+                        continue
                 if args.dry_run:
                     say("baton ▸ %s %s (dry run: would start your Claude now)" % (
                         base, "sent a message" if ask else "handed off and asked to keep going"))
@@ -5963,14 +6746,16 @@ def _watch_loop(args, cfg, roots, names, claude_bin):
                 done()                                   # recorded before the run: a crash never re-runs it
                 say("baton ▸ %s %s: starting your Claude on it" % (
                     base, "sent a message" if ask else "handed off and asked to keep going"))
-                last = (st.get("last_night") or {}).get(base)
-                run_meta, run_who = meta, who
+                run_meta, run_who, pull_from = meta, who, None
                 if ask and not last and base in metas:
-                    run_meta, run_who = metas[base][1], base      # no conversation yet: start from their latest
+                    if meant_for(metas[base][1], cfg["name"]):
+                        run_meta, run_who = metas[base][1], base      # no conversation yet: start from their latest
+                    else:
+                        pull_from = who                 # their latest is someone else's: just the message and its code
                 try:
-                    result = run_night_shift(root, cfg, run_who, run_meta, claude_bin, message=ask,
+                    result = run_night_shift(root, mine, run_who, run_meta, claude_bin, message=ask,
                                              resume=last if ask else None,
-                                             ref=metas[run_who][0] if run_who in metas else None)
+                                             ref=metas[run_who][0] if run_who in metas else None, pull_from=pull_from)
                 except BatonError as e:
                     say("  couldn't run it: %s" % str(e).splitlines()[0])
                     notify("baton", "Night shift for %s couldn't run: %s" % (base, str(e).splitlines()[0]))
@@ -6005,8 +6790,78 @@ def watch_path_env():
     return os.pathsep.join(out)
 
 
+WATCH_ON_WINDOWS = ("`baton watch` (the background watcher that picks up and runs handoffs for you) needs macOS or Linux; "
+                    "on Windows, run it inside WSL. Everything else works here: push, inbox, pull, view, try.")
+
+
+def watch_service_file():
+    return HOME / ("Library/LaunchAgents/dev.baton.watch.plist" if sys.platform == "darwin" else
+                   ".config/systemd/user/baton-watch.service")
+
+
+def watcher_pid():
+    """The process of the `baton watch` running on this computer, or None."""
+    try:
+        pid = int(Lock("watcher").path.read_text(encoding="utf-8").strip() or 0)
+    except (OSError, ValueError):
+        return None
+    return pid if pid and Lock._alive(pid) else None
+
+
+def continuing_here(cfg):
+    """What an earlier yes on this computer left on, in words; "" if nothing."""
+    on = ["the background watcher"] if watch_service_file().exists() else \
+         ["a `baton watch` you started (only Ctrl-C in its window stops that)"] if watcher_pid() else []
+    # Unannounced here, but a repo still announces it: that never got there, or another machine announced it since
+    if cfg.get("cloud_pr_from") is not None and (not cloud_turned_off(cfg) or still_announced(cfg, [])):
+        on.append("your cloud agent")
+    return " and ".join(on)
+
+
+def announced_elsewhere(cfg):
+    """If this computer never announced your cloud agent but your rules on a repo do (you did, on another machine), say
+    so and how to turn it off. That one isn't this computer's to turn off unasked. True if so."""
+    if cfg.get("cloud_pr_from") is not None:
+        return False
+    root = find_git_root(Path(os.getcwd()))
+    if root and private_enough(root, cfg):
+        try:
+            fetch_sessions(root, cfg)           # the rules as they are now
+        except BatonError:
+            pass                                # as last fetched, then
+    where = still_announced(cfg, [])
+    if where:
+        say("  ! your cloud agent still takes teammates' handoffs on %s: you turned that on from another machine. To turn "
+            "it off, run `baton cloud unannounce` inside your clone of it." % ", ".join(scrub_url(u) for u in where))
+    return bool(where)
+
+
+def stop_continuing(cfg):
+    """"Not now" also stops what an earlier yes on this computer started: the background watcher and the cloud agent."""
+    if watch_service_file().exists():
+        watch_service(cfg, argparse.Namespace(install=False, uninstall=True, repo=None, frm=None, interval=120))
+        say("  turn it back on with: baton setup --continue local")
+    for _ in range(25):                         # a watcher that was just stopped needs a moment to go
+        pid = watcher_pid()
+        if not pid:
+            break
+        time.sleep(0.2)
+    else:
+        say("  ! a `baton watch` is still running on this computer (process %d) and can start your Claude: stop it with "
+            "Ctrl-C in its window" % pid)
+    if cfg.get("cloud_pr_from") is not None:    # also when unannounced here: that may never have reached the repo
+        try:
+            cmd_cloud(argparse.Namespace(action="unannounce"))
+        except BatonError as e:
+            say("  ! %s" % e)
+    else:
+        announced_elsewhere(cfg)
+
+
 def watch_service(cfg, args):
     """Run `baton watch` in the background at login (macOS launchd / Linux systemd user unit)."""
+    if ON_WINDOWS:
+        die(WATCH_ON_WINDOWS)
     repos = [str(find_git_root(Path(r).expanduser()) or Path(r).expanduser()) for r in (args.repo or [os.getcwd()])]
     names = [slug(n) for n in (args.frm or ([cfg["partner"]] if cfg.get("partner") else []))]
     if not args.uninstall:
@@ -6023,9 +6878,10 @@ def watch_service(cfg, args):
     for n in names:
         argv += ["--from", n]
     if sys.platform == "darwin":
-        plist = HOME / "Library" / "LaunchAgents" / "dev.baton.watch.plist"
+        plist = watch_service_file()
         if args.uninstall:
-            subprocess.run(["launchctl", "unload", str(plist)], capture_output=True)
+            if not os.environ.get("BATON_DRY_SERVICE"):
+                subprocess.run(["launchctl", "unload", str(plist)], capture_output=True)
             if plist.exists():
                 plist.unlink()
             say("baton ▸ stopped the background watcher")
@@ -6048,9 +6904,10 @@ def watch_service(cfg, args):
             subprocess.run(["launchctl", "load", str(plist)], capture_output=True)
         say("baton ▸ background watcher running (starts at login): %s" % plist)
     else:
-        unit = HOME / ".config" / "systemd" / "user" / "baton-watch.service"
+        unit = watch_service_file()
         if args.uninstall:
-            subprocess.run(["systemctl", "--user", "disable", "--now", "baton-watch"], capture_output=True)
+            if not os.environ.get("BATON_DRY_SERVICE"):
+                subprocess.run(["systemctl", "--user", "disable", "--now", "baton-watch"], capture_output=True)
             if unit.exists():
                 unit.unlink()
             say("baton ▸ stopped the background watcher")
@@ -6106,8 +6963,9 @@ If the user gave a pickup link (a handoff PR, a github.com/.../tree/baton/<name>
 `__BATON__ pull <link>` instead of steps 1-2: it finds their clone of that repo, or clones it, and picks up there.
 
 1. Run `__BATON__ pull --info` (add `--from <name>` if the user named someone) and show the user what is waiting.
+   If they mean their own work from their other computer, add `--mine` (`__BATON__ pull --mine --info`).
 2. If `git status --porcelain` shows local changes, say that baton will stash them, then run `__BATON__ pull`
-   (same `--from`).
+   (same `--from` or `--mine`).
 3. Summarise the brief in a few lines. Tell the user the full conversation was imported: to continue *that*
    conversation (with all its context), run the printed `claude --resume <id>` command, or open it from the
    past-conversations list in the VS Code extension. Offer to start on the first next step here as well.
@@ -6116,7 +6974,66 @@ If the user gave a pickup link (a handoff PR, a github.com/.../tree/baton/<name>
 
 def is_ours(cmd):
     return str(SELF) in (cmd or "") or bool(
-        re.search(r"(^|/)baton['\"]?\s+(statusline|snapshot|push|hook)\b", cmd or ""))
+        re.search(r"(^|[/\\])baton(\.exe)?['\"]?\s+(statusline|snapshot|push|hook)\b", cmd or "", re.I))
+
+
+# A line every released version of each skill has: how baton tells its own file from one you wrote. Never reword them.
+SKILL_MARKS = {"handoff": "Hand this session off with baton. Extra instructions from the user:",
+               "pickup": "Pick up a teammate's handoff with baton. Extra instructions from the user:",
+               "baton": "baton moves work between teammates and their AI tools through the team's private git repo."}
+
+
+def read_skill(folder, name):
+    """(text, is it baton's?) of the skill called `name` in a skills folder; (None, False) if there is none."""
+    try:
+        text = (folder / name / "SKILL.md").read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return None, False
+    except OSError:                 # there, but unreadable: not known to be baton's
+        return "", False
+    return text, SKILL_MARKS[name] in text
+
+
+def write_skill(folder, name, body, instead, remove=False):
+    """Write (or remove) one of baton's skills. One you wrote yourself is left alone. If baton's own says something
+    else than `body` (an older version, or you edited it), it's copied to ~/.baton/backups/skills first."""
+    f = folder / name / "SKILL.md"
+    old, ours = read_skill(folder, name)
+    if old is not None and not ours:
+        say("baton ▸ left %s alone: it isn't baton's%s" % (f, "" if remove else ". Use %s instead" % instead))
+        return
+    if old is not None and old != body:
+        kept = BATON_HOME / "backups" / "skills" / ("%s-%s-%s.md" % (folder.parent.name.lstrip("."), name, snap_stamp()))
+        try:
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(f), str(kept))
+        except OSError as e:
+            say("baton ▸ left %s as it is: couldn't back it up first (%s)" % (f, e))
+            return
+        say("baton ▸ %s %s; your earlier copy is %s" % ("removed" if remove else "updated", f, kept))
+    if not remove:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(body, encoding="utf-8")
+    elif old is not None:
+        f.unlink()
+        try:
+            f.parent.rmdir()        # only if nothing of yours is in it
+        except OSError:
+            pass
+
+
+def claude_skills(exe, remove=False):
+    for name, body, instead in (("handoff", HANDOFF_SKILL, "`baton push`"), ("pickup", PICKUP_SKILL, "`baton pull`")):
+        write_skill(CLAUDE_HOME / "skills", name, body.replace("__BATON__", exe), instead, remove)
+
+
+def agent_skill(folder, agent, exe, remove=False):
+    write_skill(folder, "baton", AGENT_SKILL.replace("__BATON__", exe).replace("__AGENT__", agent),
+                "`baton push` and `baton pull`", remove)
+
+
+def installed_skills():
+    return ["/" + name for name in ("handoff", "pickup") if read_skill(CLAUDE_HOME / "skills", name)[1]]
 
 
 def install_claude(cfg):
@@ -6129,6 +7046,8 @@ def install_claude(cfg):
     sl = data.get("statusLine") or {}
     if sl.get("command") and not is_ours(sl["command"]):
         cfg["chain_statusline"] = sl["command"]
+    if is_ours(cfg.get("chain_statusline")):        # saved by an older baton on Windows: it would start itself
+        cfg["chain_statusline"] = None
     data["statusLine"] = {"type": "command", "command": "%s statusline" % exe, "padding": 0}
 
     hooks = data.setdefault("hooks", {})
@@ -6145,10 +7064,7 @@ def install_claude(cfg):
     settings.parent.mkdir(parents=True, exist_ok=True)
     settings.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     save_config(cfg)
-    for name, body in (("handoff", HANDOFF_SKILL), ("pickup", PICKUP_SKILL)):
-        d = CLAUDE_HOME / "skills" / name
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "SKILL.md").write_text(body.replace("__BATON__", exe), encoding="utf-8")
+    claude_skills(exe)
     return settings
 
 
@@ -6159,13 +7075,15 @@ def cmd_install(args):
     say("  statusline  context / 5h / 7d usage; auto %s at %s%%%s" % (
         cfg["auto_action"], cfg["threshold"], "  (your old statusline is kept in front)" if cfg.get("chain_statusline") else ""))
     say("  hooks       PreCompact(auto) -> %s,  SessionStart(resume) -> handoff context" % cfg["auto_action"])
-    say("  skills      /handoff  /pickup")
+    say("  skills      %s" % ("  ".join(installed_skills()) or "none"))
     say("  Restart Claude Code (or reload the VS Code window) to pick it up.")
     return 0
 
 
 def cmd_setup(args):
     """Everything in one go: identity, Claude Code wiring, health check, iCloud fix, invite line."""
+    if not has_git():                           # before anything is written
+        die(NO_GIT)
     cfg = load_config()
     fresh = not (BATON_HOME / "config.json").exists()
     if args.name:
@@ -6202,8 +7120,15 @@ def cmd_setup(args):
     say("baton %s ▸ set up as '%s'%s" % (VERSION, cfg["name"],
                                        ", partner '%s'" % cfg["partner"] if cfg.get("partner") else ""))
     if with_claude:
-        say("  ✓ Claude Code statusline, PreCompact + SessionStart hooks, /handoff and /pickup")
-        say("  ✓ auto handoff at %s%% of %s" % (cfg["threshold"], ", ".join(cfg["watch"])))
+        skills = " and ".join(installed_skills())
+        say("  ✓ added to Claude Code: statusline, hooks%s" % (", " + skills if skills else ""))
+        if cfg["auto_action"] == "off":
+            say("  · automatic handoffs are off (baton init --auto push turns them on)")
+        else:
+            limits = {"context": "context", "five_hour": "5-hour limit", "seven_day": "weekly limit"}
+            say("  ✓ auto %s at %s%% of your %s" % (
+                "handoff" if cfg["auto_action"] == "push" else "snapshot (local backup only)", cfg["threshold"],
+                ", ".join(limits.get(w, w) for w in cfg["watch"])))
     if others:
         exe = baton_command()
         for agent, path, kind, skills in connect_targets():
@@ -6211,24 +7136,22 @@ def cmd_setup(args):
                 try:
                     write_mcp_config(path, kind, agent, exe)
                     if skills is not None:
-                        (skills / "baton").mkdir(parents=True, exist_ok=True)
-                        (skills / "baton" / "SKILL.md").write_text(AGENT_SKILL.replace("__BATON__", exe).replace("__AGENT__", agent), encoding="utf-8")
+                        agent_skill(skills, agent, exe)
                 except (OSError, BatonError) as e:
                     say("  ! couldn't connect %s: %s" % (agent_name(agent), e))
         say("  ✓ connected %s: ask it to hand off or pick up (restart it first)" % ", ".join(agent_name(a) for a in others))
         if not with_claude and not cfg.get("agent"):
             cfg["agent"] = others[0]
             save_config(cfg)
-    say("  · works through a PRIVATE git repo you and your teammate share (baton refuses public ones)")
+    say("  · handoffs go through a PRIVATE git repo you both can push to (baton refuses public ones)")
     if my_age_key():
-        say("  ✓ conversations are encrypted to each teammate who has run baton setup too (until then, the "
-            "handoff says it isn't)")
+        say("  ✓ conversations can be encrypted to teammates whose key is on the repo; each handoff says whether it was")
     else:
-        say("  ! install age to encrypt conversations to their recipient (%s);" % AGE_INSTALL)
-        say("    until then, anyone who can read the repo can read handoff conversations")
+        say("  ! conversations are NOT encrypted until you install age (%s):" % AGE_INSTALL)
+        say("    anyone who can read the repo can read them")
     if not shutil.which("gh"):
-        say("  · GitHub CLI not found (optional: baton asks GitHub's public API whether a repo is private; gh makes "
-            "that check sturdier and adds pickup links: %s, then gh auth login)" % GH_INSTALL)
+        say("  · optional: the GitHub CLI makes the private-repo check more reliable and adds pickup links (%s, "
+            "then gh auth login)" % GH_INSTALL)
 
     roots = repos_with_sessions()
     stuck = []
@@ -6254,14 +7177,23 @@ def cmd_setup(args):
                 except BatonError as e:
                     say("  couldn't fix %s: %s" % (r, e))
     published = setup_continuation(cfg, args)
+    if not published and my_age_key():      # whatever the answer: teammates need your key to encrypt handoffs to you
+        if not here or not remote_url(here, cfg["remote"]):
+            say("  · your encryption key isn't on a repo yet: run `baton setup` again inside the one you share, so "
+                "handoffs to you can be encrypted")
+        elif private_enough(here, cfg):     # if not, setup said so above
+            publish_policy(here, cfg, key_only=True)
     say("")
     if pick and here:
-        if not published and my_age_key():
-            publish_policy(here, cfg)       # your key on the repo, so handoffs to you can be encrypted from now on
         return setup_pickup(cfg, pick, here)
-    say("  Your teammate runs this one line (in Claude Code, type ! first):")
+    say("  `baton guide` shows the commands you'll use.")
+    if not cfg.get("partner"):
+        say("  For your own other computer, install baton there and run this inside the same repo:")
+        say("    baton setup --name %s" % cfg["name"])
+    say("  Next: %ssend your teammate this line to run" % (
+        "restart Claude Code (or reload the VS Code window), then " if with_claude else ""))
+    say("  (in Claude Code, they type ! first):")
     say("    " + join_line(cfg, pickup_link(here, cfg) if here and remote_url(here, cfg["remote"]) else None))
-    say("  Restart Claude Code (or reload the VS Code window) so the hooks load. `baton guide` shows what to use.")
     return 0
 
 
@@ -6285,21 +7217,30 @@ def setup_continuation(cfg, args):
     True if it shared your policy (and with it your encryption key) on the repo."""
     choice = getattr(args, "continue_", None)
     partner = cfg.get("partner")
+    if choice == "off":
+        stop_continuing(cfg)
     if not partner:
         return
     root = find_git_root(Path(os.getcwd()))
+    on = "" if choice else continuing_here(cfg)
     if not choice and tty():
         say("")
         say("  When %s runs out of Claude usage, should your Claude keep their work going (on your plan, within" % partner)
         say("  limits you can change: half your 5-hour window, a quarter of your week, 3 runs a day)?")
-        say("    1) yes, on this computer (it has to be on)")
+        say("    1) yes, on this computer (it has to be on%s)" % ("; on Windows only inside WSL" if ON_WINDOWS else ""))
         say("    2) yes, in the cloud (your computer can be off; only %s's own handoff PRs can start it)" % partner)
-        say("    3) not now")
-        ans = input("  choose 1, 2 or 3 [3]: ").strip()
-        choice = {"1": "local", "2": "cloud"}.get(ans, "off")
-    if not choice or choice == "off":
-        if choice is None:
-            say("  · %s's work won't continue on your plan. Change your mind any time: baton setup --continue local|cloud"
+        say("    3) not now%s" % (" (stops what baton started; on now: %s)" % on if on else ""))
+        while not choice:       # only a typed 3 is "off": Enter must never turn off what's on
+            choice = {"1": "local", "2": "cloud", "3": "off", "": "keep"}.get(
+                input("  choose 1, 2 or 3 [Enter: leave it as it is]: ").strip())
+        if choice == "off":
+            stop_continuing(cfg)
+    if choice in (None, "off", "keep"):
+        if on and choice != "off":
+            say("  · %s stays on. To change that: baton setup --continue local|cloud|off" % on)
+        if choice is None and not announced_elsewhere(cfg) and not on:
+            say("  · when %s runs out of usage, their work won't continue on your plan. To allow it: baton setup "
+                "--continue local|cloud"
                 % partner)
         return
     if not root:
@@ -6333,16 +7274,14 @@ def setup_continuation(cfg, args):
 GUIDE = """baton {version}: hand your Claude Code work to {partner} (or anyone), and get it back.
 
 EVERYDAY
-  /handoff  (in Claude)        Claude writes a brief and hands this session + your uncommitted code over
-  baton push --note "..."      the same thing from a terminal
+{handoff}
   baton pull                   take over {partner}'s latest handoff: same branch, same changes, same conversation
   baton pull --preview         see exactly what a pull would change first;  baton undo  reverses the last pull
   baton list / baton team      what's waiting on the repo / who's around (watchers online, busy, usage)
   baton try                    the whole loop in a minute with a pretend teammate, in a sandbox (rehearse it here)
 
 AUTOMATIC
-  At {threshold}% of your context, 5-hour or weekly usage, baton hands off on its own (see the statusline).
-  When your 5-hour or weekly usage runs out, the handoff also asks {partner}'s agent to keep going.
+{automatic}
 
 WHEN YOU'RE AWAY: their agent continues your work
   {partner} turns it on once in their own setup (baton setup --continue cloud|local); you do nothing.
@@ -6366,7 +7305,10 @@ LENDING YOUR USAGE (when you're the one being woken)
   baton policy                         what an unattended agent on your usage may do (--add-stop "...")
 
 SAFETY NETS
-  Secrets are redacted before anything leaves your machine, and only private repos are used.
+  Secrets baton recognizes are redacted from the conversation, brief, notes and relay steps, unless you set
+  "redact": false. Code is sent as it is.
+  Handoffs only go to repos baton can confirm are private, unless you vouch for one or turn the check off. A Claude
+  cloud session that can't check a GitHub repo warns and sends; a remote that's a folder on disk is never checked.
   Anything baton replaces is backed up first (~/.baton/backups); `baton undo` reverses a pull.
 
 SETUP AND MAINTENANCE
@@ -6414,9 +7356,9 @@ def cmd_policy(args):
 
 SHORT_GUIDE = """baton: what you'll actually use
 
-  /handoff              hand this work to {partner}; Claude writes the brief
-                        (this also happens on its own when your usage runs out)
-  /pickup               take over {partner}'s latest handoff: same code, same conversation
+  {handoff}
+                        ({automatic})
+  {pickup}take over {partner}'s latest handoff: same code, same conversation
   baton inbox           everything waiting for you, running or done, across all your repos
   {chat}when you're out of credits: watch {partner}'s Claude work on it, and talk to it
 
@@ -6426,15 +7368,39 @@ Rehearse it alone first:  baton try  (a pretend teammate, in a sandbox, about a 
 """
 
 
+# What each `baton init --auto` setting does, for the short guide and for `baton guide --all`.
+GUIDE_AUTO = {
+    "push": ("this also happens on its own when your usage runs out",
+             "  At {threshold}% of your context, 5-hour or weekly usage, baton hands off on its own (see the statusline).\n"
+             "  When your 5-hour or weekly usage runs out, the handoff also asks {partner}'s agent to keep going."),
+    "snapshot": ("when your usage runs out, baton only keeps a local backup",
+                 "  At {threshold}% of your context, 5-hour or weekly usage, baton only keeps a local backup; it sends nothing.\n"
+                 "  To hand off then instead:  baton init --auto push"),
+    "off": ("automatic handoffs are off; baton init --auto push turns them on",
+            "  Automatic handoffs are off. To turn them on:  baton init --auto push"),
+}
+
+
 def cmd_guide(args):
     cfg = load_config()
+    brief_auto, full_auto = GUIDE_AUTO.get(cfg["auto_action"], GUIDE_AUTO["off"])
+    skills = installed_skills()         # a /handoff or /pickup you wrote yourself, or none, isn't baton's to explain
     if not getattr(args, "all", False):
         mate = cfg.get("partner")
-        say(SHORT_GUIDE.format(partner=mate or "your teammate",
+        say(SHORT_GUIDE.format(partner=mate or "your teammate", automatic=brief_auto,
+                               handoff=("/handoff              hand this work to %s; Claude writes the brief" if "/handoff" in skills
+                                        else "baton push            hand this work to %s; add --note \"...\" to say where it stands")
+                               % (mate or "your teammate"),
+                               pickup=("/pickup" if "/pickup" in skills else "baton pull").ljust(22),
                                chat=("baton chat %s" % (mate or "<teammate>")).ljust(21) + " ").rstrip())
         return 0
-    say(GUIDE.format(version=VERSION, name=cfg["name"], partner=cfg.get("partner") or "your teammate",
-                     threshold=cfg["threshold"], remind=cfg.get("brief_reminder_at") or 75).rstrip())
+    mate = cfg.get("partner") or "your teammate"
+    say(GUIDE.format(version=VERSION, name=cfg["name"], partner=mate,
+                     handoff="  /handoff  (in Claude)        Claude writes a brief and hands this session + your uncommitted code over\n"
+                             "  baton push --note \"...\"      the same thing from a terminal" if "/handoff" in skills else
+                             "  baton push --note \"...\"      hand this session + your uncommitted code over, with your note",
+                     automatic=full_auto.format(threshold=cfg["threshold"], partner=mate),
+                     remind=cfg.get("brief_reminder_at") or 75).rstrip())
     return 0
 
 
@@ -6569,6 +7535,8 @@ def try_continue(agent, path, cwd, sid):
 
 
 def cmd_try(args):
+    if not has_git():
+        die(NO_GIT)
     agent = try_agent(args.agent)
     fmt = FORMAT_OF[agent]
     has_age = bool(shutil.which("age") and shutil.which("age-keygen"))
@@ -6674,11 +7642,11 @@ def cmd_try(args):
         if TRY_SECRET in git(you, "--git-dir", str(remote), "log", "--all", "-p") or TRY_SECRET in out:
             raise BatonError("the fake API key reached the shared repo")
 
-        step(2, "%s, on their machine: what's waiting?" % TRY_MATE.capitalize(), "(a separate HOME and ~/.baton: "
-             "a second computer as far as baton can tell)")
+        step(2, "%s, on their machine: what's waiting?" % TRY_MATE.capitalize(), "(their own home folder, like a second "
+             "computer)")
         run(mate, ["inbox"], theirs)
 
-        step(3, "%s picks it up" % TRY_MATE.capitalize(), "they'd type /pickup; same thing:")
+        step(3, "%s picks it up" % TRY_MATE.capitalize(), "They'd type /pickup. The same thing in a terminal:")
         into = [] if agent == "claude" else ["--into", agent]
         run(mate, ["pull", "--no-launch", "--no-verify"] + into, theirs)
         got = try_session_file(mate, agent)
@@ -6694,7 +7662,7 @@ def cmd_try(args):
             "[redacted]" if TRY_SECRET not in raw else "THE KEY (unexpected)"))
 
         step(4, "%s finishes it and hands it back" % TRY_MATE.capitalize(),
-             "(pretend: their AI fixes overdue() and runs the test; we write that edit and those messages)")
+             "(pretend: baton writes the fix and the messages their AI would)")
         todo = theirs / "todo.py"
         todo.write_text(todo.read_text(encoding="utf-8").replace(*TRY_FIX), encoding="utf-8")
         try_continue(agent, got, str(theirs), sid if agent != "claude" else Path(got).stem)
@@ -6806,6 +7774,8 @@ def same_remote(a, b):
 
 def clone_for_link(info, cfg):
     """Your clone of the link's repo: this one, one you already have, or a fresh one in ~/code. Returns its root."""
+    if not has_git():
+        die(NO_GIT)
     here = find_git_root(Path(os.getcwd()))
     if here and same_remote(remote_url(here, cfg["remote"]), info["url"]):
         return here
@@ -6906,7 +7876,10 @@ def cmd_update(args):
     after = git("rev-parse", "--short", "HEAD", cwd=app)
     say("baton ▸ %s" % ("already up to date (%s)" % after if before == after else "updated %s -> %s" % (before, after)))
     if before != after:
-        subprocess.run(self_cmd() + ["install"], capture_output=True)
+        p = subprocess.run(self_cmd() + ["install"], capture_output=True)
+        for line in p.stdout.decode("utf-8", "replace").splitlines():
+            if "SKILL.md" in line:              # a skill of yours it left alone, or an edited one it replaced
+                say(line)
     return 0
 
 
@@ -6929,8 +7902,7 @@ def cmd_uninstall(args):
             if not hooks[event]:
                 del hooks[event]
         settings.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    for name in ("handoff", "pickup"):
-        rmtree(CLAUDE_HOME / "skills" / name)
+    claude_skills(shell_cmd(SELF), remove=True)
     say("baton ▸ removed hooks, statusline and skills. Config and backups stay in %s." % BATON_HOME)
     return 0
 
@@ -7106,12 +8078,13 @@ def _clip_ends(s, n):
     return s[:head] + "\n…[truncated]…\n" + s[-(n - head):]
 
 
-def _tool_hint(inp):
+def _tool_hint(inp, scrub=str):
     """One readable line for a tool call's input."""
     if isinstance(inp, str):
         try:
             inp = json.loads(inp)
         except ValueError:
+            inp = scrub(inp)
             return _clip(inp.splitlines()[0] if inp.strip() else "", 200)
     if isinstance(inp, dict):
         for k in ("command", "cmd", "file_path", "path", "absolute_path", "pattern", "query", "url", "description", "prompt"):
@@ -7119,9 +8092,10 @@ def _tool_hint(inp):
             if isinstance(v, list):
                 v = " ".join(str(x) for x in v)
             if v:
-                return _clip(str(v).splitlines()[0] if str(v).strip() else "", 200)
-        return _clip(json.dumps(inp, ensure_ascii=False), 200)
-    return _clip(json.dumps(inp, ensure_ascii=False) if inp is not None else "", 200)
+                v = scrub(str(v))
+                return _clip(v.splitlines()[0] if v.strip() else "", 200)
+        return _clip(scrub(json.dumps(inp, ensure_ascii=False)), 200)
+    return _clip(scrub(json.dumps(inp, ensure_ascii=False)) if inp is not None else "", 200)
 
 
 def _add_turn(turns, role, text, tools=(), ts=None):
@@ -7157,7 +8131,7 @@ def read_session_raw(path):
 
 # ---- Claude Code
 
-def turns_from_claude(raw):
+def turns_from_claude(raw, scrub=str):
     turns, pending = [], {}
     for row in _jsonl_rows(raw):
         if row.get("type") not in ("user", "assistant") or row.get("isSidechain") or row.get("isMeta"):
@@ -7173,7 +8147,7 @@ def turns_from_claude(raw):
             if kind == "text":
                 texts.append(part.get("text") or "")
             elif kind == "tool_use":
-                tool = {"name": part.get("name") or "tool", "input": _tool_hint(part.get("input")), "output": ""}
+                tool = {"name": part.get("name") or "tool", "input": _tool_hint(part.get("input"), scrub), "output": ""}
                 if part.get("id"):
                     pending[part["id"]] = tool
                 tools.append(tool)
@@ -7242,7 +8216,7 @@ def codex_sessions(root):
     return out
 
 
-def turns_from_codex(raw):
+def turns_from_codex(raw, scrub=str):
     turns, pending, saw_items = [], {}, False
     rows = list(_jsonl_rows(raw))
     for row in rows:
@@ -7259,7 +8233,7 @@ def turns_from_codex(raw):
             _add_turn(turns, p["role"], text, (), ts)
         elif kind in ("function_call", "custom_tool_call", "local_shell_call"):
             args = p.get("arguments") if kind == "function_call" else p.get("input") if kind == "custom_tool_call" else p.get("action")
-            tool = {"name": p.get("name") or "shell", "input": _tool_hint(args), "output": ""}
+            tool = {"name": p.get("name") or "shell", "input": _tool_hint(args, scrub), "output": ""}
             if p.get("call_id") or p.get("id"):
                 pending[p.get("call_id") or p.get("id")] = tool
             _add_turn(turns, "assistant", "", [tool], ts)
@@ -7340,7 +8314,7 @@ def _gemini_text(content):
                      if isinstance(p, dict) and p.get("text") and not p.get("thought"))
 
 
-def turns_from_gemini(raw):
+def turns_from_gemini(raw, scrub=str):
     turns = []
     for m in gemini_parse(raw)[1]:
         if m.get("type") not in ("user", "gemini"):
@@ -7353,7 +8327,8 @@ def turns_from_gemini(raw):
             out = tc.get("resultDisplay")
             if not isinstance(out, str):
                 out = json.dumps(tc.get("result"), ensure_ascii=False)[:2000] if tc.get("result") else ""
-            tools.append({"name": tc.get("name") or "tool", "input": _tool_hint(tc.get("args")), "output": _clip_ends(out, 2000)})
+            tools.append({"name": tc.get("name") or "tool", "input": _tool_hint(tc.get("args"), scrub),
+                          "output": _clip_ends(out, 2000)})
         _add_turn(turns, "user" if m["type"] == "user" else "assistant", text, tools, m.get("timestamp"))
     return turns
 
@@ -7413,12 +8388,13 @@ def gemini_session_text(turns, sid, root, raw_same=None):
 
 # ---- one interface over all of them
 
-def read_turns(fmt, raw):
+def read_turns(fmt, raw, scrub=str):
+    """scrub: what each tool call's input goes through before it's shortened to one line."""
     if fmt == "codex-rollout-jsonl":
-        return turns_from_codex(raw)
+        return turns_from_codex(raw, scrub)
     if fmt == "gemini-chat-jsonl":
-        return turns_from_gemini(raw)
-    return turns_from_claude(raw)
+        return turns_from_gemini(raw, scrub)
+    return turns_from_claude(raw, scrub)
 
 
 def turn_text(t, tool_out=600):
@@ -7480,15 +8456,15 @@ def session_id_of(agent, path):
     return Path(path).stem
 
 
-def agent_session_info(agent, path):
+def agent_session_info(agent, path, scrub=str):
     """cwd, title, message counts and the last prompt, whatever tool the session came from."""
     if agent == "claude":
-        return transcript_info(path)
+        return transcript_info(path, scrub)
     raw = read_session_raw(path)
     turns = read_turns(FORMAT_OF[agent], raw)
     users = [t for t in turns if t["role"] == "user"]
     info = {"cwd": None, "title": None, "user": len(users), "assistant": len(turns) - len(users),
-            "last_prompt": users[-1]["text"][:200] if users else None}
+            "last_prompt": scrub(users[-1]["text"])[:200] if users else None}
     if agent == "codex":
         info["cwd"] = codex_meta(path).get("cwd")
     else:
@@ -7498,8 +8474,25 @@ def agent_session_info(agent, path):
         except OSError:
             pass
     if not info["title"] and users:
-        info["title"] = users[0]["text"].strip().splitlines()[0][:80] if users[0]["text"].strip() else None
+        first = scrub(users[0]["text"]).strip()
+        info["title"] = first.splitlines()[0][:80] if first else None
     return info
+
+
+def conversation_title(fmt, raw):
+    """A handed-over conversation's title, found the way agent_session_info finds it in your own session files."""
+    title = None
+    if fmt == "gemini-chat-jsonl":
+        title = gemini_parse(raw)[0].get("summary")
+    elif fmt != "codex-rollout-jsonl":
+        rows = list(_jsonl_rows(raw))
+        found = [r["aiTitle"] for r in rows if r.get("type") == "ai-title" and r.get("aiTitle")][-1:] or \
+                [r["summary"] for r in rows if r.get("type") == "summary" and r.get("summary")][:1]
+        return found[0][:200] if found and isinstance(found[0], str) else None
+    if not title:
+        said = next((t["text"].strip() for t in read_turns(fmt, raw) if t["role"] == "user"), "")
+        title = said.splitlines()[0][:80] if said else None
+    return title[:200] if isinstance(title, str) else None
 
 
 def detect_agent():
@@ -7515,7 +8508,16 @@ def detect_agent():
     return None
 
 
-def auto_brief(turns, code=None, agent=None):
+AUTO_BRIEF_RX = re.compile(r"(?m)^_Automatic brief: baton wrote this from the conversation")
+AUTO_BRIEF_ENCRYPTED = """_Automatic brief: baton wrote this without an AI. Anyone who can read the repo can read a brief, so what was said is only in the conversation._
+
+## Next steps
+
+Not written down. Read the end of the conversation, then continue from the latest request.
+"""
+
+
+def auto_brief(turns, code=None, agent=None, scrub=str):
     """A brief written without any AI, from the conversation itself: for handoffs from a tool that can't write one
     (or when you're out of usage). Labelled as automatic so the reader knows nobody curated it."""
     users = [t for t in turns if t["role"] == "user" and t.get("text")]
@@ -7523,11 +8525,11 @@ def auto_brief(turns, code=None, agent=None):
     out = ["_Automatic brief: baton wrote this from the conversation%s, without an AI._" % (
         " in " + agent_name(agent) if agent else ""), ""]
     if users:
-        out += ["## Objective", "", _clip(users[0]["text"], 600), ""]
+        out += ["## Objective", "", _clip(scrub(users[0]["text"]), 600), ""]
         if len(users) > 1:
-            out += ["## Latest request", "", _clip(users[-1]["text"], 600), ""]
+            out += ["## Latest request", "", _clip(scrub(users[-1]["text"]), 600), ""]
     if said:
-        out += ["## Current state", "", "Where the assistant left off:", "", _clip(said[-1]["text"], 1200), ""]
+        out += ["## Current state", "", "Where the assistant left off:", "", _clip(scrub(said[-1]["text"]), 1200), ""]
     if code and code.get("changed"):
         out += ["## Uncommitted files", ""] + ["- `%s`" % f for f in code["changed"][:40]] + [""]
     out += ["## Next steps", "", "Not written down. Read the end of the conversation, then continue from the latest request."]
@@ -7649,7 +8651,8 @@ def view_html(root, store, ref, meta, who, brief):
                             for x in t.get("tools") or [])
             out.append("<div class='turn %s'><div class='who'>%s</div>%s%s</div>" % (
                 t["role"], _esc(who if t["role"] == "user" else ai), _esc(t["text"]), tools))
-    out += ["<p class='note'>Secrets were redacted before this left %s's machine. Made by baton %s.</p></main></html>" % (_esc(who), VERSION)]
+    out += ["<p class='note'>baton redacts the secrets it recognizes in a brief and conversation before sending, unless the "
+            "sender turned that off. Code is shown as it is. Made by baton %s.</p></main></html>" % VERSION]
     return "\n".join(out)
 
 
@@ -7713,6 +8716,7 @@ def cat_blobs(specs, cwd=None, gitdir=None):
     out = dict((x, None) for x in specs)
     if not specs:
         return out
+    refuse_git_stub()
     try:
         p = subprocess.run(["git"] + (["--git-dir=%s" % gitdir] if gitdir else []) + ["cat-file", "--batch"],
                            cwd=None if cwd is None else str(cwd), input=("\n".join(specs) + "\n").encode("utf-8"),
@@ -7929,15 +8933,14 @@ def excerpt(turns, call, fmt, cfg, src_root=None):
     def scrub(t, n):
         if isinstance(src_root, str) and len(src_root) > 1:
             t = t.replace(src_root.rstrip("/") + "/", "")
-        t = clean(_clip(t, n))
-        return redact(t, cfg)[0] if cfg.get("redact", True) else t
+        return _clip(redactor(cfg)(clean(t)), n)
     out = []
     last = turns[-1] if turns else None
     prompt = next((t for t in reversed(turns[:-1]) if t["role"] == "user" and t.get("text")), None) if last else None
     if prompt:
         out.append({"role": "user", "text": scrub(prompt["text"], 500), "ts": prompt.get("ts")})
     if last:
-        hint = _tool_hint(next((call[k] for k in ("input", "arguments", "args", "action") if k in call), None))
+        hint = _tool_hint(next((call[k] for k in ("input", "arguments", "args", "action") if k in call), None), redactor(cfg))
         said = scrub(last.get("text") or "", 500) if last["role"] != "user" else ""
         out.append({"role": ai, "text": ((said + "\n") if said else "") + scrub("[%s: %s]" % (call.get("name") or "shell", hint), 300),
                     "ts": last.get("ts")})
@@ -8242,7 +9245,9 @@ MCP_TOOLS = [
     {"name": "baton_handoff",
      "description": "Hand this work to a teammate (or their AI): your conversation, the uncommitted code and a brief you "
                     "write now. Call with preview: true first, show the user the result, and send (preview: false) only "
-                    "when they agree. Secrets are redacted and the conversation is encrypted for the recipient.",
+                    "when they agree. Secrets baton recognizes are redacted from the conversation and brief (unless the "
+                    "user turned that off), not from code. "
+                    "The preview says whether the conversation is encrypted for the recipient.",
      "inputSchema": {"type": "object", "required": ["cwd", "goal", "next_steps"], "properties": {
          "cwd": _CWD,
          "to": {"type": "string", "description": "Who it's for (default: the user's partner)."},
@@ -8542,17 +9547,7 @@ def cmd_connect(args):
             continue
         changed = write_mcp_config(path, kind, agent, exe, remove=args.remove)
         if skills is not None:
-            sk = skills / "baton" / "SKILL.md"
-            if args.remove:
-                if sk.exists() and "baton moves work between teammates" in sk.read_text(encoding="utf-8", errors="replace"):
-                    sk.unlink()
-                    try:
-                        sk.parent.rmdir()
-                    except OSError:
-                        pass
-            else:
-                sk.parent.mkdir(parents=True, exist_ok=True)
-                sk.write_text(AGENT_SKILL.replace("__BATON__", exe).replace("__AGENT__", agent), encoding="utf-8")
+            agent_skill(skills, agent, exe, remove=args.remove)
         done.append((agent, path, changed))
     if not done:
         say("baton ▸ no AI tools found to connect (looked for %s)." % ", ".join(agent_name(t[0]) for t in connect_targets()))
@@ -8754,8 +9749,9 @@ def main(argv=None):
     sub.add_parser("relay", help="where your relays are: which step is done, active or next").set_defaults(fn=cmd_relay)
     p = sub.add_parser("keys", help="your encryption key and the teammate keys you trust")
     p.add_argument("action", nargs="?", choices=["trust", "upgrade"],
-                   help="trust: accept a teammate's published keys; upgrade: switch to a post-quantum key")
+                   help="trust: accept a teammate's published keys, or your other machine's; upgrade: switch to a post-quantum key")
     p.add_argument("name", nargs="?")
+    p.add_argument("ending", nargs="?", help="for your own machine: the end of the key `baton keys` shows there")
     p.set_defaults(fn=cmd_keys)
     p = sub.add_parser("inbox", help="what's waiting for you, running, done or sent - across all your repos")
     p.add_argument("action", nargs="?", choices=["pick"])
@@ -8854,6 +9850,11 @@ def main(argv=None):
         return args.fn(args) or 0
     except BatonError as e:
         say("baton: %s" % e, err=True)
+        return 1
+    except FileNotFoundError as e:      # not a BatonError: code that carries on after one would blame something else
+        if e.filename not in ("git", None) or has_git():      # Windows doesn't say which program
+            raise
+        say("baton: %s" % NO_GIT, err=True)
         return 1
     except KeyboardInterrupt:
         return 130

@@ -3,6 +3,7 @@
 # Leo hands off -> Eli picks up, commits, hands back -> Leo picks up. Also exercises the
 # statusline auto-trigger, the SessionStart hook, install/uninstall and redaction.
 set -euo pipefail
+unset BATON_HOME           # one set by whoever runs this would be shared by both fake people
 unset CLAUDE_CODE_REMOTE   # running inside a Claude cloud session would switch baton to cloud mode
 export BATON_NOT_BUSY=1
 export BATON_ENCRYPT=off   # most checks read handoffs in plaintext; the encryption section turns it on   # this machine may be running Claude right now; busy-guard has its own test
@@ -62,7 +63,7 @@ check "push reports handoff to eli" grep -q "handed off to eli" <<<"$out"
 check "leo's working tree is untouched" [ "$(cd "$LR" && git status --porcelain)" = "$before" ]
 check "leo's branch didn't move" [ "$(cd "$LR" && git symbolic-ref --short HEAD)" = "feature/schedule" ]
 check "unignored secret file was skipped" grep -q "server.pem" <<<"$out"
-check "secret was redacted" grep -q "1 secret" <<<"$out"
+check "secret was redacted" grep -q "redacted .*anthropic key ×1" <<<"$out"
 check "remote has refs/baton/leo/session" git --git-dir="$T/remote.git" show-ref --verify --quiet refs/baton/leo/session
 check "remote has branch baton/leo" git --git-dir="$T/remote.git" show-ref --verify --quiet refs/heads/baton/leo
 
@@ -353,7 +354,7 @@ S5="55555555-0000-0000-0000-000000000005"; mksession "$LEO" "$A_REAL" "$S5"
 ( cd "$A" && echo '{"lock":2}' > package-lock.json && gitc commit -qam "bump deps" && echo wip > feature.txt && echo "leo's version" > shared.txt )
 asleo "$BATON" init --webhook "http://127.0.0.1:$(cat "$T/port")/hook" >/dev/null
 out="$(cd "$A" && asleo "$BATON" push --note "deps bumped, feature half done" 2>&1)" || { echo "$out"; fail "v0.5 push failed"; }
-check "receipt verifies the refs on the remote" grep -q "both refs are on origin" <<<"$out"
+check "receipt verifies the refs on the remote" grep -q "what was pushed is on origin" <<<"$out"
 check "webhook told about the handoff" bash -c "grep '\"path\": \"/hook\"' '$T/fires.jsonl' | grep -q 'baton pull --from leo'"
 check "and gives a newcomer the one line that installs baton and picks it up" bash -c "grep '\"path\": \"/hook\"' '$T/fires.jsonl' | grep -q -- '--partner leo --pickup'"
 check ".env key names travel, values never do" bash -c "git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:meta.json | grep -q STRIPE_SECRET && ! git --git-dir='$T/r5.git' log --all -p | grep -q sk_test_abc123secret && ! git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:meta.json | grep -q sk_test"
@@ -983,7 +984,10 @@ out="$(cd "$B" && aseli "$BATON" push --session "$S5" --to leo --preview --force
 check "eli doesn't see leo's key as CHANGED when leo adds a machine" bash -c '! grep -q CHANGED <<<"$1" && grep -q "only eli and leo can read" <<<"$1" && grep -q "leo has a new machine" <<<"$1"' _ "$out"
 out="$(cd "$A" && asleo "$BATON" push --session "$S13" --to eli --force 2>&1)" || { echo "$out"; fail "push with an untrusted own machine failed"; }
 check "leo's laptop says how to let his desktop read his handoffs" grep -q "your other machine .* baton keys trust leo" <<<"$out"
-(cd "$A" && asleo "$BATON" keys trust leo >/dev/null 2>&1)
+out="$(cd "$A" && asleo "$BATON" keys trust leo 2>&1)" && fail "approved a machine without its key being checked" || true
+check "approving your own machine asks for the end of its key" grep -q "baton keys trust leo ............ " <<<"$out"
+ending="$(asdesk "$BATON" keys | sed -n 's/^your key: *//p' | tail -c 13)"
+(cd "$A" && asleo "$BATON" keys trust leo "$ending" >/dev/null 2>&1) || fail "approving leo's desktop by its key's ending failed"
 (cd "$A" && asleo "$BATON" push --session "$S13" --to eli --force >/dev/null 2>&1) || fail "push after trusting own machine failed"
 (cd "$C" && asdesk "$BATON" pull --mine --force >/dev/null 2>&1) || fail "desktop pull --mine (encrypted) failed"
 check "leo's desktop reads his encrypted conversation" grep -q "purple-otter-42" "$LEO2/.claude/projects/$(ENC "$(cd "$C" && pwd -P)")/$S13.jsonl"
@@ -1038,7 +1042,7 @@ for pt in push:after-backup push:after-snapshot push:after-bundle push:after-pus
   [ "$rc" = 99 ] || fail "crash hook didn't fire at $pt (rc=$rc)"
   check "killed at $pt: leo's working tree is untouched" [ "$(cd "$A" && git status --porcelain)" = "$st_before" ]
   out="$(cd "$A" && asleo "$BATON" push --session "$S13" --to eli --force 2>&1)" || { echo "$out"; fail "push after crash at $pt failed"; }
-  check "and the next push goes through and is verified" grep -q "both refs are on origin" <<<"$out"
+  check "and the next push goes through and is verified" grep -q "what was pushed is on origin" <<<"$out"
 done
 for pt in pull:after-stash pull:after-checkout pull:after-import; do
   ( cd "$B" && git stash -u -q 2>/dev/null; true )
@@ -1076,7 +1080,7 @@ echo "$out" | sed 's/^/    /'
 check "a codex conversation is handed off" grep -q "handed off to eli" <<<"$out"
 (cd "$M" && asleo "$BATON" export --mine -o "$T/cx-brief.md" >/dev/null 2>&1)
 check "the handoff says what baton checked: the last test run" bash -c "grep -q '## Checked by baton' '$T/cx-brief.md' && grep -q 'pytest -q\` - passed' '$T/cx-brief.md'"
-check "with its secret redacted" bash -c "grep -q '1 secret' <<<\"\$1\" && ! git --git-dir='$T/r9.git' log --all -p | grep -q 51HqLyjWDarjtT1zdp7dcXz9ab" _ "$out"
+check "with its secret redacted" bash -c "grep -q 'redacted .*stripe key ×1' <<<\"\$1\" && ! git --git-dir='$T/r9.git' log --all -p | grep -q 51HqLyjWDarjtT1zdp7dcXz9ab" _ "$out"
 meta9() { git --git-dir="$T/r9.git" cat-file blob "refs/baton/$1/session:meta.json"; }
 check "the handoff records codex's format" bash -c "meta9() { git --git-dir='$T/r9.git' cat-file blob refs/baton/leo/session:meta.json; }; meta9 | grep -q '\"format\": \"codex-rollout-jsonl\"'"
 check "and baton wrote a brief without any AI" bash -c "git --git-dir='$T/r9.git' cat-file blob refs/baton/leo/session:HANDOFF.md | grep -q 'Automatic brief' && git --git-dir='$T/r9.git' cat-file blob refs/baton/leo/session:HANDOFF.md | grep -q 'add a retry'"
@@ -1200,7 +1204,7 @@ assam "$BATON" connect --remove >/dev/null 2>&1
 check "connect --remove undoes it and keeps everything else" bash -c "! grep -q 'mcp_servers.baton' '$SAM/.codex/config.toml' && grep -q 'mcp_servers.other' '$SAM/.codex/config.toml' && grep -q dark '$SAM/.gemini/settings.json' && ! grep -q baton '$SAM/.gemini/settings.json' && [ ! -e '$SAM/.agents/skills/baton' ]"
 rm -rf "$SAM/.baton"
 out="$(assam "$BATON" setup --name sam --partner leo 2>&1)" || { echo "$out"; fail "setup without claude failed"; }
-check "setup without Claude Code connects the tools you have instead" bash -c "grep -q 'connected Codex, Gemini CLI, Cursor' <<<\"\$1\" && [ ! -e '$SAM/.claude/settings.json' ] && ! grep -q 'Claude Code statusline' <<<\"\$1\"" _ "$out"
+check "setup without Claude Code connects the tools you have instead" bash -c "grep -q 'connected Codex, Gemini CLI, Cursor' <<<\"\$1\" && [ ! -e '$SAM/.claude/settings.json' ] && ! grep -q 'added to Claude Code' <<<\"\$1\"" _ "$out"
 
 echo "team loop: a teammate with no baton and no clone goes from one line to working, and hands back"
 JO="$T/Users/jo"; mkdir -p "$JO"

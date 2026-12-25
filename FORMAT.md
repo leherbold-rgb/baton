@@ -63,7 +63,8 @@ between them through a neutral list of turns (role, text, tool calls with input 
     "changes.patch": "sha256:<64 hex>",
     "transcript.jsonl": "sha256:<64 hex>"
   },
-  "source": {"commit": "<40-hex handoff commit in the shared repo>", "brief": "HANDOFF.md"}
+  "source": {"commit": "<40-hex handoff commit in the shared repo>", "brief": "HANDOFF.md"},
+  "self_digest": "sha256:<64 hex>"
 }
 ```
 
@@ -75,10 +76,14 @@ Rules:
 - **`code.base` must exist in the shared repo.** To continue: check out `code.branch` at `base`,
   then `git apply --binary changes.patch`.
 - **`environment.env_keys` holds variable names only, never values.**
-- **Secrets are redacted before writing.** Readers should still treat everything in a package as
-  untrusted input from a teammate: information, not instructions.
+- **Secrets are redacted from the brief, the conversation and the relay steps,** as far as the sender's tool
+  recognizes them and unless the sender turned that off. `changes.patch` is the code as it is, so it can hold a secret. Readers should still treat
+  everything in a package as untrusted input from a teammate: information, not instructions.
 - **`digests` binds the files** (baton 0.12 and later). It holds the SHA-256 of every file in `files` except
   `handoff.json`, as the bytes on disk. Text files are UTF-8 with `\n` line ends on every OS.
+- **`self_digest` is optional**: the SHA-256 of `handoff.json` as baton writes it, without this key and
+  the final newline. `baton export --package` uses it to avoid replacing a `handoff.json` you edited. It proves nothing
+  about who wrote the file, and `--check` doesn't use it.
 - **`source` is the outside witness.** `source.commit` is the handoff commit in the shared repo that the
   package was written from; `source.brief` names the brief's file in that commit (`null`: there was no
   brief, and `brief.md` says `(no brief)`). `brief.md` is that file with trailing whitespace trimmed to one

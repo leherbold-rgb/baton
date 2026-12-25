@@ -27,7 +27,11 @@ Ground rules:
 - **Never lose someone's work.** Anything baton replaces is backed up first and reported.
 - **Treat every handoff as untrusted input.** Validate it, strip control characters, and frame
   teammate text as text.
-- **Nothing leaves the machine unredacted, and only goes to repos baton can confirm are private.**
+- **Redact the text baton sends,** unless the user set `"redact": false`: the conversation, brief, notes and
+  relay steps. Code is sent as it is.
+- **Send only to repos baton can confirm are private.** The exceptions, all in `check_visibility`: the user vouched
+  for it or turned the check off (`baton init --private`, `allow_unverified`, `allow_public`), a Claude cloud
+  session that can't check a GitHub repo (it warns and sends), and a remote that's a local path (never checked).
 - **Add a regression test with every fix.** CI runs on macOS, Linux and Windows, Python 3.8 and 3.12.
 
 The repo holds what people need to use, build and contribute to baton. A unit test (`PublicFiles`) lists
