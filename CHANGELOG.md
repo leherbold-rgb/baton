@@ -86,7 +86,8 @@
   one yet, `--yes` still runs it. A command with a `..` path (`tests/../x.sh`, `pytest "../tests"`) now always needs a
   person to read it first.
 - **`baton export --package` never overwrites files it didn't write, or that you changed since.** Pick an empty folder,
-  or an earlier package you haven't edited.
+  or an earlier package you haven't edited. baton can't tell
+  whether a package from before 0.12 was edited, so it leaves that one alone too.
 - **A `baton init --private` confirmation no longer covers other ports on the same host**, which can be another server.
   Ports 22, 80 and 443 still count as the plain address. If your git server uses another port, run it once more.
 - **On Windows, running setup twice no longer puts baton's statusline inside itself** (if it already did, run setup once

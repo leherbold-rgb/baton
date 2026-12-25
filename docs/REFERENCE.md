@@ -462,8 +462,9 @@ can read the repo can read:**
 
 A brief your AI writes, or you do, is sent as written, so keep out of it what only your teammate should read. An
 **automatic brief** next to an encrypted conversation repeats nothing from it. Someone who can't open the
-conversation, a cloud agent for instance, then has only your `--note` to go on. (A cloud agent you start with a token,
-`baton cloud add`, still gets the longer automatic brief, sent to it directly and not through the repo.)
+conversation, a cloud agent for instance, then has only your `--note` to go on. (When a push starts a cloud
+agent with a token, `baton cloud add`, that agent still gets the longer automatic brief, sent to it directly and not
+through the repo. Started later with `baton wake`, it gets the short one, so add `--note` there too.)
 
 baton 0.12.1 and older also left the conversation's title and the start of your last prompt readable, and copied
 requests and replies into automatic briefs. Handoffs already sent stay as they were, and a new handoff of the same

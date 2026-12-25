@@ -1,5 +1,6 @@
 """Unit tests for baton's pure helpers. Run: python3 tests/test_units.py"""
 import argparse
+import http.server
 import importlib.machinery
 import json
 import importlib.util
@@ -10,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -1501,6 +1503,23 @@ class SafeDefaults(unittest.TestCase):
                 self.assertEqual("transcript.jsonl" in there, self.first)
             self.assertEqual((Path(d) / "notes.txt").read_text(encoding="utf-8"), "mine")
 
+    def test_export_never_deletes_or_replaces_files_an_older_package_has_no_hashes_for(self):
+        meta = {"from": "leo", "code": None, "session": None}
+        with mock.patch.object(baton, "briefing_markdown", return_value="talk"), \
+                mock.patch.object(baton, "sgit", return_value="c" * 40), mock.patch.object(baton, "setup_hints", return_value=[]), \
+                mock.patch.object(baton, "load_config", return_value={"remote": "origin"}), \
+                mock.patch.object(baton, "remote_url", return_value=None):
+            for name in ("changes.patch", "transcript.jsonl", "brief.md"):
+                with self.subTest(name=name), tempfile.TemporaryDirectory() as d:
+                    (Path(d) / "handoff.json").write_text(json.dumps(        # as baton wrote it before 0.12
+                        {"format": "baton.handoff/v1", "files": ["handoff.json", name]}), encoding="utf-8")
+                    (Path(d) / name).write_text("my edits", encoding="utf-8")
+                    with self.assertRaises(baton.BatonError) as e:
+                        baton.write_package(Path(d), "store", "ref", meta, "leo", "hi", d)
+                    self.assertIn(name, str(e.exception))
+                    self.assertEqual((Path(d) / name).read_text(encoding="utf-8"), "my edits")
+                    self.assertEqual({x.name for x in Path(d).iterdir()}, {"handoff.json", name})
+
     def test_setup_on_windows_repairs_a_statusline_that_already_chains_baton(self):
         with tempfile.TemporaryDirectory() as d:
             with mock.patch.object(baton, "CLAUDE_HOME", Path(d)), mock.patch.object(baton, "BATON_HOME", Path(d) / ".baton"), \
@@ -2708,6 +2727,36 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.assertIn("Automatic brief", self.sent("cory", "HANDOFF.md"))
         self.assertNotIn("Initech", self.sent("cory", "HANDOFF.md") + json.dumps(self.sent("cory")))
 
+    def test_a_cloud_agent_gets_the_longer_automatic_brief_only_when_the_push_starts_it(self):
+        got = []
+
+        class Routine(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                got.append(json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))["text"])
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Routine)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        here = {"BATON_ALLOW_ANY_FIRE_URL": "1"}
+        cory, dana = self.join("cory", "dana"), self.join("dana", "cory")
+        self.baton(dana, "lend", "cory", "--runs-per-day", "50")
+        self.baton(cory, "cloud", "add", "dana", "--url", "http://127.0.0.1:%d/fire" % srv.server_port, "--token-stdin",
+                   input="tok\n", **here)
+        self.codex_work(cory, "plan the Initech deal", "Initech is drafted")
+        out = self.baton(cory, "push", "--agent", "codex", "--wake", "--yes", **here)
+        self.assertEqual(len(got), 1, out)
+        out = self.baton(cory, "wake", "dana", "--note", "start with the price", **here)
+        self.assertEqual(len(got), 2, out)
+        self.assertEqual(["Initech" in t for t in got], [True, False])
+        self.assertIn("start with the price", got[1])
+        self.assertNotIn("Initech", self.everyone_sees())
+
     def test_the_preview_shows_the_test_command_everyone_can_read(self):
         cory, _dana = self.join("cory", "dana"), self.join("dana", "cory")
         s = cory.parent / ".claude" / "projects" / baton.encode_project(str(cory)) / (self.SID + ".jsonl")
@@ -2759,6 +2808,28 @@ class SetupPublishesYourKey(unittest.TestCase):
         hook.unlink()
         self.baton(dana, *push, "--yes")
         self.assertEqual(self.sent("dana")["to"], "eve")
+
+    def test_finishing_one_relay_step_keeps_another_picked_up_meanwhile(self):
+        _cory, dana, eve = self.relay_to_dana()
+        self.baton(eve, "push", "--no-session", "--yes", "--note", "go", "--relay", "human:dana:check the docs",
+                   "--relay", "human:cory:ship them")
+        # dana's push waits at "Send it?" while another terminal picks up eve's relay
+        code = ("import builtins, subprocess, sys\nsys.path.insert(0, %r)\nimport baton_cli as b\n"
+                "def answer(q):\n"
+                "    subprocess.run([sys.executable, %r, 'pull', '--from', 'eve'], check=True, stdin=subprocess.DEVNULL)\n"
+                "    return 'y'\n"
+                "b.tty, builtins.input = lambda: True, answer\nsys.exit(b.main(sys.argv[1:]))\n"
+                % (str(HERE.parent), str(HERE.parent / "baton")))
+        p = subprocess.run([sys.executable, "-c", code, "push", "--no-session", "--note", "written"], cwd=str(dana),
+                           env=dict(baton.try_env(dana.parent, encrypt=True), PATH=self.path), stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, encoding="utf-8", timeout=120)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual((self.sent("dana")["to"], self.sent("dana")["relay"][0]["task"]), ("eve", "write it"))
+        self.baton(dana, "push", "--no-session", "--yes", "--note", "checked")
+        self.assertEqual([(s["task"], s["status"]) for s in self.sent("dana")["relay"] or []],
+                         [("check the docs", "done"), ("ship them", "active")])
+        self.baton(dana, "push", "--no-session", "--yes", "--note", "another thing")
+        self.assertIsNone(self.sent("dana")["relay"])
 
     @unittest.skipIf(os.name == "nt", "baton watch needs macOS or Linux")
     def test_a_watcher_passes_an_agents_relay_step_on(self):

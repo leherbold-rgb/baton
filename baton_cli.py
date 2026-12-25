@@ -2457,9 +2457,10 @@ def cmd_push(args, push=True):
                     notify("baton couldn't hand off", "Push failed; conversation saved locally. Run `baton doctor`.")
                 die("%s\n  The conversation itself is backed up: %s" % (e, local))
             if relay_done:
-                try:
-                    relay_carry_file(root).unlink()         # only now: a step is done once its handoff went out
-                except FileNotFoundError:
+                try:                                        # only now: a step is done once its handoff went out
+                    if json.loads(relay_carry_file(root).read_text(encoding="utf-8")) == carry:     # not one picked up since
+                        relay_carry_file(root).unlink()
+                except (FileNotFoundError, ValueError):
                     pass
         st = load_state(sid)
         st.update({"last_backup": time.time(), "to": to, "last_reason": reason, "last_error": None, "error": None,
@@ -3851,9 +3852,9 @@ def untouched_package_files(d):
         pkg = json.loads((d / "handoff.json").read_text(encoding="utf-8"))
         if not str(pkg.get("format")).startswith("baton.handoff/"):
             return set()
-        digests = pkg.get("digests")        # none before 0.12: then the list has to do
+        digests = pkg.get("digests") or {}      # none before 0.12: then nothing shows a file is unedited
         return {"handoff.json"} | {f for f in PACKAGE_FILES if f in pkg.get("files", []) and (d / f).is_file()
-                                   and (digests is None or digests.get(f) == file_digest(d / f))}
+                                   and digests.get(f) == file_digest(d / f)}
     except (OSError, ValueError, AttributeError, TypeError):
         return set()
 
@@ -3864,7 +3865,7 @@ def write_package(root, store, ref, meta, who, brief, out_dir):
     old = untouched_package_files(out)
     there = [n for n in PACKAGE_FILES if os.path.lexists(str(out / n)) and n not in old]
     if there:
-        die("%s already has %s, which baton didn't write there or you changed since. Pick an empty folder: "
+        die("%s already has %s, which baton didn't write there or you may have changed since. Pick an empty folder: "
             "baton export --package <folder>" % (out, ", ".join(there)))
     out.mkdir(parents=True, exist_ok=True)
     code = meta.get("code") or {}
