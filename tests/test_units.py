@@ -2216,6 +2216,63 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.assertNotIn("refs/baton/cory/session",
                          self.git(self.d, "--git-dir=" + str(self.remote), "for-each-ref", "--format=%(refname)"))
 
+    def sent_text(self, who):
+        """Everything readable in who's latest handoff: the brief, the metadata and the commit message."""
+        ref = "refs/baton/%s/session" % who
+        remote = "--git-dir=" + str(self.remote)
+        return {"HANDOFF.md": self.git(self.d, remote, "cat-file", "blob", ref + ":HANDOFF.md"),
+                "meta.json": self.git(self.d, remote, "cat-file", "blob", ref + ":meta.json"),
+                "message": self.git(self.d, remote, "log", "-1", "--format=%B", ref)}
+
+    def test_a_key_in_anything_you_type_for_a_handoff_is_redacted(self):
+        cory, key = self.clone("cory"), baton.TRY_SECRET
+        self.baton(cory, "init", "--name", "cory", "--partner", "dana")
+        self.work(cory)
+        (cory / "wip.txt").write_text("key = %s\n" % key)
+        brief = cory.parent / "brief.md"
+        brief.write_text("## Objective\nship it with %s\n" % key)
+        self.baton(cory, "push", "--session", self.SID, "--yes", "--brief", str(brief), "--note", "the note " + key,
+                   "--reason", "because " + key, "--relay", "agent:dana:run the tests with " + key,
+                   "--relay", "human:cory:review with " + key)
+        sent = self.sent_text("cory")
+        for name, text in sent.items():
+            with self.subTest(name):
+                self.assertNotIn(key, text)
+                self.assertIn(baton.REDACTED, text)
+        for words in ("ship it with", "the note", "run the tests with"):
+            self.assertIn(words + " " + baton.REDACTED, sent["HANDOFF.md"])
+        self.assertEqual([s["task"] for s in json.loads(sent["meta.json"])["relay"]],
+                         ["run the tests with " + baton.REDACTED, "review with " + baton.REDACTED])
+        # Code is different: it arrives exactly as it was, so the docs never promise it's redacted
+        self.assertIn(key, self.git(self.d, "--git-dir=" + str(self.remote), "cat-file", "blob", "refs/heads/baton/cory:wip.txt"))
+
+    def test_a_key_already_in_a_relay_isnt_sent_again(self):
+        """baton 0.12.1 and older sent relay steps as typed; "redact": false still does."""
+        cory, dana, key = self.clone("cory"), self.clone("dana"), baton.TRY_SECRET
+
+        def redaction(on):
+            f = cory.parent / ".baton" / "config.json"
+            f.write_text(json.dumps(dict(json.loads(f.read_text(encoding="utf-8")), redact=on)), encoding="utf-8")
+        for app, partner in ((cory, "dana"), (dana, "cory")):
+            self.baton(app, "init", "--name", app.parent.name, "--partner", partner)
+        self.work(cory)
+        redaction(False)
+        self.baton(cory, "push", "--session", self.SID, "--yes", "--relay", "human:dana:test with " + key,
+                   "--relay", "human:cory:review with " + key)
+        before = self.sent_text("cory")
+        self.assertIn(key, before["HANDOFF.md"])
+        self.assertIn(key, before["meta.json"])
+        self.baton(dana, "pull", "--from", "cory")
+        redaction(True)
+        self.baton(cory, "push", "--session", self.SID, "--yes")        # nothing new written: the last brief goes along
+        self.assertIn("carried over from an earlier handoff", self.sent_text("cory")["HANDOFF.md"])
+        self.baton(dana, "push", "--session", self.SID, "--yes", "--force", "--note", "tested")
+        self.assertEqual([s["status"] for s in self.sent_meta("dana")["relay"]], ["done", "active"])
+        for who in ("cory", "dana"):
+            for name, text in self.sent_text(who).items():
+                with self.subTest(who=who, file=name):
+                    self.assertNotIn(key, text)
+
 
 class Try(unittest.TestCase):
     """`baton try`: the whole loop in a sandbox that never points at the user's own baton, git or AI setup."""

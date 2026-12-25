@@ -2202,6 +2202,8 @@ def cmd_push(args, push=True):
             "  It will be handed over anyway (it lands in the repo root on the other side)." % (short(sid), scwd), err=True)
     to = args.to or cfg.get("partner")
     reason = args.reason or ("auto" if args.auto else "manual")
+    if cfg["redact"]:
+        reason = redact(reason, cfg)[0]
 
     st = load_state(sid)
     if args.auto:
@@ -2224,8 +2226,6 @@ def cmd_push(args, push=True):
         save_living_brief(sid, brief)
     if brief is None:
         brief = living_brief(sid)
-    if brief and cfg["redact"]:
-        brief = redact(brief, cfg)[0]
     try:
         usage = json.loads(args.usage) if args.usage else None
     except ValueError:
@@ -2246,8 +2246,6 @@ def cmd_push(args, push=True):
             brief = auto_brief(read_turns(FORMAT_OF[SESSION_AGENT[0]], read_session_raw(transcript)), None, SESSION_AGENT[0])
         except (OSError, BatonError):
             brief = None
-        if brief and cfg["redact"]:
-            brief = redact(brief, cfg)[0]
 
     del CONTINUE_FLAG[:]
     # Only "my AI is out of usage" means "please keep going": not context-full or pre-compact handoffs,
@@ -2271,10 +2269,14 @@ def cmd_push(args, push=True):
             relay_id, relay_owner = carry.get("id"), carry.get("owner")
             relay_carry_file(root).unlink()
     if relay:
+        if cfg["redact"]:       # the steps also travel in meta.json
+            relay = [dict(x, task=redact(x.get("task") or "", cfg)[0]) for x in relay]
         nxt = next((x for x in relay if x.get("status") == "active"), None)
         if nxt and nxt["kind"] == "agent" and not CONTINUE_FLAG:
             CONTINUE_FLAG.append(True)
         brief = relay_step_note(relay) + ("\n" + brief if brief else "")
+    if brief and cfg["redact"]:     # last, so it covers everything put in above, wherever it came from
+        brief = redact(brief, cfg)[0]
     del RELAY_META[:]
     if relay:
         RELAY_META.extend([relay, relay_id, relay_owner])
@@ -6561,7 +6563,8 @@ LENDING YOUR USAGE (when you're the one being woken)
   baton policy                         what an unattended agent on your usage may do (--add-stop "...")
 
 SAFETY NETS
-  Secrets are redacted before anything leaves your machine, and only private repos are used.
+  Secrets baton recognizes are redacted from the conversation, brief, notes and relay steps. Code is sent as it is.
+  Handoffs only go to repos baton can confirm are private, unless you vouch for one or turn the check off.
   Anything baton replaces is backed up first (~/.baton/backups); `baton undo` reverses a pull.
 
 SETUP AND MAINTENANCE
@@ -7860,7 +7863,7 @@ def view_html(root, store, ref, meta, who, brief):
                             for x in t.get("tools") or [])
             out.append("<div class='turn %s'><div class='who'>%s</div>%s%s</div>" % (
                 t["role"], _esc(who if t["role"] == "user" else ai), _esc(t["text"]), tools))
-    out += ["<p class='note'>Secrets were redacted before this left %s's machine. Made by baton %s.</p></main></html>" % (_esc(who), VERSION)]
+    out += ["<p class='note'>Secrets baton recognized in the brief and conversation were redacted before this left %s's machine; code is shown as it is. Made by baton %s.</p></main></html>" % (_esc(who), VERSION)]
     return "\n".join(out)
 
 
@@ -8453,7 +8456,8 @@ MCP_TOOLS = [
     {"name": "baton_handoff",
      "description": "Hand this work to a teammate (or their AI): your conversation, the uncommitted code and a brief you "
                     "write now. Call with preview: true first, show the user the result, and send (preview: false) only "
-                    "when they agree. Secrets are redacted and the conversation is encrypted for the recipient.",
+                    "when they agree. Secrets baton recognizes are redacted from the conversation and brief, not from code. "
+                    "The preview says whether the conversation is encrypted for the recipient.",
      "inputSchema": {"type": "object", "required": ["cwd", "goal", "next_steps"], "properties": {
          "cwd": _CWD,
          "to": {"type": "string", "description": "Who it's for (default: the user's partner)."},

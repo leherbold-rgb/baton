@@ -445,9 +445,18 @@ treats every handoff as untrusted input:
 - files that can run code (`.claude/`, `.github/`, `package.json`, hooks and so on) are listed on
   every pull for you to review.
 
-Secrets are redacted before anything leaves your machine, and transcripts only go to repos baton
-can confirm are private. Redaction is pattern-based, so only use private repos with people you
-trust.
+Secrets are redacted from the conversation and from what you write for a handoff (brief, notes, relay
+steps) before they leave your machine. Your code is not redacted: it's sent as it is, except git-ignored
+files and new files whose names look like secrets (`.env`, `*.pem` and similar), which stay behind.
+Redaction is pattern-based, so only use private repos with people you trust.
+
+A handoff only goes to a repo baton can confirm is private, unless you decide otherwise:
+
+- `baton init --private` vouches for one remote on a host baton can't ask (GitLab, Bitbucket).
+- `"allow_unverified": true` in `~/.baton/config.json` sends when baton can't check. A GitHub repo it knows
+  is public is still refused.
+- `"allow_public": true` there turns the check off, for public repos too.
+- In a Claude cloud session, which often can't check, baton warns and sends.
 
 ## What a handoff costs
 

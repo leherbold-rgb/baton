@@ -196,7 +196,8 @@ you're using Claude yourself, or while your computer is busy.
   (the receipt and the preview before sending say so). To refuse instead: `baton init --encrypt required`.
 - **The code and the short brief are not encrypted.** Anyone who can read the repo can read your
   uncommitted code (just like a pushed branch) and the brief.
-- **Secrets are redacted before anything leaves your machine,** tested against 38 kinds of keys,
+- **Secrets are redacted from the conversation, brief, notes and relay steps before they leave your machine,**
+  but not from your code, which is sent as it is. Redaction is tested against 38 kinds of keys,
   tokens and passwords plus a detector for random-looking strings. It's pattern-based, so it
   **can't guarantee** it catches everything. Look over the preview (`baton push --preview`), and
   keep the repo private.

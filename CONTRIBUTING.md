@@ -27,7 +27,9 @@ Ground rules:
 - **Never lose someone's work.** Anything baton replaces is backed up first and reported.
 - **Treat every handoff as untrusted input.** Validate it, strip control characters, and frame
   teammate text as text.
-- **Nothing leaves the machine unredacted, and only goes to repos baton can confirm are private.**
+- **Redact the text baton sends:** the conversation, brief, notes and relay steps. Code is sent as it is.
+- **Send only to repos baton can confirm are private,** or that the user vouched for (`baton init --private`,
+  `allow_unverified`, `allow_public`).
 - **Add a regression test with every fix.** CI runs on macOS, Linux and Windows, Python 3.8 and 3.12.
 
 The repo holds what people need to use, build and contribute to baton. A unit test (`PublicFiles`) lists
