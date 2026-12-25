@@ -2690,6 +2690,23 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.assertIn("with your own uncommitted changes", self.baton(dana, "undo"))
         self.assertEqual((dana / "a.txt").read_text(), "mine\n")
 
+    def test_the_first_screens_say_only_what_is_true(self):
+        cory = self.clone("cory")
+        (cory.parent / ".codex").mkdir()                                # Codex, and no Claude Code
+        out = self.baton(cory, "setup", "--name", "cory", "--partner", "dana")
+        self.assertNotIn("restart Claude Code", out)
+        self.assertIn("Next: send your teammate this line", out)
+        self.assertIn("can be encrypted to teammates whose key is on the repo", out)
+        self.work(cory)
+        push = ("push", "--agent", "claude", "--session", self.SID, "--to", "cory")
+        out = self.baton(cory, *push, "--note", "see src/**/*.py and **this**, then stop", "--preview")
+        self.assertIn("Note from cory: see src/**/*.py and **this**, then stop (readable", out)     # as you typed it
+        out = self.baton(cory, *push, "--note", "x", "--yes")
+        self.assertIn("what was pushed is on origin", out)              # not "everything": LFS files, say, aren't checked
+        out = self.baton(cory, "pull", "--mine", "--into", "claude", "--no-launch", "--no-verify")
+        self.assertIn("the code you handed off is in place", out)
+        self.assertNotIn("their ", out.split("── handoff brief")[1])
+
     def test_small_print_about_your_own_other_computer(self):
         laptop, desk = self.clone("laptop"), self.clone("desk")
         out = self.baton(laptop, "setup", "--name", "sam")

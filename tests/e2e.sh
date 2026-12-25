@@ -354,7 +354,7 @@ S5="55555555-0000-0000-0000-000000000005"; mksession "$LEO" "$A_REAL" "$S5"
 ( cd "$A" && echo '{"lock":2}' > package-lock.json && gitc commit -qam "bump deps" && echo wip > feature.txt && echo "leo's version" > shared.txt )
 asleo "$BATON" init --webhook "http://127.0.0.1:$(cat "$T/port")/hook" >/dev/null
 out="$(cd "$A" && asleo "$BATON" push --note "deps bumped, feature half done" 2>&1)" || { echo "$out"; fail "v0.5 push failed"; }
-check "receipt verifies the refs on the remote" grep -q "the whole handoff is on origin" <<<"$out"
+check "receipt verifies the refs on the remote" grep -q "what was pushed is on origin" <<<"$out"
 check "webhook told about the handoff" bash -c "grep '\"path\": \"/hook\"' '$T/fires.jsonl' | grep -q 'baton pull --from leo'"
 check "and gives a newcomer the one line that installs baton and picks it up" bash -c "grep '\"path\": \"/hook\"' '$T/fires.jsonl' | grep -q -- '--partner leo --pickup'"
 check ".env key names travel, values never do" bash -c "git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:meta.json | grep -q STRIPE_SECRET && ! git --git-dir='$T/r5.git' log --all -p | grep -q sk_test_abc123secret && ! git --git-dir='$T/r5.git' cat-file blob refs/baton/leo/session:meta.json | grep -q sk_test"
@@ -1042,7 +1042,7 @@ for pt in push:after-backup push:after-snapshot push:after-bundle push:after-pus
   [ "$rc" = 99 ] || fail "crash hook didn't fire at $pt (rc=$rc)"
   check "killed at $pt: leo's working tree is untouched" [ "$(cd "$A" && git status --porcelain)" = "$st_before" ]
   out="$(cd "$A" && asleo "$BATON" push --session "$S13" --to eli --force 2>&1)" || { echo "$out"; fail "push after crash at $pt failed"; }
-  check "and the next push goes through and is verified" grep -q "the whole handoff is on origin" <<<"$out"
+  check "and the next push goes through and is verified" grep -q "what was pushed is on origin" <<<"$out"
 done
 for pt in pull:after-stash pull:after-checkout pull:after-import; do
   ( cd "$B" && git stash -u -q 2>/dev/null; true )

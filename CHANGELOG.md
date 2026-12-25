@@ -84,8 +84,8 @@
   automatic brief, live view and the title of a Codex or Gemini CLI session were cut to length first and redacted
   after, and half a key doesn't look like one. They're now redacted first. The live view (`baton follow`) also uses your own `redact_patterns`.
 - **What `try`, `setup`, `push`, `pull`, `undo` and `doctor` print is shorter and plainer.** Setup now ends with the line to
-  send your teammate, and `baton pull` shows how to hand back before how to resume. `baton doctor` no longer says the GitHub CLI
-  is needed: it's optional.
+  send your teammate, and in Claude Code, `baton pull` shows how to hand back before how to resume. `baton doctor` no
+  longer says the GitHub CLI is needed: it's optional.
 - **Your own `handoff` or `pickup` skill is no longer overwritten or deleted.** `baton setup`, `install` and `update`
   replaced a Claude Code skill of that name without a word, and `baton uninstall` deleted its whole folder. Now baton
   leaves a skill that isn't its own, says so and names the command to use instead. The same goes for a skill called

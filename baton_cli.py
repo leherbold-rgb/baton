@@ -2904,8 +2904,8 @@ def cmd_push(args, push=True):
             tick("kept here", "%s (untracked and look like secrets, so not sent)"
                  % ", ".join(code["skipped"]), mark="!")
     if pushed:
-        tick("verified", "the whole handoff is on %s" % cfg["remote"] if verified else
-             "couldn't confirm the handoff is on %s; run `baton list` to check" % cfg["remote"],
+        tick("verified", "what was pushed is on %s" % cfg["remote"] if verified else
+             "couldn't confirm the push reached %s; run `baton list` to check" % cfg["remote"],
              mark="✓" if verified else "!")
     tick("backup", str(local))
     if pushed:
@@ -2988,7 +2988,8 @@ def preflight_lines(cfg, code, stats, nbytes, transcript, brief, enc_keys, enc_i
                                        if total else "nothing matched a secret pattern"))
     if brief:
         first = next((l.strip("#*- ").strip() for l in brief.splitlines() if l.strip("#*- ").strip()), "")
-        out.append("  brief         %s (readable by anyone who can read the repo)" % first.replace("**", "")[:80])
+        first = re.sub(r"^(Note from [^\s*]+:)\*\* ", r"\1 ", first)       # only the ** baton put there itself
+        out.append("  brief         %s (readable by anyone who can read the repo)" % first[:80])
     if test:
         out.append("  last test     %s (readable by anyone who can read the repo)" % " ".join(test["cmd"].split()))
     return out
@@ -3728,8 +3729,10 @@ def cmd_pull(args):
     say("baton ▸ took over from %s%s\n%s" % (who, "" if sid else " (code + brief, no conversation)", describe(meta, brief)))
     say("")
     if code:
-        tick("code", "their code is in place%s" % ("; their uncommitted changes are uncommitted here too"
-                                                   if code.get("changed") else ""))
+        own = who == cfg["name"]        # --mine: your own handoff, from this or another computer
+        tick("code", "%s in place%s" % ("the code you handed off is" if own else "their code is",
+                                        "; %s uncommitted changes are uncommitted here too" % ("its" if own else "their")
+                                        if code.get("changed") else ""))
     tick("your work", next((n for n in notes if "stash" in n), "nothing to put aside"))
     for n in notes:
         if "stash" not in n:
@@ -7132,7 +7135,7 @@ def cmd_setup(args):
             save_config(cfg)
     say("  · handoffs go through a PRIVATE git repo you both can push to (baton refuses public ones)")
     if my_age_key():
-        say("  ✓ conversations are encrypted to teammates who have run baton setup; the handoff says so when one isn't")
+        say("  ✓ conversations can be encrypted to teammates whose key is on the repo; each handoff says whether it was")
     else:
         say("  ! conversations are NOT encrypted until you install age (%s):" % AGE_INSTALL)
         say("    anyone who can read the repo can read them")
@@ -7177,7 +7180,8 @@ def cmd_setup(args):
     if not cfg.get("partner"):
         say("  For your own other computer, install baton there and run this inside the same repo:")
         say("    baton setup --name %s" % cfg["name"])
-    say("  Next: restart Claude Code (or reload the VS Code window), then send your teammate this line to run")
+    say("  Next: %ssend your teammate this line to run" % (
+        "restart Claude Code (or reload the VS Code window), then " if with_claude else ""))
     say("  (in Claude Code, they type ! first):")
     say("    " + join_line(cfg, pickup_link(here, cfg) if here and remote_url(here, cfg["remote"]) else None))
     return 0
