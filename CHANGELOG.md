@@ -15,6 +15,9 @@
 - **A key baton recognizes in a relay step is now redacted.** The text you gave `baton push --relay` was sent as you
   typed it, readable in the repo by anyone with access. It's now cleaned like notes and briefs, and one that came in
   with an older handoff isn't sent again in your next handoff. If you ever put a real key in a relay step, change it.
+- **The start of a key no longer slips through where baton shortens text.** The last prompt, last test command,
+  automatic brief, live view and the title of a Codex or Gemini CLI session were cut to length first and redacted
+  after, and half a key doesn't look like one. They're now redacted first. The live view (`baton follow`) also uses your own `redact_patterns`.
 - The README, reference and guide now say what redaction covers (the conversation, brief, notes and relay steps, not
   your code) and when a handoff can go to a repo baton can't confirm is private.
 - **`baton guide` follows `baton init --auto`.** It said baton hands off on its own even when you had set `off` or

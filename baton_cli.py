@@ -551,6 +551,11 @@ def redact(text, cfg=None, jsonl=False, stats=None):
     return text, total
 
 
+def redactor(cfg):
+    """What text goes through before any of it is cut off: half a key no longer looks like one."""
+    return (lambda t: redact(t, cfg)[0]) if cfg.get("redact", True) else str
+
+
 def is_windows_path(p):
     return bool(re.match(r"[A-Za-z]:[\\/]|\\\\", p or ""))
 
@@ -872,7 +877,7 @@ def projects_dir():
     return CLAUDE_HOME / "projects"
 
 
-def transcript_info(path):
+def transcript_info(path, scrub=str):
     """cwd, title and message counts from a transcript without loading it all."""
     info = {"cwd": None, "title": None, "user": 0, "assistant": 0, "last_prompt": None}
     with open(path, encoding="utf-8", errors="replace") as f:
@@ -893,9 +898,11 @@ def transcript_info(path):
             elif t == "last-prompt":
                 lp = row.get("lastPrompt") or row.get("prompt")
                 if isinstance(lp, str):
-                    info["last_prompt"] = lp[:200]
+                    info["last_prompt"] = lp
             elif t in ("user", "assistant") and not row.get("isSidechain"):
                 info[t] += 1
+    if info["last_prompt"]:
+        info["last_prompt"] = scrub(info["last_prompt"])[:200]
     return info
 
 
@@ -1734,7 +1741,7 @@ def make_meta(root, transcript, cfg, code, brief, reason, usage, to, redactions,
     session, cwd = None, str(root)
     if transcript:
         sagent = SESSION_AGENT[0] if SESSION_AGENT else "claude"
-        info = agent_session_info(sagent, transcript)
+        info = agent_session_info(sagent, transcript, redactor(cfg))
         cwd = info["cwd"] or str(root)
         rel = os.path.relpath(cwd, str(root)).replace(os.sep, "/") if root and within(cwd, root) else None
         scrub_txt = (lambda t: redact(t, cfg)[0] if t and cfg["redact"] else t)  # noqa: E731
@@ -2243,7 +2250,8 @@ def cmd_push(args, push=True):
 
     if not brief and transcript and (SESSION_AGENT[0] != "claude" or getattr(args, "auto_brief", False)):
         try:
-            brief = auto_brief(read_turns(FORMAT_OF[SESSION_AGENT[0]], read_session_raw(transcript)), None, SESSION_AGENT[0])
+            brief = auto_brief(read_turns(FORMAT_OF[SESSION_AGENT[0]], read_session_raw(transcript)), None, SESSION_AGENT[0],
+                               redactor(cfg))
         except (OSError, BatonError):
             brief = None
 
@@ -2303,9 +2311,7 @@ def cmd_push(args, push=True):
         if transcript:
             try:
                 chk = handoff_checks(brief, (code or {}).get("changed"),
-                                     read_turns(FORMAT_OF[SESSION_AGENT[0]], read_session_raw(transcript)))
-                if chk.get("test") and cfg["redact"]:
-                    chk["test"]["cmd"] = redact(chk["test"]["cmd"], cfg)[0]
+                                     read_turns(FORMAT_OF[SESSION_AGENT[0]], read_session_raw(transcript), redactor(cfg)))
                 meta["checks"] = chk
             except Exception:   # the checks are a courtesy: never let them stop a handoff
                 pass
@@ -4115,10 +4121,8 @@ def wake_text(cfg, meta, brief, root, reason, note=None):
     if note:
         lines += ["", "note from %s: %s" % (meta["from"], note)]
     if brief:
-        lines += ["", "brief:", brief.strip()[:6000]]
-    text = "\n".join(lines)
-    if cfg.get("redact", True):
-        text = redact(text, cfg)[0]
+        lines += ["", "brief:", redactor(cfg)(brief).strip()[:6000]]
+    text = redactor(cfg)("\n".join(lines))
     # The routine wraps this in <routine-fire-payload>; never let the text close that wrapper.
     return re.sub(r"(?i)routine-fire-payload", "routine_fire_payload", clean(text))
 
@@ -4852,8 +4856,10 @@ def night_worktree(root, who):
     return wt
 
 
-def readable_event(line):
-    """Turn one line of `claude -p --output-format stream-json` into short human-readable lines."""
+def readable_event(line, cfg):
+    """Turn one line of `claude -p --output-format stream-json` into short human-readable lines, always redacted."""
+    def scrub(t):
+        return redact(clean(str(t)), cfg)[0]
     try:
         ev = json.loads(line)
     except ValueError:
@@ -4866,11 +4872,11 @@ def readable_event(line):
             if not isinstance(part, dict):
                 continue
             if part.get("type") == "text" and (part.get("text") or "").strip():
-                out.append("claude: " + clean(part["text"]).strip()[:600])
+                out.append("claude: " + scrub(part["text"]).strip()[:600])
             elif part.get("type") == "tool_use":
                 inp = part.get("input") or {}
                 hint = inp.get("command") or inp.get("file_path") or inp.get("description") or inp.get("pattern") or ""
-                out.append("  → %s %s" % (part.get("name"), clean(str(hint)).splitlines()[0][:160] if hint else ""))
+                out.append("  → %s %s" % (part.get("name"), scrub(hint).splitlines()[0][:160] if hint else ""))
     elif t == "user":
         for part in (ev.get("message") or {}).get("content") or []:
             if isinstance(part, dict) and part.get("type") == "tool_result" and part.get("is_error"):
@@ -4881,8 +4887,8 @@ def readable_event(line):
         if isinstance(u, (int, float)) and info.get("rateLimitType"):
             out.append("  (usage: %s %d%%)" % (info["rateLimitType"].replace("_", "-"), u * 100 if u <= 1.5 else u))
     elif t == "result":
-        out.append("result: " + clean(str(ev.get("result") or ev.get("subtype") or "done"))[:600])
-    return [redact(l)[0] for l in out]
+        out.append("result: " + scrub(ev.get("result") or ev.get("subtype") or "done")[:600])
+    return [redact(l, cfg)[0] for l in out]
 
 
 def publish_live(root, cfg, live):
@@ -4968,7 +4974,7 @@ def run_night_shift(root, cfg, who, meta, claude_bin, message=None, resume=None,
         reader = threading.Thread(target=lambda: [q_lines.put(l) for l in proc.stdout] and None, daemon=True)
         reader.start()
         live = {"who": who, "by": cfg_me, "started": time.time(), "status": "running", "branch": branch,
-                "lines": ["%s's Claude picked up %s's work%s" % (cfg_me, who, " with a message: " + clean(message)[:200]
+                "lines": ["%s's Claude picked up %s's work%s" % (cfg_me, who, " with a message: " + redact(clean(message), cfg)[0][:200]
                                                                    if message else "")]}
         publish_live(root, cfg, live)
         last_live, new_lines = time.time(), 0
@@ -4977,7 +4983,7 @@ def run_night_shift(root, cfg, who, meta, claude_bin, message=None, resume=None,
                 line = q_lines.get(timeout=1)
                 lf.write(line)
                 meter.feed(line)
-                rl = readable_event(line)
+                rl = readable_event(line, cfg)
                 live["lines"] += rl
                 new_lines += len(rl)
             except queue.Empty:
@@ -7322,12 +7328,13 @@ def _clip_ends(s, n):
     return s[:head] + "\n…[truncated]…\n" + s[-(n - head):]
 
 
-def _tool_hint(inp):
+def _tool_hint(inp, scrub=str):
     """One readable line for a tool call's input."""
     if isinstance(inp, str):
         try:
             inp = json.loads(inp)
         except ValueError:
+            inp = scrub(inp)
             return _clip(inp.splitlines()[0] if inp.strip() else "", 200)
     if isinstance(inp, dict):
         for k in ("command", "cmd", "file_path", "path", "absolute_path", "pattern", "query", "url", "description", "prompt"):
@@ -7335,9 +7342,10 @@ def _tool_hint(inp):
             if isinstance(v, list):
                 v = " ".join(str(x) for x in v)
             if v:
-                return _clip(str(v).splitlines()[0] if str(v).strip() else "", 200)
-        return _clip(json.dumps(inp, ensure_ascii=False), 200)
-    return _clip(json.dumps(inp, ensure_ascii=False) if inp is not None else "", 200)
+                v = scrub(str(v))
+                return _clip(v.splitlines()[0] if v.strip() else "", 200)
+        return _clip(scrub(json.dumps(inp, ensure_ascii=False)), 200)
+    return _clip(scrub(json.dumps(inp, ensure_ascii=False)) if inp is not None else "", 200)
 
 
 def _add_turn(turns, role, text, tools=(), ts=None):
@@ -7373,7 +7381,7 @@ def read_session_raw(path):
 
 # ---- Claude Code
 
-def turns_from_claude(raw):
+def turns_from_claude(raw, scrub=str):
     turns, pending = [], {}
     for row in _jsonl_rows(raw):
         if row.get("type") not in ("user", "assistant") or row.get("isSidechain") or row.get("isMeta"):
@@ -7389,7 +7397,7 @@ def turns_from_claude(raw):
             if kind == "text":
                 texts.append(part.get("text") or "")
             elif kind == "tool_use":
-                tool = {"name": part.get("name") or "tool", "input": _tool_hint(part.get("input")), "output": ""}
+                tool = {"name": part.get("name") or "tool", "input": _tool_hint(part.get("input"), scrub), "output": ""}
                 if part.get("id"):
                     pending[part["id"]] = tool
                 tools.append(tool)
@@ -7458,7 +7466,7 @@ def codex_sessions(root):
     return out
 
 
-def turns_from_codex(raw):
+def turns_from_codex(raw, scrub=str):
     turns, pending, saw_items = [], {}, False
     rows = list(_jsonl_rows(raw))
     for row in rows:
@@ -7475,7 +7483,7 @@ def turns_from_codex(raw):
             _add_turn(turns, p["role"], text, (), ts)
         elif kind in ("function_call", "custom_tool_call", "local_shell_call"):
             args = p.get("arguments") if kind == "function_call" else p.get("input") if kind == "custom_tool_call" else p.get("action")
-            tool = {"name": p.get("name") or "shell", "input": _tool_hint(args), "output": ""}
+            tool = {"name": p.get("name") or "shell", "input": _tool_hint(args, scrub), "output": ""}
             if p.get("call_id") or p.get("id"):
                 pending[p.get("call_id") or p.get("id")] = tool
             _add_turn(turns, "assistant", "", [tool], ts)
@@ -7556,7 +7564,7 @@ def _gemini_text(content):
                      if isinstance(p, dict) and p.get("text") and not p.get("thought"))
 
 
-def turns_from_gemini(raw):
+def turns_from_gemini(raw, scrub=str):
     turns = []
     for m in gemini_parse(raw)[1]:
         if m.get("type") not in ("user", "gemini"):
@@ -7569,7 +7577,8 @@ def turns_from_gemini(raw):
             out = tc.get("resultDisplay")
             if not isinstance(out, str):
                 out = json.dumps(tc.get("result"), ensure_ascii=False)[:2000] if tc.get("result") else ""
-            tools.append({"name": tc.get("name") or "tool", "input": _tool_hint(tc.get("args")), "output": _clip_ends(out, 2000)})
+            tools.append({"name": tc.get("name") or "tool", "input": _tool_hint(tc.get("args"), scrub),
+                          "output": _clip_ends(out, 2000)})
         _add_turn(turns, "user" if m["type"] == "user" else "assistant", text, tools, m.get("timestamp"))
     return turns
 
@@ -7629,12 +7638,13 @@ def gemini_session_text(turns, sid, root, raw_same=None):
 
 # ---- one interface over all of them
 
-def read_turns(fmt, raw):
+def read_turns(fmt, raw, scrub=str):
+    """scrub: what each tool call's input goes through before it's shortened to one line."""
     if fmt == "codex-rollout-jsonl":
-        return turns_from_codex(raw)
+        return turns_from_codex(raw, scrub)
     if fmt == "gemini-chat-jsonl":
-        return turns_from_gemini(raw)
-    return turns_from_claude(raw)
+        return turns_from_gemini(raw, scrub)
+    return turns_from_claude(raw, scrub)
 
 
 def turn_text(t, tool_out=600):
@@ -7696,15 +7706,15 @@ def session_id_of(agent, path):
     return Path(path).stem
 
 
-def agent_session_info(agent, path):
+def agent_session_info(agent, path, scrub=str):
     """cwd, title, message counts and the last prompt, whatever tool the session came from."""
     if agent == "claude":
-        return transcript_info(path)
+        return transcript_info(path, scrub)
     raw = read_session_raw(path)
     turns = read_turns(FORMAT_OF[agent], raw)
     users = [t for t in turns if t["role"] == "user"]
     info = {"cwd": None, "title": None, "user": len(users), "assistant": len(turns) - len(users),
-            "last_prompt": users[-1]["text"][:200] if users else None}
+            "last_prompt": scrub(users[-1]["text"])[:200] if users else None}
     if agent == "codex":
         info["cwd"] = codex_meta(path).get("cwd")
     else:
@@ -7714,7 +7724,8 @@ def agent_session_info(agent, path):
         except OSError:
             pass
     if not info["title"] and users:
-        info["title"] = users[0]["text"].strip().splitlines()[0][:80] if users[0]["text"].strip() else None
+        first = scrub(users[0]["text"]).strip()
+        info["title"] = first.splitlines()[0][:80] if first else None
     return info
 
 
@@ -7731,7 +7742,7 @@ def detect_agent():
     return None
 
 
-def auto_brief(turns, code=None, agent=None):
+def auto_brief(turns, code=None, agent=None, scrub=str):
     """A brief written without any AI, from the conversation itself: for handoffs from a tool that can't write one
     (or when you're out of usage). Labelled as automatic so the reader knows nobody curated it."""
     users = [t for t in turns if t["role"] == "user" and t.get("text")]
@@ -7739,11 +7750,11 @@ def auto_brief(turns, code=None, agent=None):
     out = ["_Automatic brief: baton wrote this from the conversation%s, without an AI._" % (
         " in " + agent_name(agent) if agent else ""), ""]
     if users:
-        out += ["## Objective", "", _clip(users[0]["text"], 600), ""]
+        out += ["## Objective", "", _clip(scrub(users[0]["text"]), 600), ""]
         if len(users) > 1:
-            out += ["## Latest request", "", _clip(users[-1]["text"], 600), ""]
+            out += ["## Latest request", "", _clip(scrub(users[-1]["text"]), 600), ""]
     if said:
-        out += ["## Current state", "", "Where the assistant left off:", "", _clip(said[-1]["text"], 1200), ""]
+        out += ["## Current state", "", "Where the assistant left off:", "", _clip(scrub(said[-1]["text"]), 1200), ""]
     if code and code.get("changed"):
         out += ["## Uncommitted files", ""] + ["- `%s`" % f for f in code["changed"][:40]] + [""]
     out += ["## Next steps", "", "Not written down. Read the end of the conversation, then continue from the latest request."]
@@ -8146,15 +8157,14 @@ def excerpt(turns, call, fmt, cfg, src_root=None):
     def scrub(t, n):
         if isinstance(src_root, str) and len(src_root) > 1:
             t = t.replace(src_root.rstrip("/") + "/", "")
-        t = clean(_clip(t, n))
-        return redact(t, cfg)[0] if cfg.get("redact", True) else t
+        return _clip(redactor(cfg)(clean(t)), n)
     out = []
     last = turns[-1] if turns else None
     prompt = next((t for t in reversed(turns[:-1]) if t["role"] == "user" and t.get("text")), None) if last else None
     if prompt:
         out.append({"role": "user", "text": scrub(prompt["text"], 500), "ts": prompt.get("ts")})
     if last:
-        hint = _tool_hint(next((call[k] for k in ("input", "arguments", "args", "action") if k in call), None))
+        hint = _tool_hint(next((call[k] for k in ("input", "arguments", "args", "action") if k in call), None), redactor(cfg))
         said = scrub(last.get("text") or "", 500) if last["role"] != "user" else ""
         out.append({"role": ai, "text": ((said + "\n") if said else "") + scrub("[%s: %s]" % (call.get("name") or "shell", hint), 300),
                     "ts": last.get("ts")})
