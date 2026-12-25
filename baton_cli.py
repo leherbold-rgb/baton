@@ -1741,9 +1741,16 @@ def unknown_recipient_ok(enc_info, to, args):
                    "UNENCRYPTED?" % to, default=False)
 
 
-def came_encrypted(store, ref):
-    """Is this handoff's conversation encrypted? Once you've opened it, it must not go back out in the open."""
-    return any(git_ok("--git-dir=%s" % store, "cat-file", "-e", ref + ":session.jsonl" + x) for x in (".age", ".pq.age"))
+def came_encrypted(store, ref, meta):
+    """Did this handoff's conversation come encrypted? Then, once you've opened it, it must not go back out in the
+    open. Yes unless git finds it in plain text, so a failed lookup never counts as "it was in the open"."""
+    return bool(meta.get("encrypted")) or not any(
+        git_ok("--git-dir=%s" % store, "cat-file", "-e", ref + ":session.jsonl" + x) for x in ("", ".gz"))
+
+
+def mark_encrypted(sid):
+    """Remember it before the text lands in that session, so a crash in between can't lose it."""
+    save_state(sid, dict(load_state(sid), came_encrypted=True))
 
 
 def plan_encryption(root, cfg, to, private=False):
@@ -1856,23 +1863,27 @@ def plan_or_reason(root, cfg, to, private=False):
                             "meant, send with `--to %s` (and `baton init --partner %s` to make it the default)"
                             % (who, ", ".join(others[:5]), others[0], others[0]))
     if unvouched and not blocked:
-        # Anyone who can push can publish a key under any name. So one you've never sent to only ever takes the place
-        # of sending in the open, is always named on screen, and isn't pinned.
-        new_here, trust = ", ".join(unvouched[:5]), ", ".join("baton keys trust %s" % w for w in unvouched[:5])
+        # Anyone who can push can publish a key under any name. So one you haven't confirmed only ever takes the place
+        # of sending in the open, never locks out someone who has handed off here, is always named on screen, and
+        # isn't pinned.
+        new_here = ", ".join(unvouched[:5])
+        trust = "baton keys trust %s" % (unvouched[0] if len(unvouched) == 1 else "<name>")
         if len(names) > 1:
-            say("baton ▸ %s has a key here but you've never sent to them, so they won't be able to read this. If you "
+            say("baton ▸ %s has a key here that you haven't confirmed, so they won't be able to read this. If you "
                 "know them, run: %s" % (new_here, trust), err=True)
-        elif mode == "auto" and not private:
+        elif mode == "auto" and not private and not targets:
             for who in unvouched:
                 got = [pub for _, (pub, _) in sorted(published_keys(store, metas, who).items())]
                 keys += got
                 names.append(who)
                 if any(not is_pq_key(k) for k in got):
                     classic.append(who)
-            say("baton ▸ encrypting to %s, who you've never sent to: better than readable by everyone with repo access. "
-                "If you know them, run: %s" % (new_here, trust), err=True)
+            say("baton ▸ encrypting to %s, whose key you haven't confirmed: better than readable by everyone with repo "
+                "access. If you know them, run: %s" % (", ".join(unvouched), trust), err=True)      # all who can read it
         else:
-            return None, ("%s is new here. If it's for them, name them: `baton push --to %s`" % (new_here, unvouched[0])), []
+            no_key = "%s has no key baton can use yet, and " % ", ".join(targets[:5]) if targets else ""
+            return None, ("%s%s is new here. If it's for them, name them: `baton push --to %s`"
+                          % (no_key, new_here, unvouched[0])), []
     if just_you and not own:
         if own_why:         # an approved machine's key changed or is gone: never fall back to plaintext over it
             return None, own_why, []
@@ -2903,7 +2914,8 @@ def cmd_push(args, push=True):
                 tick("woke", "no cloud agent registered%s - see `baton cloud add`" % (" for " + to if to else ""), mark="!")
         post_webhook(cfg, "handoff", meta, brief, root)
     if args.auto and pushed:
-        notify("baton", "Auto handoff (%s): session pushed%s." % (reason, " for " + to if to else ""))
+        notify("baton", "Auto handoff (%s): session pushed%s." % (
+            reason, " for " + to if to else ", encrypted to " + ", ".join(enc_info) if enc_keys else ""))
     return 0
 
 
@@ -3585,9 +3597,8 @@ def cmd_pull(args):
 
     reader = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
     if ((args.cloud or getattr(args, "briefing", False)) and SID_RX.match(reader) and meta.get("session")
-            and came_encrypted(store, ref) and session_text(store, ref) is not None):
-        # the Claude session running this reads the conversation in the briefing
-        save_state(reader, dict(load_state(reader), came_encrypted=True))
+            and came_encrypted(store, ref, meta) and session_text(store, ref) is not None):
+        mark_encrypted(reader)      # the Claude session running this reads the conversation in the briefing
     if args.cloud:
         save_undo(root, undo)
         remember_relay(root, cfg, meta)
@@ -3617,6 +3628,9 @@ def cmd_pull(args):
         target = projects_dir() / encode_project(dest_cwd) / ("%s.jsonl" % sid)
         undo["transcript"] = {"path": str(target), "existed": target.exists()}
         save_undo(root, undo)
+        sealed = came_encrypted(store, ref, meta)
+        if sealed:
+            mark_encrypted(sid)
         try:
             sid, dest_cwd, _ = import_session(root, store, ref, meta)
             crash_point("pull:after-import")
@@ -3629,7 +3643,7 @@ def cmd_pull(args):
         undo["transcript"]["backup"] = latest_replaced(root, sid) if undo["transcript"]["existed"] else None
         st = load_state(sid)
         st.update({"pulled_ts": meta.get("created_ts"), "pulled_from": who, "held_by": None,
-                   "came_encrypted": came_encrypted(store, ref)})
+                   "came_encrypted": sealed})
         save_state(sid, st)
         pend = BATON_HOME / "pending"
         pend.mkdir(parents=True, exist_ok=True)
@@ -3716,10 +3730,14 @@ def hand_to_other_agent(root, store, ref, meta, who, brief, notes, target, launc
              % " and ".join((meta.get("encrypted") or {}).get("to") or ["someone else"]), mark="!")
     if raw is not None and target in ("codex", "gemini"):
         try:
+            sealed = came_encrypted(store, ref, meta)
+            if sealed:
+                mark_encrypted(meta["session"]["id"])
             native = install_for_agent(target, root, meta, raw, who)
+            crash_point("pull:after-import")
             st = load_state(native[0])      # so handing it back isn't mistaken for a clash with the sender
             st.update({"pulled_ts": meta.get("created_ts"), "pulled_from": who, "held_by": None,
-                       "came_encrypted": came_encrypted(store, ref)})
+                       "came_encrypted": sealed})
             save_state(native[0], st)
             src =agent_name(AGENT_OF_FORMAT.get(session_format(meta), "claude"))
             tick("conversation", "%s session %s%s" % (agent_name(target), short(native[0]),
