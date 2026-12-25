@@ -6918,6 +6918,61 @@ def is_ours(cmd):
         re.search(r"(^|[/\\])baton(\.exe)?['\"]?\s+(statusline|snapshot|push|hook)\b", cmd or "", re.I))
 
 
+# A line every released version of each skill has: how baton tells its own file from one you wrote. Never reword them.
+SKILL_MARKS = {"handoff": "Hand this session off with baton. Extra instructions from the user:",
+               "pickup": "Pick up a teammate's handoff with baton. Extra instructions from the user:",
+               "baton": "baton moves work between teammates and their AI tools through the team's private git repo."}
+
+
+def read_skill(folder, name):
+    """(text, is it baton's?) of the skill called `name` in a skills folder; (None, False) if there is none."""
+    try:
+        text = (folder / name / "SKILL.md").read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return None, False
+    except OSError:                 # there, but unreadable: not known to be baton's
+        return "", False
+    return text, SKILL_MARKS[name] in text
+
+
+def write_skill(folder, name, body, instead, remove=False):
+    """Write (or remove) one of baton's skills. One you wrote yourself is left alone. If baton's own says something
+    else than `body` (an older version, or you edited it), it's copied to ~/.baton/backups/skills first."""
+    f = folder / name / "SKILL.md"
+    old, ours = read_skill(folder, name)
+    if old is not None and not ours:
+        say("baton ▸ left %s alone: it isn't baton's%s" % (f, "" if remove else ". Use %s instead" % instead))
+        return
+    if old is not None and old != body:
+        kept = BATON_HOME / "backups" / "skills" / ("%s-%s-%s.md" % (folder.parent.name.lstrip("."), name, snap_stamp()))
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(f), str(kept))
+        say("baton ▸ %s %s; your earlier copy is %s" % ("removed" if remove else "updated", f, kept))
+    if not remove:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(body, encoding="utf-8")
+    elif old is not None:
+        f.unlink()
+        try:
+            f.parent.rmdir()        # only if nothing of yours is in it
+        except OSError:
+            pass
+
+
+def claude_skills(exe, remove=False):
+    for name, body, instead in (("handoff", HANDOFF_SKILL, "`baton push`"), ("pickup", PICKUP_SKILL, "`baton pull`")):
+        write_skill(CLAUDE_HOME / "skills", name, body.replace("__BATON__", exe), instead, remove)
+
+
+def agent_skill(folder, agent, exe, remove=False):
+    write_skill(folder, "baton", AGENT_SKILL.replace("__BATON__", exe).replace("__AGENT__", agent),
+                "`baton push` and `baton pull`", remove)
+
+
+def installed_skills():
+    return ["/" + name for name in ("handoff", "pickup") if read_skill(CLAUDE_HOME / "skills", name)[1]]
+
+
 def install_claude(cfg):
     exe = shell_cmd(not_a_cache_copy(SELF))         # before anything is written
     settings = CLAUDE_HOME / "settings.json"
@@ -6946,10 +7001,7 @@ def install_claude(cfg):
     settings.parent.mkdir(parents=True, exist_ok=True)
     settings.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     save_config(cfg)
-    for name, body in (("handoff", HANDOFF_SKILL), ("pickup", PICKUP_SKILL)):
-        d = CLAUDE_HOME / "skills" / name
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "SKILL.md").write_text(body.replace("__BATON__", exe), encoding="utf-8")
+    claude_skills(exe)
     return settings
 
 
@@ -6960,7 +7012,7 @@ def cmd_install(args):
     say("  statusline  context / 5h / 7d usage; auto %s at %s%%%s" % (
         cfg["auto_action"], cfg["threshold"], "  (your old statusline is kept in front)" if cfg.get("chain_statusline") else ""))
     say("  hooks       PreCompact(auto) -> %s,  SessionStart(resume) -> handoff context" % cfg["auto_action"])
-    say("  skills      /handoff  /pickup")
+    say("  skills      %s" % ("  ".join(installed_skills()) or "none"))
     say("  Restart Claude Code (or reload the VS Code window) to pick it up.")
     return 0
 
@@ -7005,7 +7057,8 @@ def cmd_setup(args):
     say("baton %s ▸ set up as '%s'%s" % (VERSION, cfg["name"],
                                        ", partner '%s'" % cfg["partner"] if cfg.get("partner") else ""))
     if with_claude:
-        say("  ✓ Claude Code statusline, PreCompact + SessionStart hooks, /handoff and /pickup")
+        skills = " and ".join(installed_skills())
+        say("  ✓ Claude Code statusline, PreCompact + SessionStart hooks%s" % (", " + skills if skills else ""))
         if cfg["auto_action"] == "off":
             say("  · automatic handoffs are off (baton init --auto push turns them on)")
         else:
@@ -7018,8 +7071,7 @@ def cmd_setup(args):
                 try:
                     write_mcp_config(path, kind, agent, exe)
                     if skills is not None:
-                        (skills / "baton").mkdir(parents=True, exist_ok=True)
-                        (skills / "baton" / "SKILL.md").write_text(AGENT_SKILL.replace("__BATON__", exe).replace("__AGENT__", agent), encoding="utf-8")
+                        agent_skill(skills, agent, exe)
                 except (OSError, BatonError) as e:
                     say("  ! couldn't connect %s: %s" % (agent_name(agent), e))
         say("  ✓ connected %s: ask it to hand off or pick up (restart it first)" % ", ".join(agent_name(a) for a in others))
@@ -7747,7 +7799,10 @@ def cmd_update(args):
     after = git("rev-parse", "--short", "HEAD", cwd=app)
     say("baton ▸ %s" % ("already up to date (%s)" % after if before == after else "updated %s -> %s" % (before, after)))
     if before != after:
-        subprocess.run(self_cmd() + ["install"], capture_output=True)
+        p = subprocess.run(self_cmd() + ["install"], capture_output=True)
+        for line in p.stdout.decode("utf-8", "replace").splitlines():
+            if "SKILL.md" in line:              # a skill of yours it left alone, or an edited one it replaced
+                say(line)
     return 0
 
 
@@ -7770,8 +7825,7 @@ def cmd_uninstall(args):
             if not hooks[event]:
                 del hooks[event]
         settings.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    for name in ("handoff", "pickup"):
-        rmtree(CLAUDE_HOME / "skills" / name)
+    claude_skills(shell_cmd(SELF), remove=True)
     say("baton ▸ removed hooks, statusline and skills. Config and backups stay in %s." % BATON_HOME)
     return 0
 
@@ -9416,17 +9470,7 @@ def cmd_connect(args):
             continue
         changed = write_mcp_config(path, kind, agent, exe, remove=args.remove)
         if skills is not None:
-            sk = skills / "baton" / "SKILL.md"
-            if args.remove:
-                if sk.exists() and "baton moves work between teammates" in sk.read_text(encoding="utf-8", errors="replace"):
-                    sk.unlink()
-                    try:
-                        sk.parent.rmdir()
-                    except OSError:
-                        pass
-            else:
-                sk.parent.mkdir(parents=True, exist_ok=True)
-                sk.write_text(AGENT_SKILL.replace("__BATON__", exe).replace("__AGENT__", agent), encoding="utf-8")
+            agent_skill(skills, agent, exe, remove=args.remove)
         done.append((agent, path, changed))
     if not done:
         say("baton ▸ no AI tools found to connect (looked for %s)." % ", ".join(agent_name(t[0]) for t in connect_targets()))

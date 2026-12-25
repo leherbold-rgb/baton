@@ -1752,6 +1752,147 @@ class SafeDefaults(unittest.TestCase):
                                    "git@gitlab.com:team/app.git"])
 
 
+class YourOwnSkills(unittest.TestCase):
+    """The real commands in a throwaway HOME, with skills already where baton puts its own."""
+    MINE = "---\nname: %s\ndescription: my own\n---\n\nWrite HANDOFF.md, then hand off with baton if I ask.\n"
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.home = Path(d.name).resolve()
+        for tool in (".claude", ".gemini", ".codex", ".cursor"):
+            (self.home / tool).mkdir()
+        self.claude = {n: self.home / ".claude" / "skills" / n / "SKILL.md" for n in ("handoff", "pickup")}
+        self.agents = [self.home / p / "skills" / "baton" / "SKILL.md" for p in (".agents", ".gemini", ".cursor")]
+
+    def run_baton(self, *argv):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("BATON_", "CLAUDE", "CODEX_", "GEMINI_", "COPILOT_"))}
+        env.update(HOME=str(self.home), USERPROFILE=str(self.home), BATON_HOME=str(self.home / ".baton"),
+                   GIT_CONFIG_GLOBAL=os.devnull, BATON_DRY_SERVICE="1", BATON_NO_NOTIFY="1", PYTHONIOENCODING="utf-8")
+        p = subprocess.run([sys.executable, str(HERE.parent / "baton_cli.py")] + list(argv), cwd=str(self.home), env=env,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+        out = p.stdout.decode("utf-8", "replace")
+        self.assertEqual(p.returncode, 0, out)
+        return out
+
+    def put(self, path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def saved(self):
+        return [f.read_text(encoding="utf-8") for f in (self.home / ".baton" / "backups").glob("skills/*")]
+
+    def test_your_own_handoff_skill_survives_setup_install_and_uninstall(self):
+        mine = self.MINE % "handoff"
+        self.put(self.claude["handoff"], mine)
+        extra = self.claude["handoff"].with_name("template.md")
+        self.put(extra, "my template")
+        for argv in (["install"], ["setup", "--name", "leo", "--continue", "off"]):
+            out = self.run_baton(*argv)
+            self.assertEqual(self.claude["handoff"].read_text(encoding="utf-8"), mine, argv)
+            told = [x for x in out.splitlines() if str(self.claude["handoff"]) in x]
+            self.assertEqual(len(told), 1, out)
+            self.assertIn("`baton push`", told[0])
+            wired = [x for x in out.splitlines() if "/pickup" in x and ("skills  " in x or "statusline" in x)]
+            self.assertEqual(len(wired), 1, out)
+            self.assertNotIn("/handoff", wired[0])          # doesn't claim a /handoff it didn't install
+            self.assertIn("pull --info", self.claude["pickup"].read_text(encoding="utf-8"))
+        out = self.run_baton("uninstall")
+        self.assertIn(str(self.claude["handoff"]), out)
+        self.assertEqual((self.claude["handoff"].read_text(encoding="utf-8"), extra.read_text(encoding="utf-8")),
+                         (mine, "my template"))
+        self.assertFalse(self.claude["pickup"].parent.exists())
+        self.assertEqual(self.saved(), [])
+
+    def test_your_files_next_to_batons_skill_survive_uninstall(self):
+        self.run_baton("install")
+        notes = self.claude["pickup"].with_name("notes.md")
+        self.put(notes, "mine")
+        self.run_baton("uninstall")
+        self.assertEqual([p.name for p in notes.parent.iterdir()], ["notes.md"])
+        self.assertFalse(self.claude["handoff"].parent.exists())
+
+    def test_batons_older_or_edited_skill_is_updated_and_the_old_copy_kept(self):
+        self.run_baton("install")
+        now = {n: f.read_text(encoding="utf-8") for n, f in self.claude.items()}
+        self.assertNotIn("SKILL.md", self.run_baton("install"))     # nothing changed, nothing to say
+        self.assertEqual(self.saved(), [])
+        edited = now["handoff"] + "4. Always write the brief in German.\n"
+        self.put(self.claude["handoff"], edited)
+        out = self.run_baton("install")
+        self.assertEqual(self.claude["handoff"].read_text(encoding="utf-8"), now["handoff"])
+        self.assertEqual(self.saved(), [edited])
+        self.assertIn(str(self.home / ".baton" / "backups" / "skills"), out)
+        again = now["pickup"] + "4. Then run the tests.\n"
+        self.put(self.claude["pickup"], again)
+        out = self.run_baton("uninstall")
+        self.assertIn(str(self.home / ".baton" / "backups" / "skills"), out)
+        self.assertFalse(any(f.parent.exists() for f in self.claude.values()))
+        self.assertEqual(sorted(self.saved()), sorted([edited, again]))
+
+    def test_skills_from_the_first_release_are_still_batons(self):
+        # /pickup as 0.2.0 wrote it, and /handoff's lines that have changed since
+        self.put(self.claude["pickup"], """---
+name: pickup
+description: Take over a Claude Code session a teammate handed off with baton. Restores their branch and uncommitted changes and imports their conversation. Use when the user types /pickup or says to pick up or take over their partner's work.
+---
+
+Pick up a teammate's handoff with baton. Extra instructions from the user: $ARGUMENTS
+
+1. Run `/old/baton pull --info` (add `--from <name>` if the user named someone) and show the user what is waiting.
+""")
+        self.put(self.claude["handoff"], """---
+name: handoff
+description: Hand this Claude Code session and its uncommitted work to a teammate with baton
+---
+
+Hand this session off with baton. Extra instructions from the user: $ARGUMENTS
+
+2. Run `/old/baton push --brief <that file>`. Add `--to <name>` if the user named someone other than the default partner.
+""")
+        old = {n: f.read_text(encoding="utf-8") for n, f in self.claude.items()}
+        self.run_baton("install")
+        for n, f in self.claude.items():
+            self.assertNotIn("/old/baton", f.read_text(encoding="utf-8"), n)
+            self.put(f, old[n])
+        self.run_baton("uninstall")
+        self.assertFalse(any(f.parent.exists() for f in self.claude.values()))
+
+    def test_your_own_baton_skill_survives_connect_setup_and_remove(self):
+        mine = self.MINE % "baton"
+        for f in self.agents:
+            self.put(f, mine)
+        for argv in (["connect"], ["setup", "--name", "leo", "--continue", "off"], ["connect", "--remove"]):
+            out = self.run_baton(*argv)
+            for f in self.agents:
+                self.assertEqual(f.read_text(encoding="utf-8"), mine, argv)
+                self.assertIn(str(f), out)
+        self.assertEqual(self.saved(), [])
+
+    def test_an_edited_baton_skill_is_kept_when_connect_replaces_or_removes_it(self):
+        self.run_baton("connect")
+        now = [f.read_text(encoding="utf-8") for f in self.agents]
+        for argv in (["connect"], ["connect", "--remove"]):
+            for f, text in zip(self.agents, now):
+                self.put(f, text + "\nMine: %s %s\n" % (argv[-1], f.parent.parent.parent.name))
+            self.run_baton(*argv)
+            self.assertEqual([f.read_text(encoding="utf-8") for f in self.agents if f.exists()],
+                             now if argv == ["connect"] else [])
+        self.assertEqual(sorted(x.splitlines()[-1] for x in self.saved()),
+                         sorted("Mine: %s %s" % (a, t) for a in ("connect", "--remove") for t in (".agents", ".gemini", ".cursor")))
+
+    def test_update_passes_on_what_happened_to_a_skill(self):
+        app = self.home / "app"
+        (app / ".git").mkdir(parents=True)
+        done = mock.Mock(stdout="baton ▸ installed\nbaton ▸ updated /x/SKILL.md; your earlier copy is /y\n".encode("utf-8"))
+        said = []
+        with mock.patch.object(baton, "SELF", app / "baton"), mock.patch.object(baton, "say", lambda m="", **k: said.append(m)), \
+                mock.patch.object(baton, "git", side_effect=["aaa", "", "bbb"]), \
+                mock.patch.object(baton.subprocess, "run", return_value=done):
+            baton.cmd_update(argparse.Namespace())
+        self.assertEqual(said[1:], ["baton ▸ updated /x/SKILL.md; your earlier copy is /y"])
+
+
 class Windows(unittest.TestCase):
     """What native Windows needs, checked on every OS (the windows-latest CI job runs the real thing)."""
 

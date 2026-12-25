@@ -27,7 +27,8 @@ runs `baton setup`, which:
 - takes your name from your GitHub login (or `--name`),
 - wires up Claude Code: the statusline, a `PreCompact` and a `SessionStart` hook, and the
   `/handoff` and `/pickup` skills (your `settings.json` is backed up first, and an existing
-  statusline is kept),
+  statusline is kept). A `handoff` or `pickup` skill of your own stays: setup says so, and you use `baton push` or
+  `baton pull` instead,
 - publishes your encryption key to the repo you run it in, if that repo is private and age is installed, so
   teammates can encrypt handoffs to you,
 - checks every repo you've used Claude Code in and offers to move any that live in iCloud,
@@ -353,7 +354,7 @@ so `/handoff` goes straight back to them.
 | `baton guide [--all]` (or `/baton:help`) | the few commands you'll use most, with your names filled in (`--all`: every command) |
 | `baton update` | pull the latest baton |
 | `baton init --threshold 90 --watch context,five_hour --auto push\|snapshot\|off` | tune the auto-handoff |
-| `baton uninstall` | remove hooks, statusline and skills (config and backups stay) |
+| `baton uninstall` | remove baton's hooks, statusline and skills (config, backups and your own skills stay) |
 
 ## If your repo is in iCloud
 
