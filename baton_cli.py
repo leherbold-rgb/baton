@@ -6572,7 +6572,7 @@ SAFETY NETS
   Secrets baton recognizes are redacted from the conversation, brief, notes and relay steps, unless you set
   "redact": false. Code is sent as it is.
   Handoffs only go to repos baton can confirm are private, unless you vouch for one or turn the check off. A Claude
-  cloud session that can't check warns and sends; a remote that's a folder on disk is never checked.
+  cloud session that can't check a GitHub repo warns and sends; a remote that's a folder on disk is never checked.
   Anything baton replaces is backed up first (~/.baton/backups); `baton undo` reverses a pull.
 
 SETUP AND MAINTENANCE
