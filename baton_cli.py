@@ -3601,9 +3601,12 @@ def cant_open(store, meta, who):
     here = [] if has_age else ["install age here (%s)" % AGE_INSTALL]
     if not has_key or my_age_key() not in [pub for pub, _ in published_keys(store, {}, me).values()]:
         here.append("run `baton setup` here")
-    # --to, because baton 0.12.1 encrypts to your own computers only when you're named; --as, to replace this handoff
+    # --to, because baton 0.12.1 may send a push that names nobody unencrypted; --as, to replace this same handoff. Your
+    # own handoff for a teammate stays theirs: they may not have pulled it yet, and your approved computers can open it.
+    others, named = [w for w in to if w != me], base_name(slug(meta.get("to") or ""))
+    keep = named if named in others else others[0] if len(others) == 1 else me
     trust, push = "run `baton keys trust %s`" % me, "`baton push%s --to %s`" % (
-        " --as " + who if who != base_name(who) else "", me)
+        " --as " + who if who != base_name(who) else "", keep if base_name(who) == me else me)
     here.append("on your other computer %s and then %s" % (trust, push) if base_name(who) == me else
                 "ask %s to %s (after checking with you that it's really your new computer) and then %s"
                 % (base_name(who), trust, push))

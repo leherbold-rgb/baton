@@ -2593,6 +2593,32 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.baton(third, "pull", "--from", "sam-ask", "--force")
         self.assertTrue(self.has_session(third))
 
+    def test_the_resend_for_your_new_computer_still_opens_for_the_teammate_it_was_for(self):
+        """A resend replaces the handoff, and the teammate may not have pulled it yet."""
+        laptop, eli, desk = self.clone("laptop"), self.clone("eli"), self.clone("desk")
+        self.baton(laptop, "setup", "--name", "sam")
+        self.baton(eli, "setup", "--name", "eli", "--partner", "sam", "--continue", "off")
+        self.work(laptop)
+        push, resends = ("push", "--session", self.SID, "--yes"), []
+        for who, extra, want in (("sam", (), "`baton push --to eli`"),      # named nobody, encrypted to eli all the same
+                                 ("sam", ("--to", "eli"), "`baton push --to eli`"),
+                                 ("sam-ask", ("--as", "sam-ask", "--to", "eli"), "`baton push --as sam-ask --to eli`")):
+            self.baton(laptop, *push, *extra)
+            if not resends:
+                self.baton(desk, "setup", "--name", "sam")
+            out = self.baton(desk, "pull", "--from", who, "--force")
+            self.assertIn(want, out)
+            resends.append((who, self.advised_push(out)))
+        self.assertFalse(self.has_session(desk))
+        self.approve_machine(laptop, desk)
+        for who, args in resends[1:]:
+            self.baton(laptop, *args)
+            self.assertNotIn("session.jsonl", self.session_files(who))
+            for app in (eli, desk):
+                self.baton(app, "pull", "--from", who, "--force")
+                self.assertTrue(self.has_session(app), (who, app))
+                shutil.rmtree(str(app.parent / ".claude" / "projects"))
+
     def test_being_told_to_run_setup_elsewhere_says_it_needs_the_latest_baton(self):
         """0.12.1's setup publishes no key if you answer "not now", however often you run it."""
         laptop = self.clone("laptop")
