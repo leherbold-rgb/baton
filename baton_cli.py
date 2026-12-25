@@ -213,34 +213,52 @@ def key_machine():
 _ENV_VALUE_SKIP = re.compile(r"^(?:process\.env|os\.environ|os\.getenv|import\.meta|env\(|getenv|\$|<|\{|%|None|null|true|false|undefined|string|str|your[_-])", re.I)
 
 
+# "name": value with no quotes around the value, so a number, a list or (in code) a variable or a type.
+_QUOTED_NAME = re.compile(r"(\\*[\"'])\s*[=:]\s*$")
+_JSON_NUMBER = re.compile(r"(\[*)-?\d[\d.eE+\-]*([}\]]*)$")
+_TOKEN_COUNT = re.compile(r"(?i)tokens|token_?(?:count|ids?\b)")
+
+
 def _keep_prefix(m):
     value = m.group(2)
+    name = _QUOTED_NAME.search(m.group(1))
+    if name:
+        number = _JSON_NUMBER.match(value)
+        if number and _TOKEN_COUNT.search(m.group(1)):
+            return m.group(0)
+        if number:                  # keep the brackets and add quotes, or the row is no longer valid JSON
+            return m.group(1) + number.group(1) + name.group(1) + REDACTED + name.group(1) + number.group(2)
+        if len(name.group(1)) > 1:  # code quoted inside a conversation: {"password": password}
+            return m.group(0)
     if _ENV_VALUE_SKIP.match(value) or not re.search(r"[0-9]", value) and len(value) < 16:
         return m.group(0)
     return m.group(1) + REDACTED + (m.group(3) if m.lastindex and m.lastindex >= 3 else "")
 
 
+# Conversations are redacted as raw JSON lines, where a quote inside the text is \" (and \\\" one level deeper), so
+# wherever a quote may stand, let any backslashes before it through. Values stop at a quote or a backslash.
 PREFIXED_SECRETS = [
     # scheme://user:PASSWORD@host  (user may be empty, as in redis://:pass@host)
     re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{1,20}://[^/\s:@\"'<>]*:)([^@\s/\"'<>]{3,})(@)"),
     # Azure connection strings
     re.compile(r"(?i)((?:AccountKey|SharedAccessKey)=)([A-Za-z0-9+/=]{20,})"),
     # passwords on command lines
-    re.compile(r"(\bmysql(?:dump|admin)?\b[^\n\"]*?\s-p)([^\s\"'\\]{4,})"),
-    re.compile(r"(\s(?:-u|--user)\s+['\"]?[^\s:'\"\\]+:)([^\s'\"\\]{4,})"),
-    re.compile(r"(?i)(--pass(?:word)?[= ]['\"]?)([^\s'\"\\]{4,})"),
-    re.compile(r"(\bsshpass\s+-p\s*['\"]?)([^\s'\"\\]{4,})"),
-    re.compile(r"(\bdocker\s+login\b[^\n\"]*?\s-p\s+['\"]?)([^\s'\"\\]{4,})"),
+    re.compile(r"(\bmysql(?:dump|admin)?\b[^\n\"]*?\s-p(?:\\*['\"])?)([^\s\"'\\]{4,})"),
+    re.compile(r"(\s(?:-u|--user)\s+(?:\\*['\"])?[^\s:'\"\\]+:)([^\s'\"\\]{4,})"),
+    re.compile(r"(?i)(--pass(?:word)?[= ](?:\\*['\"])?)([^\s'\"\\]{4,})"),
+    re.compile(r"(\bsshpass\s+-p\s*(?:\\*['\"])?)([^\s'\"\\]{4,})"),
+    re.compile(r"(\bdocker\s+login\b[^\n\"]*?\s-p\s+(?:\\*['\"])?)([^\s'\"\\]{4,})"),
     # FOO_SECRET=..., api_key: "...", PASSWORD = '...'
     re.compile(r"(?i)\b([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH_?KEY)"
-               r"[A-Z0-9_]*[\"']?\s*[=:]\s*[\"']?)([^\s\"'\\,;)]{8,})"),
+               r"[A-Z0-9_]*(?:\\*[\"'])?\s*[=:]\s*(?:\\*[\"'])?)([^\s\"'\\,;)]{8,})"),
     # Authorization: Bearer ... / Basic ...
     re.compile(r"(?i)(\bBearer\s+)([A-Za-z0-9\-._~+/]{20,}=*)"),
     re.compile(r"(?i)(\bBasic\s+)([A-Za-z0-9+/]{16,}={0,2})"),
 ]
 # Private keys. In JSONL a key sits inside one JSON string (newlines are escaped), so never cross a real
-# newline or a closing quote: that would swallow whole transcript rows. Plain text may span lines.
-PEM_JSONL = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[^\n\"]*?(?:-----END [A-Z ]*PRIVATE KEY-----|(?=[\"\n]|$))")
+# newline or a closing quote (or take the backslash of an escaped one): that would swallow whole transcript rows.
+# Plain text may span lines.
+PEM_JSONL = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[^\n\"]*?(?:-----END [A-Z ]*PRIVATE KEY-----|(?=\\*[\"\n]|$))")
 PEM_TEXT = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]{0,12000}?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)")
 
 LOCKFILES = [
@@ -480,6 +498,7 @@ def notify(title, msg):
 
 
 _TOKEN_RX = re.compile(r"(?<![A-Za-z0-9+/_\-])[A-Za-z0-9+/_\-]{24,}={0,2}(?![A-Za-z0-9+/_\-])")
+_ESCAPE_REST = re.compile(r"(?:u[0-9a-fA-F]{4}|[bfnrt/])?")
 _UUIDISH = re.compile(r"^[0-9a-fA-F\-]+$")
 
 
@@ -541,10 +560,13 @@ def redact(text, cfg=None, jsonl=False, stats=None):
         hits = [0]
 
         def _maybe(m):
-            if random_looking(m.group(0)):
+            tok, esc = m.group(0), ""
+            if text[m.start() - 1:m.start()] == "\\":      # \n or \u2019 before it: that letter isn't part of the token
+                esc = _ESCAPE_REST.match(tok).group(0)
+            if random_looking(tok[len(esc):]):
                 hits[0] += 1
-                return REDACTED
-            return m.group(0)
+                return esc + REDACTED
+            return tok
         text = _TOKEN_RX.sub(_maybe, text)
         total += hits[0]
         count("random-looking token", hits[0])

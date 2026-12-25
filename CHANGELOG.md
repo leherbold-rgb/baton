@@ -18,6 +18,12 @@
 - **The start of a key no longer slips through where baton shortens text.** The last prompt, last test command,
   automatic brief, live view and the title of a Codex or Gemini CLI session were cut to length first and redacted
   after, and half a key doesn't look like one. They're now redacted first. The live view (`baton follow`) also uses your own `redact_patterns`.
+- **A password in double quotes in a conversation is now redacted like one without quotes.** `DB_PASSWORD="..."`,
+  `API_KEY: "..."` and `--password "..."` were caught in a brief or note but not in the conversation itself. If one
+  was in a conversation you handed off, change it.
+- **Redaction no longer damages lines of a conversation.** A random-looking token at the start of a line, a quoted
+  `-----BEGIN ... PRIVATE KEY-----` or a token count in the millions could leave that line of the session file
+  unreadable, so the message could be missing for your teammate.
 - The README, reference and guide now say what redaction covers (the conversation, brief, notes and relay steps, not
   your code) and when a handoff can go to a repo baton can't confirm is private.
 - **`baton guide` follows `baton init --auto`.** It said baton hands off on its own even when you had set `off` or

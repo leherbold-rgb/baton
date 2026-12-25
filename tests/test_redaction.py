@@ -83,6 +83,42 @@ SAFE = [
     "node_modules/.pnpm/@babel+core@7.24.0_supports-color@8.1.1/node_modules/@babel/core/lib/index.js",
 ]
 
+# Quoted values. In a conversation file each of these sits inside a JSON string, so its quotes are escaped (\"),
+# and once more for every level of JSON quoted inside JSON (\\\").
+PASSWORD = "hunter22xyz"
+QUOTED = [t.replace("PW", PASSWORD) for t in (
+    'DB_PASSWORD="PW"', "DB_PASSWORD='PW'", 'export DB_PASSWORD="PW" && ./run', 'API_KEY: "PW"', "api_key = 'PW'",
+    '{"password": "PW", "user": "bot"}', "{'password': 'PW'}", '{"client_secret":"PW"}',
+    'login --password "PW" prod', "login --password 'PW' prod", 'login --password="PW"', 'login --pass "PW"',
+    'sshpass -p "PW" ssh deploy@prod', 'docker login -u bot -p "PW" registry', 'mysql -u root -p"PW" prod',
+    "mysql -u root -p'PW' prod", 'curl -u "deploy:PW" https://api.example.com', 'echo "DB_PASSWORD=PW" >> .env',
+    'psql "postgres://admin:PW@db.example.com/app"', 'line one\nDB_PASSWORD="PW"\nline three',
+)]
+# Code around passwords that holds no password.
+SAFE_CODE = [
+    'password = input("Password: ")', 'password = input()', "password: str = \"\"", 'def login(user, password: Optional[str] = None):',
+    'if password == "": raise ValueError("password is empty")', 'login --password "$PASSWORD" prod',
+    'DB_PASSWORD="$PASSWORD"', 'DB_PASSWORD="${DB_PASSWORD}"', 'DB_PASSWORD="$(cat secret.txt)"',
+    'password = os.environ["DB_PASSWORD"]', 'api_key = os.getenv("API_KEY")', 'const apiKey = process.env["API_KEY"];',
+    'API_KEY="your-api-key-here"', 'API_KEY="<your key>"', '--password "<password>"', 'password: "{{ db_password }}"',
+    'print("password: %s" % password)', '{"password": password, "api_key": api_key}', '<input type="password" name="password">',
+    'interface Login { "password": string; "token": string }', '{"password": null, "token": ""}', 'PASSWORD="changeme"',
+    '{"type": "object", "required": ["password"], "properties": {"password": {"type": "string"}}}',
+]
+
+
+def nest(text, depth):
+    """text as it looks inside `depth` levels of JSON."""
+    for _ in range(depth):
+        text = json.dumps({"c": text})
+    return text
+
+
+def unnest(text, depth):
+    for _ in range(depth):
+        text = json.loads(text)["c"]
+    return text
+
 
 class Corpus(unittest.TestCase):
     def test_every_secret_is_removed(self):
@@ -98,6 +134,50 @@ class Corpus(unittest.TestCase):
     def test_ordinary_text_survives(self):
         changed = [t for t in SAFE if baton.redact(t, CFG)[0] != t]
         self.assertEqual(changed, [], "ordinary text that was changed: %s" % changed)
+
+    def test_quoted_passwords_are_removed_however_deep_the_quotes_are_escaped(self):
+        for text in QUOTED:
+            for depth in range(4):
+                with self.subTest(text=text, depth=depth):
+                    out, n = baton.redact(nest(text, depth), CFG, jsonl=depth > 0)
+                    # still valid JSON at every level, and only the password changed
+                    self.assertEqual(unnest(out, depth), text.replace(PASSWORD, baton.REDACTED))
+                    self.assertEqual(n, 1)
+                    self.assertEqual(baton.redact(out, CFG, jsonl=depth > 0)[0], out)
+
+    def test_ordinary_code_in_a_conversation_survives(self):
+        for text in SAFE + SAFE_CODE:
+            for depth in range(4):
+                with self.subTest(text=text, depth=depth):
+                    self.assertEqual(unnest(baton.redact(nest(text, depth), CFG, jsonl=depth > 0)[0], depth), text)
+
+    def test_a_redacted_row_is_still_valid_json(self):
+        token = "Xq7Lm2Pz9Rt4Vk8Wn3Bc6Hd1Jf5Gs0Ny7Q"
+        pem = "-----BEGIN RSA PRIV" + "ATE KEY-----"
+        for text, want in (
+                ("the key:\n" + token, "the key:\n" + baton.REDACTED),
+                ("the key:\t" + token, "the key:\t" + baton.REDACTED),
+                ("it\u2019" + token, "it\u2019" + baton.REDACTED),
+                ('grep "%s" notes.txt' % pem, 'grep "%s" notes.txt' % baton.REDACTED),
+                ("C:\\new\\" + token, "C:\\new\\" + baton.REDACTED)):
+            for depth in (1, 2, 3):
+                with self.subTest(text=text, depth=depth):
+                    self.assertEqual(unnest(baton.redact(nest(text, depth), CFG, jsonl=True)[0], depth), want)
+
+    def test_numbers_in_a_conversation_file(self):
+        """Token counts are numbers next to a name like total_tokens: replacing one would break the row."""
+        for seps in ((",", ":"), (", ", ": ")):
+            usage = {"info": {"last": {"output_tokens": 123456, "total_tokens": 12345678}}, "totalTokenCount": 1234567,
+                     "token_ids": [[12345678, 12345679]], "a": {"b": {"c": {"d": {"max_tokens": 1234}}}}}
+            for row in (usage, {"output": json.dumps(usage, separators=seps)}):
+                raw = json.dumps(row, separators=seps)
+                self.assertEqual(json.loads(baton.redact(raw, CFG, jsonl=True)[0]), row)
+            pin = {"input": {"args": {"password": 1234567890}}}
+            for row, want in ((pin, {"input": {"args": {"password": baton.REDACTED}}}),
+                              ({"secret_ids": [1234567890]}, {"secret_ids": [baton.REDACTED]})):
+                self.assertEqual(json.loads(baton.redact(json.dumps(row, separators=seps), CFG, jsonl=True)[0]), want)
+                nested = baton.redact(nest(json.dumps(row, separators=seps), 1), CFG, jsonl=True)[0]
+                self.assertEqual(json.loads(unnest(nested, 1)), want)
 
     def test_counts_by_kind(self):
         stats = {}
