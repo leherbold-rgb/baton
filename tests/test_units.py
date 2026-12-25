@@ -1271,7 +1271,7 @@ class Hardening(unittest.TestCase):
 
     def test_keys_trust_forgets_a_teammate_who_publishes_no_key(self):
         baton.save_known_keys({"eli": {"laptop": self.K1}, "ana": {"m": self.K2}})
-        args = mock.Mock(action="trust", name="eli")
+        args = mock.Mock(action="trust", ending=None)
         args.name = "eli"
         with mock.patch.object(baton, "load_config", return_value={"name": "leo"}), \
                 mock.patch.object(baton, "repo_root", return_value=Path(".")), \
