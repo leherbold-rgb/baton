@@ -1597,7 +1597,8 @@ def teammate_keys(store, metas, who, first_sight=True, skip=None):
                         "turned encryption off, run `baton keys trust %s`; if not, someone may be trying to read your "
                         "handoff" % (who, len(known[who]), who))
     if not pubs:
-        return [], [], "%s hasn't published an encryption key yet (running `baton setup` inside this repo, with age installed, does it)" % who
+        return [], [], ("%s hasn't published an encryption key yet (running `baton setup` inside this repo does it, with age "
+                        "installed and the latest baton: `baton update` there first)" % who)
     pinned = known.get(who)
     if pinned is None:
         if not first_sight:
@@ -1893,7 +1894,7 @@ def plan_or_reason(root, cfg, to, private=False):
             return None, ("your other machine (%s) isn't approved here yet. To encrypt your handoffs to it, run: "
                           "baton keys trust %s" % (", ".join(own_new), me)), []
         return None, ("no other key is on this repo yet. Run `baton setup` in it on your other computer, or have your "
-                      "teammate do it"), []
+                      "teammate do it. It needs the latest baton: `baton update` there first"), []
     if why or (len(names) < 2 and not just_you):
         if approved and not to and not blocked:
             return None, say_who(me, "%s can't open an encrypted handoff yet" % ", ".join(others[:5])), []
@@ -1927,7 +1928,8 @@ def trust_own_machine(who, pubs, known, ending):
         picked = {m: v for m, v in new.items() if v[0].endswith(end)}
         if not picked and not any(v[0].endswith(end) for v in pubs.values()):
             die("no key under your name on this repo ends in %s: check the ending (`baton keys` on your other machine "
-                "shows it). If you haven't run `baton setup` in this repo there yet, do that first" % clean(end))
+                "shows it). If it's right, that machine hasn't published its key here: inside this repo there, run "
+                "`baton setup --name %s` with the latest baton (`baton update` there first)" % (clean(end), who))
     elif new and tty():
         say("baton ▸ on your other machine, run `baton keys` and compare the end of \"your key\"")
         picked = {m: v for m, v in sorted(new.items())
@@ -1967,8 +1969,10 @@ def cmd_keys(args):
             pubs = {m: v for m, v in pubs.items() if v[0] != my_age_key()}
         known = load_known_keys()
         ending = getattr(args, "ending", None)
+        there = (" from another machine. On that machine, inside this repo, run `baton setup --name %s` with the latest "
+                 "baton (`baton update` there first)" % who if who == base_name(cfg["name"]) else "")
         if not pubs and ending:
-            die("%s publishes no key on this repo%s" % (who, " from another machine" if who == base_name(cfg["name"]) else ""))
+            die("%s publishes no key on this repo%s" % (who, there))
         if not pubs and who == base_name(cfg["name"]) and known.get(who):
             del known[who]
             save_known_keys(known)
@@ -1982,8 +1986,7 @@ def cmd_keys(args):
                 "encrypted until they publish one again" % who)
             return 0
         if not pubs:
-            die("%s hasn't published a key%s." % (who, " from another machine. On that machine, inside this repo, run "
-                                                  "`baton setup --name %s` first" % who if who == base_name(cfg["name"]) else ""))
+            die("%s hasn't published a key%s." % (who, there))
         if who == base_name(cfg["name"]):
             return trust_own_machine(who, pubs, known, ending)
         known[who] = {m: pub for m, (pub, _) in pubs.items()}
@@ -2049,8 +2052,9 @@ def keys_upgrade(cfg):
         say("  · in your other shared repos, run `baton keys upgrade` there too: it publishes the same key")
     else:
         say("  · run `baton keys upgrade` inside each shared repo to publish it, then ask teammates to run this, and run "
-            "it on any other computer of yours: baton keys trust %s"
-            % base_name(cfg["name"]))
+            "it on any other computer of yours: baton keys trust %s\n"
+            "    (ask them yourself, out of band, and have them check that it shows the new key's ending: …%s)"
+            % (base_name(cfg["name"]), pub[-6:]))
     return 0
 
 
@@ -3597,8 +3601,12 @@ def cant_open(store, meta, who):
     here = [] if has_age else ["install age here (%s)" % AGE_INSTALL]
     if not has_key or my_age_key() not in [pub for pub, _ in published_keys(store, {}, me).values()]:
         here.append("run `baton setup` here")
-    there = "run `baton keys trust %s` and then `baton push`" % me
-    here.append("on your other computer " + there if base_name(who) == me else "ask %s to %s" % (base_name(who), there))
+    # --to, because baton 0.12.1 encrypts to your own computers only when you're named; --as, to replace this handoff
+    trust, push = "run `baton keys trust %s`" % me, "`baton push%s --to %s`" % (
+        " --as " + who if who != base_name(who) else "", me)
+    here.append("on your other computer %s and then %s" % (trust, push) if base_name(who) == me else
+                "ask %s to %s (after checking with you that it's really your new computer) and then %s"
+                % (base_name(who), trust, push))
     return ("encrypted, but not for this computer: you got the code and brief only. To get the conversation: %s, then "
             "here %s" % (", ".join(here), again))
 

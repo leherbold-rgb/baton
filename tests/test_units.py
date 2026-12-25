@@ -2570,6 +2570,56 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.baton(third, "pull", "--mine", "--force")
         self.assertTrue(self.has_session(third))
 
+    def advised_push(self, out):
+        """The arguments of the push command a screen gives you, so a test can run exactly that."""
+        return baton.re.search(r"`baton (push[^`]*)`", out).group(1).split() + ["--session", self.SID, "--yes"]
+
+    def test_the_resend_a_new_computer_asks_for_names_you_and_keeps_the_handoffs_name(self):
+        """Without --to, 0.12.1 sends your own handoffs unencrypted; without --as, it replaces a different handoff."""
+        laptop, desk, third = [self.clone(x) for x in ("laptop", "desk", "third")]
+        for app in (laptop, desk, third):
+            self.baton(app, "setup", "--name", "sam")
+        self.work(laptop)
+        self.approve_machine(laptop, desk)
+        for who, take, want in (("sam", ("--mine",), "`baton push --to sam`"),
+                                ("sam-ask", ("--from", "sam-ask"), "`baton push --as sam-ask --to sam`")):
+            self.baton(laptop, "push", "--session", self.SID, "--as", who, "--to", "sam", "--yes")
+            out = self.baton(third, "pull", *take, "--force")
+            self.assertIn(want, out)
+        self.approve_machine(laptop, third)
+        self.baton(laptop, *self.advised_push(out))
+        self.assertNotIn("session.jsonl", self.session_files("sam-ask"))
+        self.assertFalse(self.has_session(third))
+        self.baton(third, "pull", "--from", "sam-ask", "--force")
+        self.assertTrue(self.has_session(third))
+
+    def test_being_told_to_run_setup_elsewhere_says_it_needs_the_latest_baton(self):
+        """0.12.1's setup publishes no key if you answer "not now", however often you run it."""
+        laptop = self.clone("laptop")
+        self.baton(laptop, "setup", "--name", "sam")
+        self.work(laptop)
+        push, ending = ("push", "--session", self.SID, "--preview"), "q" * baton.KEY_ENDING
+        self.assertIn("`baton update` there first", self.baton(laptop, *push))
+        for args in (("sam",), ("sam", ending)):
+            out = self.baton(laptop, "keys", "trust", *args, ok=False)
+            self.assertIn("baton setup --name sam", out)
+            self.assertIn("`baton update` there first", out)
+        self.baton(self.clone("desk"), "setup", "--name", "sam")
+        self.assertIn("`baton update` there first", self.baton(laptop, "keys", "trust", "sam", ending, ok=False))
+        out = self.baton(laptop, *push, "--to", "eli")
+        self.assertIn("eli hasn't published an encryption key yet", out)
+        self.assertIn("`baton update` there first", out)
+
+    def test_an_upgrade_outside_a_repo_says_to_tell_teammates_yourself(self):
+        app = self.clone("sam")
+        (app.parent / ".baton").mkdir()
+        subprocess.run(["age-keygen", "-o", str(app.parent / ".baton" / "age-key.txt")], check=True, capture_output=True)
+        out = self.baton(app.parent, "keys", "upgrade", home=app.parent, ok=None)
+        if "can't make post-quantum keys" in out:
+            self.skipTest("needs age 1.3 or newer")
+        self.assertIn("baton keys trust", out)
+        self.assertIn("out of band", out)
+
     def test_a_teammates_handoff_your_new_computer_cant_open_says_who_has_to_approve_it(self):
         eli, sam, eve = self.clone("eli"), self.clone("sam"), self.clone("eve")
         self.baton(sam, "setup", "--name", "sam", "--partner", "eli", "--continue", "off")
@@ -2580,7 +2630,14 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.baton(desk, "setup", "--name", "sam", "--partner", "eli", "--continue", "off")
         out = self.baton(desk, "pull")
         self.assertIn("ask eli to run `baton keys trust sam`", out)
+        self.assertIn("after checking with you that it's really your new computer", out)    # it approves every new key
+        self.assertIn("`baton push --to sam`", out)
         self.assertNotIn("--mine", out)
+        self.baton(eli, "keys", "trust", "sam")                         # the steps it gave work
+        self.baton(eli, *self.advised_push(out))
+        self.assertNotIn("session.jsonl", self.session_files("eli"))
+        self.baton(desk, "pull", "--from", "eli", "--force")
+        self.assertTrue(self.has_session(desk))
         self.baton(eve, "init", "--name", "eve")
         self.assertIn("encrypted for eli and sam, not you", self.baton(eve, "pull", "--from", "eli"))
 
