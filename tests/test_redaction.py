@@ -97,8 +97,7 @@ QUOTED = [t.replace("PW", PASSWORD) for t in (
     'psql "postgres://admin:PW@db.example.com/app"', 'line one\nDB_PASSWORD="PW"\nline three',
     'os.environ["API_KEY"] = "PW"', "config['password'] = 'PW'", 'gh auth login --token "PW"',
     "first\nmysql -u root -pPW prod", "first\nsshpass -p PW ssh deploy@prod", "first\n\tsshpass -p 'PW' ssh deploy@prod",
-    "first\r\ndocker login -u bot -p PW registry",
-)] + ["Authorization:\nBearer " + PASSWORD + "0123456789abcdef"]
+    "first\r\ndocker login -u bot -p PW registry", 'first\nDB_PASSWORD="PW"', "first\nDB_PASSWORD=PW",)] + ["Authorization:\nBearer " + PASSWORD + "0123456789abcdef"]
 # Values that hold what usually ends one.
 WHOLE = ["hunter22,production", 'abc\\"def12345', "hunter22;x)y", "hunter22 production", "a'b'c12345", "ends-in-1\\\\",
          "string1234567890", "true12345678"]
@@ -170,6 +169,7 @@ class Corpus(unittest.TestCase):
         pem = "-----BEGIN RSA PRIV" + "ATE KEY-----"
         for text, want in (
                 ("the key:\n" + token, "the key:\n" + baton.REDACTED),
+                ("first\nmysql -u root \\\n  -phunter22xyz db", "first\nmysql -u root \\\n  -p%s db" % baton.REDACTED),
                 ("the key:\t" + token, "the key:\t" + baton.REDACTED),
                 ("it\u2019" + token, "it\u2019" + baton.REDACTED),
                 ('grep "%s" notes.txt' % pem, 'grep "%s" notes.txt' % baton.REDACTED),
@@ -232,7 +232,8 @@ class Corpus(unittest.TestCase):
         self.assertEqual([bool(json.loads(x)) for x in out[:2]], [True, True])
 
     def test_settings_named_after_tokens_stay_and_numeric_credentials_go(self):
-        row = {"tokenizer": "cl100k_base", "token_limit": "12345678", "max_tokens": 12345678}
+        row = {"tokenizer": "cl100k_base", "token_limit": "12345678", "max_tokens": 12345678, "tokens_used": 123456789,
+               "tokens_in": 123456789}
         text = json.dumps(row)
         for depth in range(3):
             self.assertEqual(json.loads(unnest(baton.redact(nest(text, depth), CFG, jsonl=True)[0], depth)), row)
@@ -251,6 +252,15 @@ class Corpus(unittest.TestCase):
                     start = time.time()
                     baton.redact(text, CFG, jsonl=jsonl)
                     self.assertLess(time.time() - start, 2)
+
+    def test_a_long_row_of_the_same_word_takes_no_time(self):
+        for text in ("\nmysql  Ver 8.0" * 10000, "mysql " * 30000, "\nmysqldump -u x" * 10000, "\ndocker login" * 10000,
+                     "docker login " * 15000, "\nsshpass -p" * 10000, "SECRET" * 30000, "SECRET_" * 30000 + "=",
+                     "\nBearer " * 20000, "\nDB_PASSWORD=" * 10000, 'DB_PASSWORD="' * 10000, "\n" * 100000):
+            with self.subTest(text=text[:16]):
+                start = time.time()
+                baton.redact(json.dumps({"c": text}), CFG, jsonl=True)
+                self.assertLess(time.time() - start, 3)
 
     def test_counts_by_kind(self):
         stats = {}

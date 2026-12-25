@@ -222,7 +222,7 @@ _JSON_NUMBER = re.compile(r"(\[*)-?\d[\d.eE+\-]*([}\]]*)$")
 # Settings and counts that only have "token" in their name.
 _NAME = re.compile(r"(?<![A-Za-z0-9_])([A-Za-z0-9_]+)(?:\\*[\"'])?\]?\s*[=:]\s*(?:\\*[\"'])?$")
 _TOKENIZER = re.compile(r"(?i)[a-z0-9_]*tokeni[sz]er(?:_?(?:name|path|type|model|class|file|config|dir))?$")
-_TOKEN_COUNT = re.compile(r"(?i)[a-z0-9_]*(?:tokens|token_?(?:count|limit|budget|usage|type|ids?))$")
+_TOKEN_COUNT = re.compile(r"(?i)[a-z0-9_]*(?:tokens[a-z0-9_]*|token_?(?:count|limit|budget|usage|type|ids?))$")
 _CREDENTIAL = re.compile(r"(?i)secret|passw|key|auth|access")
 
 
@@ -261,15 +261,23 @@ def _keep_name(m):
 # starts a word (_WORD).
 _WORD = r"(?:\b|(?<=\\[nrt]))"
 _QUOTE = r"(?P<esc>\\*)(?P<q>[\"'])"
-_SECRET_NAME = r"[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH_?KEY)[A-Z0-9_]*"
+_SECRET_NAME = r"[A-Z0-9_]{0,200}(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY|AUTH_?KEY)[A-Z0-9_]{0,200}"
+_SAME_COMMAND = r"(?:(?!(?<!\\)\\n)[^\n\"]){0,200}?"        # up to a new line, unless it follows a backslash
+
+
+def _command(word):
+    """_WORD, with the name first: the search skips to it, so long text stays fast."""
+    return word + r"(?:(?<!\w%s)|(?<=\\[nrt]%s))" % (word, word)
+
+
 # (up to and including the opening quote, the shortest value that counts): the value goes up to its closing quote.
 QUOTED_SECRETS = [(re.compile(p), n) for p, n in (
-    (_WORD + r"mysql(?:dump|admin)?\b[^\n\"]*?\s-p" + _QUOTE, 4),
+    (_command("mysql") + r"(?:dump|admin)?\b" + _SAME_COMMAND + r"\s-p" + _QUOTE, 4),
     (r"\s(?:-u|--user)\s+" + _QUOTE + r"[^\s:'\"\\]+:", 4),
     (r"(?i)--pass(?:word)?[= ]" + _QUOTE, 4),
     (r"(?i)--token[= ]" + _QUOTE, 8),
-    (_WORD + r"sshpass\s+-p\s*" + _QUOTE, 4),
-    (_WORD + r"docker\s+login\b[^\n\"]*?\s-p\s+" + _QUOTE, 4),
+    (_command("sshpass") + r"\s+-p\s*" + _QUOTE, 4),
+    (_command("docker") + r"\s+login\b" + _SAME_COMMAND + r"\s-p\s+" + _QUOTE, 4),
     # FOO_SECRET="...", "api_key": "...", os.environ["PASSWORD"] = "..."
     (r"(?i)\b(?P<name>" + _SECRET_NAME + r")(?:\\*[\"']\]?)?\s*[=:]\s*" + _QUOTE, 8),
 )]
@@ -332,11 +340,11 @@ PREFIXED_SECRETS = [
     # Azure connection strings
     re.compile(r"(?i)((?:AccountKey|SharedAccessKey)=)([A-Za-z0-9+/=]{20,})"),
     # passwords on command lines
-    re.compile(r"(" + _WORD + r"mysql(?:dump|admin)?\b[^\n\"]*?\s-p(?:\\*['\"])?)([^\s\"'\\]{4,})"),
+    re.compile(r"(" + _command("mysql") + r"(?:dump|admin)?\b" + _SAME_COMMAND + r"\s-p(?:\\*['\"])?)([^\s\"'\\]{4,})"),
     re.compile(r"(\s(?:-u|--user)\s+(?:\\*['\"])?[^\s:'\"\\]+:)([^\s'\"\\]{4,})"),
     re.compile(r"(?i)(--pass(?:word)?[= ](?:\\*['\"])?)([^\s'\"\\]{4,})"),
-    re.compile(r"(" + _WORD + r"sshpass\s+-p\s*(?:\\*['\"])?)([^\s'\"\\]{4,})"),
-    re.compile(r"(" + _WORD + r"docker\s+login\b[^\n\"]*?\s-p\s+(?:\\*['\"])?)([^\s'\"\\]{4,})"),
+    re.compile(r"(" + _command("sshpass") + r"\s+-p\s*(?:\\*['\"])?)([^\s'\"\\]{4,})"),
+    re.compile(r"(" + _command("docker") + r"\s+login\b" + _SAME_COMMAND + r"\s-p\s+(?:\\*['\"])?)([^\s'\"\\]{4,})"),
     NAMED_SECRET,
     # Authorization: Bearer ... / Basic ...
     re.compile(r"(?i)(" + _WORD + r"Bearer\s+)([A-Za-z0-9\-._~+/]{20,}=*)"),
