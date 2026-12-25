@@ -3,6 +3,7 @@
 # Leo hands off -> Eli picks up, commits, hands back -> Leo picks up. Also exercises the
 # statusline auto-trigger, the SessionStart hook, install/uninstall and redaction.
 set -euo pipefail
+unset BATON_HOME           # one set by whoever runs this would be shared by both fake people
 unset CLAUDE_CODE_REMOTE   # running inside a Claude cloud session would switch baton to cloud mode
 export BATON_NOT_BUSY=1
 export BATON_ENCRYPT=off   # most checks read handoffs in plaintext; the encryption section turns it on   # this machine may be running Claude right now; busy-guard has its own test
