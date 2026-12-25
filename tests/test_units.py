@@ -2673,7 +2673,7 @@ class SetupPublishesYourKey(unittest.TestCase):
     def test_an_upgrade_outside_a_repo_says_to_tell_teammates_yourself(self):
         app = self.clone("sam")
         (app.parent / ".baton").mkdir()
-        subprocess.run(["age-keygen", "-o", str(app.parent / ".baton" / "age-key.txt")], check=True, capture_output=True)
+        (app.parent / ".baton" / "age-key.txt").write_text(PostQuantumKeys.classic_identity() + "\n")
         out = self.baton(app.parent, "keys", "upgrade", home=app.parent, ok=None)
         if "can't make post-quantum keys" in out:
             self.skipTest("needs age 1.3 or newer")
