@@ -4550,19 +4550,34 @@ def _text_of(content):
     return "\n".join(x for x in out if x)
 
 
+def _digest_turn(parts, room):
+    """A turn in order, tool output left out. When it doesn't all fit, what was said does: tool calls get the space
+    that's left, and a last line counts the ones that didn't fit."""
+    room -= sum(len(p) + 1 for p in parts if isinstance(p, str))
+    out, skipped = [], 0
+    for p in parts:
+        if isinstance(p, dict):
+            p = "[%s: %s]" % (p["name"], p["input"]) if p.get("input") else "[%s]" % p["name"]
+            if skipped or len(p) >= room:
+                skipped += 1
+                continue
+            room -= len(p) + 1
+        out.append(p)
+    if skipped:
+        out.append("[%d more tool call%s not shown]" % (skipped, "" if skipped == 1 else "s"))
+    return "\n".join(out).strip()
+
+
 def conversation_digest(raw, max_turns=40, max_chars=30000, per_turn=2500, fmt="claude-code-jsonl"):
     """The readable end of a conversation, from any tool: user/assistant text and tool calls, no tool output."""
     ai = agent_name(AGENT_OF_FORMAT.get(fmt, "claude")).split()[0].upper()
     turns = []
     for t in read_turns(fmt, raw):
-        text = t["text"]
-        calls = ["[%s: %s]" % (x["name"], x["input"]) if x.get("input") else "[%s]" % x["name"] for x in t["tools"]]
-        text = "\n".join([text] + calls if text else calls).strip()
+        text = _digest_turn(turn_parts(t), per_turn)
         if not text:
             continue
-        if len(text) > per_turn:
-            text = text[:per_turn] + " …[truncated]"
-        turns.append(("USER" if t["role"] == "user" else ai, text))
+        # The "not shown" line goes on top of a full turn, so it must not push what was said over the limit
+        turns.append(("USER" if t["role"] == "user" else ai, _clip_ends(text, per_turn + 50)))
     turns = turns[-max_turns:]
     out = ["**%s:** %s" % t for t in turns]
     while out and sum(len(x) for x in out) > max_chars:
@@ -8000,7 +8015,8 @@ def cmd_init(args):
 
 # Every tool keeps its conversations in its own format. baton reads each into one neutral list of turns
 # ({"role": "user"|"assistant", "text", "tools": [{"name", "input", "output"}], "ts"}) and writes them back out in the
-# receiver's format, so a session started in one tool continues in another.
+# receiver's format, so a session started in one tool continues in another. A turn's "parts" are the same text and
+# tools in the order they happened; anything that shows a turn goes through turn_parts().
 AGENTS = {
     # key: (display name, CLI on PATH, native session format baton reads and writes, or None)
     "claude": ("Claude Code", "claude", "claude-code-jsonl"),
@@ -8070,7 +8086,7 @@ def _clip(s, n):
 
 
 def _clip_ends(s, n):
-    """Keep the start and the end of long tool output: a test run's verdict is at the bottom."""
+    """Keep the start and the end of something long: a test run's verdict, or an AI's conclusion, is at the bottom."""
     s = str(s or "").strip()
     if len(s) <= n:
         return s
@@ -8098,18 +8114,28 @@ def _tool_hint(inp, scrub=str):
     return _clip(scrub(json.dumps(inp, ensure_ascii=False)) if inp is not None else "", 200)
 
 
-def _add_turn(turns, role, text, tools=(), ts=None):
-    """Append a turn, merging into the previous one when the same side speaks twice in a row."""
-    text = (text or "").strip()
-    if not text and not tools:
+def _add_turn(turns, role, parts, ts=None):
+    """Append a turn, merging into the previous one when the same side speaks twice in a row.
+    parts: what was said (strings) and the tool calls (dicts), in order."""
+    parts = [p for p in (p if isinstance(p, dict) else (p or "").strip() for p in parts) if p]
+    if not parts:
         return
-    if turns and turns[-1]["role"] == role:
-        t = turns[-1]
-        if text:
-            t["text"] = (t["text"] + "\n\n" + text) if t["text"] else text
-        t["tools"].extend(tools)
-    else:
-        turns.append({"role": role, "text": text, "tools": list(tools), "ts": ts})
+    if not turns or turns[-1]["role"] != role:
+        turns.append({"role": role, "text": "", "tools": [], "parts": [], "ts": ts})
+    t = turns[-1]
+    for p in parts:
+        if isinstance(p, dict):
+            t["tools"].append(p)
+        else:
+            t["text"] += ("\n\n" if t["text"] else "") + p
+            if t["parts"] and isinstance(t["parts"][-1], str):
+                p = t["parts"].pop() + "\n\n" + p
+        t["parts"].append(p)
+
+
+def turn_parts(t):
+    """What was said (strings) and the tool calls (dicts), in the order they happened."""
+    return t["parts"] if "parts" in t else ([t["text"]] if t.get("text") else []) + list(t.get("tools") or [])
 
 
 def read_session_raw(path):
@@ -8137,30 +8163,31 @@ def turns_from_claude(raw, scrub=str):
         if row.get("type") not in ("user", "assistant") or row.get("isSidechain") or row.get("isMeta"):
             continue
         content = (row.get("message") or {}).get("content")
-        texts, tools = [], []
-        if isinstance(content, str):
-            texts.append(content)
+        parts = [content] if isinstance(content, str) else []
         for part in content if isinstance(content, list) else []:
             if not isinstance(part, dict):
                 continue
             kind = part.get("type")
-            if kind == "text":
-                texts.append(part.get("text") or "")
+            if kind == "text" and part.get("text"):
+                if parts and isinstance(parts[-1], str):
+                    parts[-1] += "\n" + part["text"]
+                else:
+                    parts.append(part["text"])
             elif kind == "tool_use":
                 tool = {"name": part.get("name") or "tool", "input": _tool_hint(part.get("input"), scrub), "output": ""}
                 if part.get("id"):
                     pending[part["id"]] = tool
-                tools.append(tool)
+                parts.append(tool)
             elif kind == "tool_result" and part.get("tool_use_id") and part["tool_use_id"] in pending:
                 res = part.get("content")
                 if isinstance(res, list):
                     res = "\n".join(x.get("text") or "" for x in res if isinstance(x, dict))
                 pending[part["tool_use_id"]]["output"] = _clip_ends(res, 2000)
-        text = "\n".join(t for t in texts if t).strip()
+        text = "\n".join(p for p in parts if isinstance(p, str)).strip()
         if row["type"] == "user" and (text.startswith(("<system-reminder>", "<command-", "<local-command"))
                                       or "<local-command" in text):
-            text = ""
-        _add_turn(turns, row["type"], text, tools, row.get("timestamp"))
+            parts = [p for p in parts if isinstance(p, dict)]
+        _add_turn(turns, row["type"], parts, row.get("timestamp"))
     return turns
 
 
@@ -8230,13 +8257,13 @@ def turns_from_codex(raw, scrub=str):
                              if isinstance(c, dict) and c.get("type") in ("input_text", "output_text", "text")).strip()
             if p["role"] == "user" and text.startswith(CODEX_CONTEXT):
                 continue
-            _add_turn(turns, p["role"], text, (), ts)
+            _add_turn(turns, p["role"], [text], ts)
         elif kind in ("function_call", "custom_tool_call", "local_shell_call"):
             args = p.get("arguments") if kind == "function_call" else p.get("input") if kind == "custom_tool_call" else p.get("action")
             tool = {"name": p.get("name") or "shell", "input": _tool_hint(args, scrub), "output": ""}
             if p.get("call_id") or p.get("id"):
                 pending[p.get("call_id") or p.get("id")] = tool
-            _add_turn(turns, "assistant", "", [tool], ts)
+            _add_turn(turns, "assistant", [tool], ts)
         elif kind in ("function_call_output", "custom_tool_call_output") and p.get("call_id") and p["call_id"] in pending:
             out = p.get("output")
             if isinstance(out, dict):
@@ -8248,7 +8275,7 @@ def turns_from_codex(raw, scrub=str):
         for row in rows:
             p = row.get("payload") or {}
             if row.get("type") == "event_msg" and p.get("type") in ("user_message", "agent_message"):
-                _add_turn(turns, "user" if p["type"] == "user_message" else "assistant", p.get("message"), (),
+                _add_turn(turns, "user" if p["type"] == "user_message" else "assistant", [p.get("message")],
                           row.get("timestamp"))
     return turns
 
@@ -8329,7 +8356,7 @@ def turns_from_gemini(raw, scrub=str):
                 out = json.dumps(tc.get("result"), ensure_ascii=False)[:2000] if tc.get("result") else ""
             tools.append({"name": tc.get("name") or "tool", "input": _tool_hint(tc.get("args"), scrub),
                           "output": _clip_ends(out, 2000)})
-        _add_turn(turns, "user" if m["type"] == "user" else "assistant", text, tools, m.get("timestamp"))
+        _add_turn(turns, "user" if m["type"] == "user" else "assistant", [text] + tools, m.get("timestamp"))
     return turns
 
 
@@ -8398,9 +8425,13 @@ def read_turns(fmt, raw, scrub=str):
 
 
 def turn_text(t, tool_out=600):
-    """A turn as plain text: what was said, then each tool call and the start of what it returned."""
-    parts = [t["text"]] if t.get("text") else []
-    for tool in t.get("tools") or []:
+    """A turn as plain text, in the order it happened: what was said, and each tool call with the start of what it
+    returned."""
+    parts = []
+    for tool in turn_parts(t):
+        if isinstance(tool, str):
+            parts.append(tool)
+            continue
         line = "[%s%s]" % (tool["name"], ": " + tool["input"] if tool.get("input") else "")
         if tool.get("output"):
             line += "\n→ " + _clip(tool["output"], tool_out).replace("\n", "\n  ")
@@ -8410,9 +8441,10 @@ def turn_text(t, tool_out=600):
 
 def prepare_turns(turns, note):
     """Start with the user, carry a note about where the conversation came from, and never leave a turn empty."""
-    out = [dict(t, tools=list(t.get("tools") or [])) for t in turns if t.get("text") or t.get("tools")]
+    out = [dict(t, tools=list(t.get("tools") or []), parts=list(turn_parts(t))) for t in turns if t.get("text") or t.get("tools")]
     if not out or out[0]["role"] != "user":
-        out.insert(0, {"role": "user", "text": "", "tools": [], "ts": out[0].get("ts") if out else None})
+        out.insert(0, {"role": "user", "text": "", "tools": [], "parts": [], "ts": out[0].get("ts") if out else None})
+    out[0]["parts"].insert(0, note)
     out[0]["text"] = note + ("\n\n" + out[0]["text"] if out[0]["text"] else "")
     return out
 
@@ -8529,7 +8561,7 @@ def auto_brief(turns, code=None, agent=None, scrub=str):
         if len(users) > 1:
             out += ["## Latest request", "", _clip(scrub(users[-1]["text"]), 600), ""]
     if said:
-        out += ["## Current state", "", "Where the assistant left off:", "", _clip(scrub(said[-1]["text"]), 1200), ""]
+        out += ["## Current state", "", "Where the assistant left off:", "", _clip_ends(scrub(said[-1]["text"]), 1200), ""]
     if code and code.get("changed"):
         out += ["## Uncommitted files", ""] + ["- `%s`" % f for f in code["changed"][:40]] + [""]
     out += ["## Next steps", "", "Not written down. Read the end of the conversation, then continue from the latest request."]
@@ -8597,7 +8629,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.08em;color:var(--soft
 .meta{color:var(--soft);font-size:14px}.brief,.turn,details{border:1px solid var(--line);border-radius:10px;padding:16px 18px;
 margin:0 0 12px;white-space:pre-wrap;overflow-wrap:anywhere}.turn.user{background:var(--user)}.who{font-size:12px;font-weight:600;
 color:var(--soft);margin-bottom:6px;white-space:normal}.tool{background:var(--tool);border-radius:6px;padding:8px 10px;margin-top:8px;
-font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}pre{margin:0;font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,
+font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}.who~div+div{margin-top:8px}pre{margin:0;font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,
 monospace;overflow-x:auto;white-space:pre}.add{background:var(--add)}.del{background:var(--del)}.hunk{color:var(--soft)}
 summary{cursor:pointer;font-weight:600}ul{margin:0;padding-left:20px}.note{color:var(--soft);font-size:14px}
 """
@@ -8646,11 +8678,12 @@ def view_html(root, store, ref, meta, who, brief):
         ai = agent_name(AGENT_OF_FORMAT.get(session_format(meta), "claude"))
         out += ["<h2>Conversation (%d turns)</h2>" % len(turns)]
         for t in turns:
-            tools = "".join("<div class='tool'>%s%s</div>" % (_esc("%s: %s" % (x["name"], x["input"]) if x.get("input") else x["name"]),
+            body = "".join("<div>%s</div>" % _esc(x) if isinstance(x, str) else
+                           "<div class='tool'>%s%s</div>" % (_esc("%s: %s" % (x["name"], x["input"]) if x.get("input") else x["name"]),
                                                              ("<br>→ " + _esc(_clip(x["output"], 800))) if x.get("output") else "")
-                            for x in t.get("tools") or [])
-            out.append("<div class='turn %s'><div class='who'>%s</div>%s%s</div>" % (
-                t["role"], _esc(who if t["role"] == "user" else ai), _esc(t["text"]), tools))
+                           for x in turn_parts(t))
+            out.append("<div class='turn %s'><div class='who'>%s</div>%s</div>" % (
+                t["role"], _esc(who if t["role"] == "user" else ai), body))
     out += ["<p class='note'>baton redacts the secrets it recognizes in a brief and conversation before sending, unless the "
             "sender turned that off. Code is shown as it is. Made by baton %s.</p></main></html>" % VERSION]
     return "\n".join(out)

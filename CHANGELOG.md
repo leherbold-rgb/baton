@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **A conversation picked up in another tool now reads in the order it happened.** Moving between Claude Code, Codex and
+  Gemini CLI used to put everything the AI said in a turn first, then all its commands and their output below. Now each
+  command sits where it was run, in both directions, and in `baton view` and the briefing too. A conversation
+  you already picked up stays as it is.
+- **A long turn keeps its ending in a briefing and in an automatic brief.** Both used to keep only the start, so the
+  AI's conclusion could be cut off. Now they keep the start and the end, and a briefing says how many commands it left out.
+
 ## 0.13.0
 
 Handoffs between your own two computers can be encrypted, encrypted handoffs give less away, and pauses and limits hold

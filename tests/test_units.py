@@ -473,6 +473,144 @@ class AnyAgent(unittest.TestCase):
         self.round_trip(lambda t: baton.codex_session_text(t, sid, "/w"), "codex-rollout-jsonl")
         self.round_trip(lambda t: baton.gemini_session_text(t, sid, "/w"), "gemini-chat-jsonl")
 
+    # one turn, in the order it happened: said, ran (returned), said, ran (returned), said
+    STEPS = [("say", "I'll read the uploader."), ("run", "cat upload.py", "def upload(): pass"),
+             ("say", "It never retries."), ("run", "pytest -q", "2 passed"), ("say", "Retries work now.")]
+    NEXT = [("say", "Checking the docs too."), ("run", "grep -n retry README.md", "no such line"), ("say", "Docs updated.")]
+    SID = "33333333-cccc-4ddd-8eee-000000000003"
+    WRITERS = {"claude-code-jsonl": lambda t: baton.claude_session_text(t, AnyAgent.SID, "/w"),
+               "codex-rollout-jsonl": lambda t: baton.codex_session_text(t, AnyAgent.SID, "/w"),
+               "gemini-chat-jsonl": lambda t: baton.gemini_session_text(t, AnyAgent.SID, "/w")}
+
+    @staticmethod
+    def session(fmt, prompt, steps, one_row=False):
+        """A user prompt and one AI turn, as the tool itself writes them down."""
+        rows = []
+        if fmt == "claude-code-jsonl":
+            rows, blocks, results = [{"type": "user", "message": {"role": "user", "content": prompt}}], [], []
+            for i, s in enumerate(steps):
+                block = {"type": "text", "text": s[1]} if s[0] == "say" else \
+                    {"type": "tool_use", "id": "%s%d" % (prompt, i), "name": "Bash", "input": {"command": s[1]}}
+                result = [] if s[0] == "say" else [{"type": "tool_result", "tool_use_id": "%s%d" % (prompt, i), "content": s[2]}]
+                blocks.append(block)
+                results += result
+                if not one_row:
+                    rows.append({"type": "assistant", "message": {"role": "assistant", "content": [block]}})
+                    rows += [{"type": "user", "message": {"role": "user", "content": result}}] if result else []
+            if one_row:
+                rows += [{"type": "assistant", "message": {"role": "assistant", "content": blocks}},
+                         {"type": "user", "message": {"role": "user", "content": results}}]
+        elif fmt == "codex-rollout-jsonl":
+            items = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": prompt}]}]
+            for i, s in enumerate(steps):
+                if s[0] == "say":
+                    items.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": s[1]}]})
+                else:
+                    items += [{"type": "function_call", "name": "shell", "call_id": "%s%d" % (prompt, i),
+                               "arguments": baton.json.dumps({"command": ["bash", "-lc", s[1]]})},
+                              {"type": "function_call_output", "call_id": "%s%d" % (prompt, i), "output": s[2]}]
+            rows = [{"type": "response_item", "payload": p} for p in items]
+        else:
+            rows = [{"id": prompt, "type": "user", "content": prompt}]
+            for i, s in enumerate(steps):
+                if s[0] == "say":
+                    rows.append({"id": "%s%d" % (prompt, i), "type": "gemini", "content": s[1]})
+                else:           # Gemini CLI records a call on the message that made it
+                    rows[-1].setdefault("toolCalls", []).append(
+                        {"name": "run_shell_command", "args": {"command": s[1]}, "resultDisplay": s[2]})
+        return "\n".join(baton.json.dumps(r) for r in rows) + "\n"
+
+    def assertOrder(self, text, steps, results=True):
+        want = [x for s in steps for x in (s[1:] if results else s[1:2])]
+        for w in want:
+            self.assertEqual(text.count(w), 1, "%r in:\n%s" % (w, text))
+        self.assertEqual(sorted(want, key=text.index), want, text)
+
+    def test_what_was_said_and_run_stays_in_order_in_every_direction(self):
+        for src in self.WRITERS:
+            for one_row in (False, True) if src == "claude-code-jsonl" else (False,):
+                raw = self.session(src, "add a retry", self.STEPS, one_row)
+                for dst, write in self.WRITERS.items():
+                    with self.subTest(src=src, dst=dst, one_row=one_row):
+                        there = write(baton.prepare_turns(baton.read_turns(src, raw), "NOTE"))
+                        got = baton.read_turns(dst, there)
+                        self.assertEqual([t["role"] for t in got], ["user", "assistant"])
+                        self.assertEqual(got[0]["text"], "NOTE\n\nadd a retry")
+                        self.assertOrder(got[1]["text"], self.STEPS)
+                        # they carry on in their own tool, then hand it back
+                        there += self.session(dst, "and the docs", self.NEXT)
+                        back = baton.read_turns(src, self.WRITERS[src](baton.prepare_turns(baton.read_turns(dst, there), "BACK")))
+                        self.assertEqual([t["role"] for t in back], ["user", "assistant"] * 2)
+                        self.assertOrder(back[1]["text"], self.STEPS)
+                        self.assertOrder(back[3]["text"], self.NEXT)
+
+    def test_codex_history_shows_the_same_order_as_the_conversation(self):
+        raw = self.session("claude-code-jsonl", "add a retry", self.STEPS)
+        text = baton.codex_session_text(baton.read_turns("claude-code-jsonl", raw), self.SID, "/w")
+        shown = [r["payload"]["message"] for r in map(baton.json.loads, text.splitlines())
+                 if r["payload"].get("type") == "agent_message"]
+        self.assertOrder("\n".join(shown), self.STEPS)
+
+    def test_briefing_and_viewer_keep_the_order(self):
+        for fmt in self.WRITERS:
+            raw = self.session(fmt, "add a retry", self.STEPS)
+            with self.subTest(fmt=fmt):
+                self.assertOrder(baton.conversation_digest(raw, fmt=fmt)[0], self.STEPS, results=False)
+                with mock.patch.object(baton, "session_text", return_value=raw):
+                    page = baton.view_html(Path("."), None, None, {"session": {"format": fmt}}, "leo", "")
+                self.assertOrder(page, self.STEPS)
+
+    def test_a_long_run_of_commands_never_pushes_out_what_was_said(self):
+        steps = [("say", "Starting.")] + [("run", "step-%03d %s" % (i, "x" * 100), "ok") for i in range(60)] + \
+                [("say", "Halfway.")] + [("run", "late-%03d %s" % (i, "x" * 100), "ok") for i in range(60)] + [("say", "All of it works.")]
+        for fmt in self.WRITERS:
+            digest, _ = baton.conversation_digest(self.session(fmt, "go", steps), fmt=fmt)
+            with self.subTest(fmt=fmt):
+                self.assertOrder(digest, [("say", "Starting."), ("run", "step-000"), ("say", "Halfway."), ("say", "All of it works.")], False)
+                self.assertIn("more tool call", digest)
+                self.assertLess(len(digest), 2500 + 200)
+        long = self.session("claude-code-jsonl", "go", [("say", "y" * 9000), ("run", "pytest -q", "ok")])
+        self.assertLess(len(baton.conversation_digest(long)[0]), 2500 + 200)
+        # What was said stays whole at every length up to the limit, note about left-out calls included
+        calls = [("run", "cmd-%03d %s" % (i, "x" * 60), "ok") for i in range(60)]
+        for n in range(0, 2460, 7):
+            said = "s" * n + " the middle finding"
+            digest, _ = baton.conversation_digest(self.session("claude-code-jsonl", "go", [("say", said)] + calls))
+            with self.subTest(length=len(said)):
+                self.assertIn(said, digest)
+
+    def test_every_piece_is_still_shortened_and_redacted(self):
+        key = "sk-ant-api03-" + "a1B2" * 12
+        steps = [("say", "first %s" % key), ("run", "deploy --token %s" % key, "START-ONE %s %s END-ONE" % (key, "o" * 5000)),
+                 ("say", "second %s" % key), ("run", "check --token %s" % key, "START-TWO %s %s END-TWO" % (key, "o" * 5000)),
+                 ("say", "third %s" % key)]
+        for src in self.WRITERS:
+            raw = baton.redact(self.session(src, "go", steps), {}, jsonl=True)[0]
+            for dst, write in self.WRITERS.items():
+                with self.subTest(src=src, dst=dst):
+                    text = write(baton.prepare_turns(baton.read_turns(src, raw), "NOTE"))
+                    self.assertNotIn(key, text)
+                    said = baton.read_turns(dst, text)[1]["text"]
+                    self.assertOrder(said, [("say", "first "), ("run", "deploy --token"), ("say", "START-ONE"), ("say", "second "),
+                                            ("run", "check --token"), ("say", "START-TWO"), ("say", "third ")], False)
+                    self.assertEqual(said.count("[truncated]"), 2)
+                    self.assertLess(len(said), 2 * 700 + 800)
+            turn = baton.read_turns(src, self.session(src, "go", [("say", "x")] + steps[1:2]), baton.redactor({}))[1]
+            call = next(l for l in baton.turn_text(turn).splitlines() if "deploy --token" in l)
+            self.assertNotIn(key, call)
+
+    def test_a_converted_turn_keeps_its_last_words_in_a_briefing_and_an_automatic_brief(self):
+        steps = [("say", "Starting.")] + [("run", "step-%d" % i, "o" * 900) for i in range(9)] + [("say", "All of it works.")]
+        for src in self.WRITERS:
+            turns = baton.prepare_turns(baton.read_turns(src, self.session(src, "go", steps)), "NOTE")
+            for dst, write in self.WRITERS.items():
+                with self.subTest(src=src, dst=dst):
+                    raw = write(turns)
+                    for text in (baton.conversation_digest(raw, fmt=dst)[0], baton.auto_brief(baton.read_turns(dst, raw))):
+                        self.assertOrder(text, [("say", "Starting."), ("say", "All of it works.")])
+                        self.assertIn("[truncated]", text)
+                        self.assertLess(len(text), 2500 + 200)
+
     def test_gemini_rewind_set_and_legacy_json(self):
         raw = "\n".join(baton.json.dumps(r) for r in (
             {"sessionId": "s", "projectHash": "h"},
