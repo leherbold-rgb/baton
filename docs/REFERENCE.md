@@ -398,7 +398,7 @@ It's safe to re-run, and you can delete the old folder when you're happy.
 | the remote refuses `refs/baton/*` | baton switches to `baton/<you>-session` branches and remembers it |
 | the repo is in iCloud and git is stuck | the conversation is still backed up locally; `baton doctor --fix` moves the work out |
 | a handoff's metadata has been tampered with | unsafe session ids, paths and SHAs are refused before anything is written |
-| you regret a pull | `baton undo` |
+| you regret a pull | `baton undo`; if you pulled more than once, each `baton undo` reverses one pull, newest first, as long as you haven't committed or switched branches in between |
 
 ## Two machines, one person
 

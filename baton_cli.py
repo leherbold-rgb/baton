@@ -3524,7 +3524,7 @@ def restore_code(root, code, who, force, branch_as=None):
                     % (len(clobbered), ", ".join(clobbered[:5]) + (" ..." if len(clobbered) > 5 else ""), bk))
     stashed = False
     if git("status", "--porcelain", cwd=root):
-        git("stash", "push", "-u", "-q", "-m", "baton: auto-stash before taking over from %s (%s)" % (who, now_stamp()),
+        git("stash", "push", "-u", "-q", "-m", "baton: auto-stash before taking over from %s (%s)" % (who, snap_stamp()),
             cwd=root)
         stashed = True
         crash_point("pull:after-stash")
@@ -3659,12 +3659,20 @@ def cmd_pull(args):
         p = _run_git(["rev-parse", "-q", "--verify", "refs/heads/" + code["branch"]], root, None, None, None, True)
         old["target_branch_sha"] = p.stdout.strip() or None
     stash_before = _run_git(["rev-parse", "-q", "--verify", "refs/stash"], root, None, None, None, True).stdout.strip()
+    last = load_undo(root)
+    earlier = earlier_pulls(root, last, old)
     save_undo(root, {"root": str(root), "who": who, "ts": time.time(), "old": old, "code": code, "stash": None,
-                     "partial": True})           # written first, so even a crash mid-pull can be undone
-    notes = restore_code(root, code, who, args.force, getattr(args, "branch_as", None)) if code else []
+                     "partial": True, "earlier": earlier})      # written first, so even a crash mid-pull can be undone
+    try:
+        notes = restore_code(root, code, who, args.force, getattr(args, "branch_as", None)) if code else []
+    except (OSError, BatonError):
+        stash_now = _run_git(["rev-parse", "-q", "--verify", "refs/stash"], root, None, None, None, True).stdout.strip()
+        if stash_now == stash_before and position(root) == (old["branch"], old["head"]):
+            save_undo(root, last)       # it stopped before changing anything: the pull before it is still the last one
+        raise
     stash_after = _run_git(["rev-parse", "-q", "--verify", "refs/stash"], root, None, None, None, True).stdout.strip()
     undo = {"root": str(root), "who": who, "ts": time.time(), "old": old, "code": code,
-            "stash": stash_after if stash_after and stash_after != stash_before else None}
+            "stash": stash_after if stash_after and stash_after != stash_before else None, "earlier": earlier}
     hints = setup_hints(root, old["head"], code["wip"], meta) if code else []
 
     reader = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
@@ -3699,11 +3707,12 @@ def cmd_pull(args):
         target = projects_dir() / encode_project(dest_cwd) / ("%s.jsonl" % sid)
         undo["transcript"] = {"path": str(target), "existed": target.exists()}
         save_undo(root, undo)
+        replaced = latest_replaced(root, sid)
         sealed = came_encrypted(store, ref, meta)
         if sealed:
             mark_encrypted(sid)
         try:
-            sid, dest_cwd, _ = import_session(root, store, ref, meta)
+            sid, dest_cwd, imported = import_session(root, store, ref, meta)
             crash_point("pull:after-import")
         except (OSError, BatonError) as e:
             save_undo(root, undo)
@@ -3711,7 +3720,9 @@ def cmd_pull(args):
                 "back the way it was." % e)
         notes += IMPORT_NOTES
         del IMPORT_NOTES[:]
-        undo["transcript"]["backup"] = latest_replaced(root, sid) if undo["transcript"]["existed"] else None
+        backup = latest_replaced(root, sid) if undo["transcript"]["existed"] else None
+        undo["transcript"].update({"backup": backup if backup != replaced else None,     # not one an earlier pull made
+                                   "digest": file_digest(imported)})
         st = load_state(sid)
         st.update({"pulled_ts": meta.get("created_ts"), "pulled_from": who, "held_by": None,
                    "came_encrypted": sealed})
@@ -3897,10 +3908,77 @@ def print_preview(pv, who):
         say("  ! these are also changed in your working tree (yours would be stashed): " + ", ".join(pv["collisions"][:20]))
 
 
+def undo_file(root):
+    return BATON_HOME / "state" / ("last-pull-%s.json" % project_key(root))
+
+
+def load_undo(root):
+    try:
+        return json.loads(undo_file(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def save_undo(root, undo):
-    f = BATON_HOME / "state" / ("last-pull-%s.json" % project_key(root))
+    f = undo_file(root)
+    if not undo:
+        f.unlink()
+        return
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_text(json.dumps(undo, indent=2), encoding="utf-8")
+
+
+def position(root):
+    return (_run_git(["symbolic-ref", "--short", "-q", "HEAD"], root, None, None, None, True).stdout.strip() or None,
+            _run_git(["rev-parse", "-q", "--verify", "HEAD"], root, None, None, None, True).stdout.strip() or None)
+
+
+def earlier_pulls(root, last, old):
+    """The pulls `baton undo` can still reverse once a new one is undone, newest first. None if you've committed or
+    switched branches since the last one, or already took your changes back out of its stash yourself."""
+    if not last:
+        return []
+    code, was, at = last.get("code") or {}, last["old"], (old["branch"], old["head"])
+    last["stash"] = last.get("stash") or lost_stash(root, last)
+    theirs = at in [(code.get("branch"), code.get("head")), (code.get("branch"), code.get("wip"))]
+    if at == (was.get("branch"), was.get("head")):
+        live = bool(stash_name(root, last["stash"])) or ((theirs or not code) and not last["stash"])
+    else:
+        live = theirs
+    return [{k: v for k, v in last.items() if k != "earlier"}] + (last.get("earlier") or []) if live else []
+
+
+def auto_stashes(root):
+    """The stashes `baton pull` made, newest first: (sha, stash@{n}, when, message)."""
+    rows = [(line.split("\t", 2) + ["", ""])[:3]
+            for line in git("stash", "list", "--format=%H%x09%ct%x09%gs", cwd=root).splitlines()]
+    return [(sha, "stash@{%d}" % n, int(ct or 0), msg) for n, (sha, ct, msg) in enumerate(rows)
+            if "auto-stash before taking over from " in msg]
+
+
+def stash_name(root, sha):
+    return next((name for have, name, _, _ in auto_stashes(root) if have == sha), None)
+
+
+def lost_stash(root, u):
+    """The stash of a pull that crashed before recording it."""
+    if not (u.get("partial") and u.get("code")):
+        return None
+    known = [e.get("stash") for e in u.get("earlier") or []]
+    return next((sha for sha, _, ct, msg in auto_stashes(root) if sha not in known and ct >= int(u.get("ts", 0)) - 5
+                 and "auto-stash before taking over from %s" % u.get("who") in msg), None)
+
+
+def unstash(root, sha):
+    """Put stashed changes back. False if there were none, or their stash is gone."""
+    name = stash_name(root, sha)
+    if name:
+        try:
+            git("stash", "pop", "-q", name, cwd=root)
+        except BatonError as e:
+            die("%s\n  Your uncommitted changes are still in %s: once that's sorted out, `git stash pop %s` brings them back."
+                % (e, name, name))
+    return bool(name)
 
 
 def cmd_undo(args):
@@ -3908,38 +3986,32 @@ def cmd_undo(args):
     root = repo_root(Path(os.getcwd()))
     if not root:
         die("run `baton undo` inside the repo you pulled into.")
-    f = BATON_HOME / "state" / ("last-pull-%s.json" % project_key(root))
-    try:
-        u = json.loads(f.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    u = load_undo(root)
+    if not u:
         die("nothing to undo here: no `baton pull` recorded for %s." % root)
-    old, code = u["old"], u.get("code")
-    if not u.get("stash"):                      # a pull that crashed before recording its stash: find it
-        for line in git("stash", "list", "--format=%H%x09%ct%x09%gs", cwd=root).splitlines():
-            sha, ct, msg = (line.split("\t") + ["", ""])[:3]
-            if "auto-stash before taking over from %s" % u.get("who") in msg and int(ct or 0) >= int(u.get("ts", 0)) - 5:
-                u["stash"] = sha
-                break
-    head_now = _run_git(["rev-parse", "-q", "--verify", "HEAD"], root, None, None, None, True).stdout.strip()
-    branch_now = _run_git(["symbolic-ref", "--short", "-q", "HEAD"], root, None, None, None, True).stdout.strip() or None
+    old, code, earlier = u["old"], u.get("code"), u.get("earlier") or []
+    u["stash"] = u.get("stash") or lost_stash(root, u)
+    branch_now, head_now = position(root)
     untouched = head_now == old.get("head") and branch_now == old.get("branch") and not git("status", "--porcelain", cwd=root)
+    back, kept = False, []
     if code and untouched:                      # the pull stopped before changing any code: just give the stash back
         code = None
-        if u.get("stash"):
-            idx = next((ln.split(" ", 1)[1] for ln in git("stash", "list", "--format=%H %gd", cwd=root).splitlines()
-                        if ln.split(" ", 1)[0] == u["stash"]), None)
-            if idx:
-                git("stash", "pop", "-q", idx, cwd=root)
-            u["stash"] = None
+        back = unstash(root, u.get("stash"))
     if code:
-        now_tree = snapshot_code(root, cfg)["tree"]
+        now = snapshot_code(root, cfg)
         pulled_tree = git("rev-parse", code["wip"] + "^{tree}", cwd=root)
-        if now_tree != pulled_tree and not args.force:
+        if (now["tree"] != pulled_tree or now["skipped"]) and not args.force:
             die("you've changed files since the pull, and undo would throw those changes away.\n"
-                "  Commit or stash them first, or run `baton undo --force`.")
+                "  To keep them, run `git stash -u` (it includes new files). Then run `baton undo --force`.")
+        b = code.get("branch")
+        tip = b and _run_git(["rev-parse", "-q", "--verify", "refs/heads/" + b], root, None, None, None, True).stdout.strip()
+        for sha, name in ((tip, b), (None if branch_now else head_now, "detached")):
+            if sha and sha not in (code["head"], code["wip"], old.get("head"), old.get("target_branch_sha")):
+                bk = "baton-backup/%s-%s" % (name, now_stamp())
+                git("branch", bk, sha, cwd=root)
+                kept.append("your commits since the pull are saved as %s" % bk)
         git("reset", "-q", "--hard", cwd=root)
         git("clean", "-fdq", cwd=root)
-        b = code.get("branch")
         if old.get("branch"):
             git("checkout", "-q", old["branch"], cwd=root)
         elif old.get("head"):
@@ -3951,27 +4023,44 @@ def cmd_undo(args):
                 _run_git(["branch", "-D", b], root, None, None, None, True)
         elif b and old.get("head"):
             git("reset", "-q", "--hard", old["head"], cwd=root)
-        if u.get("stash"):
-            idx = None
-            for line in git("stash", "list", "--format=%H %gd", cwd=root).splitlines():
-                sha, ref = line.split(" ", 1)
-                if sha == u["stash"]:
-                    idx = ref
-            if idx:
-                git("stash", "pop", "-q", idx, cwd=root)
-    t = u.get("transcript")
+        back = unstash(root, u.get("stash"))
+    t, talk = u.get("transcript"), None
     if t:
         tp = Path(t["path"])
-        if t.get("existed") and t.get("backup") and Path(t["backup"]).exists():
+        restore = bool(t.get("existed") and t.get("backup") and Path(t["backup"]).exists())
+        talk = "restored your previous copy" if restore else "left as it is" if t.get("existed") else "removed the imported copy"
+        if tp.exists() and (restore or not t.get("existed")):
+            if file_digest(tp) != t.get("digest"):          # it went on after the pull, or an older baton pulled it
+                saved = BATON_HOME / "backups" / project_key(root) / "replaced" / ("%s-%s.jsonl" % (snap_stamp(), tp.stem))
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(str(tp), str(saved))
+                kept.append("the conversation as it was before this undo is saved at %s" % saved)
+            if not restore:
+                tp.unlink()
+                rmtree(tp.with_suffix(""))
+        if restore:
             shutil.copy2(t["backup"], str(tp))
-        elif not t.get("existed") and tp.exists():
-            tp.unlink()
-            rmtree(tp.with_suffix(""))
-    f.unlink()
+    save_undo(root, dict(earlier[0], earlier=earlier[1:]) if earlier else None)
     say("baton ▸ undid the pull from %s" % u["who"])
-    tick("code", "back on %s%s" % (old.get("branch") or "detached HEAD", ", with your own uncommitted changes" if u.get("stash") else ""))
-    if t:
-        tick("conversation", "restored your previous copy" if t.get("existed") else "removed the imported copy")
+    tick("code", "back on %s%s" % (old.get("branch") or "detached HEAD",
+                                   ", with the uncommitted changes you had before it" if back else ""))
+    if u.get("stash") and not back:
+        tick("your work", "the uncommitted changes baton stashed before the pull are not back: their stash is gone. %s" % (
+            "If you didn't take them out yourself, `git stash apply %s` brings them back" % u["stash"]
+            if git_ok("cat-file", "-e", u["stash"] + "^{commit}", cwd=root) else "git has no copy of them anymore"), mark="!")
+    if talk:
+        tick("conversation", talk)
+    for note in kept:
+        tick("note", note, mark="!")
+    if earlier:
+        name = stash_name(root, earlier[0].get("stash"))
+        tick("earlier pull", "you had pulled from %s before that too: `baton undo` again reverses it%s" % (
+            earlier[0]["who"], " and brings back the uncommitted changes you had then (now in %s)" % name if name else ""),
+             mark="!")
+    loose = [name for sha, name, _, _ in auto_stashes(root) if sha not in [e.get("stash") for e in earlier]]
+    if loose:
+        tick("stash", "uncommitted changes from before another pull are still in %s: `git stash pop %s` brings them back%s" % (
+            loose[0], loose[0], " (%d more in `git stash list`)" % (len(loose) - 1) if loose[1:] else ""), mark="!")
     return 0
 
 

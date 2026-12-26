@@ -8,6 +8,13 @@
   you already picked up stays as it is.
 - **A long turn keeps its ending in a briefing and in an automatic brief.** Both used to keep only the start, so the
   AI's conclusion could be cut off. Now they keep the start and the end, and a briefing says how many commands it left out.
+- **Pulling twice no longer leaves your own changes behind when you undo.** `baton undo` only knew the last pull, so after a
+  second one your uncommitted changes stayed in `git stash` while it said they were back. Now each `baton undo` reverses
+  one pull, tells you when there is an earlier one to undo, and names any stash a pull made that still holds changes. If
+  the stash with your changes is gone, it says so and how to get them back.
+- **`baton undo` keeps what you did after the pull.** Commits you made on the pulled branch are saved on a `baton-backup/`
+  branch, and a conversation you continued is saved before it's removed or replaced. A new file that looks like a secret
+  (`.env`) now stops the undo, as other changes do.
 
 ## 0.13.0
 
