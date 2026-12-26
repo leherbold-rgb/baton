@@ -14,7 +14,16 @@
   the stash with your changes is gone, it says so and how to get them back.
 - **`baton undo` keeps what you did after the pull.** Commits you made on the pulled branch are saved on a `baton-backup/`
   branch, and a conversation you continued is saved before it's removed or replaced. A new file that looks like a secret
-  (`.env`) now stops the undo, as other changes do.
+  (`.env`) now stops the undo, as other changes do. Files added next to the conversation (a subagent's, for example) and
+  git-ignored files your old branch replaces are copied first. A file that only your teammate's uncommitted `.gitignore`
+  was hiding is kept, or saved in `~/.baton/backups` if you had one by that name before the pull.
+- **What you had staged before a pull comes back staged when you undo.** If your branch changed too much for that, your
+  changes come back unstaged and the staged version is saved on a `baton-backup/` branch. If they conflict, undo still
+  finishes, and they stay in `git stash`.
+- **`baton undo` after a pull without code** no longer says which branch you're back on: it leaves your code as it is.
+- **`baton undo` after an interrupted pull** no longer takes out the stash of a pull you made a few seconds earlier.
+- **`baton undo` in the folder of an automatic run** no longer moves or deletes your own branch with the same name as
+  your teammate's.
 
 ## 0.13.0
 

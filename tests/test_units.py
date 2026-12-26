@@ -3029,10 +3029,244 @@ class SetupPublishesYourKey(unittest.TestCase):
         with (dana / ".git" / "info" / "exclude").open("a") as f:
             f.write("notes.txt\n")
         (dana / "notes.txt").write_text("in the way\n")
+        out = self.baton(dana, "undo")
+        self.assert_dana_is_back(dana)
+        saved = Path(baton.re.search(r"saved in (\S+)", out).group(1))
+        self.assertEqual((saved / "notes.txt").read_text(), "in the way\n")
+
+    def on_main(self, name, text):
+        """A commit everyone's main starts from, or (None) one that removes the file."""
+        seed = self.d / "seed"
+        (seed / name).unlink() if text is None else (seed / name).write_text(text)
+        self.git(seed, "add", "-A")
+        self.git(seed, "commit", "-qm", "main: " + name)
+        self.git(seed, "push", "-q", str(self.remote), "HEAD:refs/heads/main")
+
+    def moved_main(self, line):
+        """dana staged line 10 and pulled a feature branch; then main got a change to `line`."""
+        lines = ["l%d\n" % n for n in range(1, 21)]
+        self.on_main("f.txt", "".join(lines))
+        _, dana = self.handed_to_dana("feature")
+        (dana / "f.txt").write_text("".join(lines[:9] + ["staged\n"] + lines[10:]))
+        self.git(dana, "add", "f.txt")
+        mine = "".join(lines[:9] + ["mine\n"] + lines[10:])
+        (dana / "f.txt").write_text(mine)
+        self.baton(dana, *self.PULL)
+        self.on_main("f.txt", "".join(lines[:line - 1] + ["upstream\n"] + lines[line:]))
+        self.git(dana, "fetch", "-q", "origin", "main:main")
+        return dana, mine.replace("l%d\n" % line, "upstream\n")
+
+    def test_undo_finishes_when_git_cant_restage_your_changes(self):
+        dana, want = self.moved_main(8)
+        out = self.baton(dana, "undo")
+        self.assertEqual((dana / "f.txt").read_text(), want)
+        self.assertEqual((dana / "notes.txt").read_text(), "my notes\n")
+        self.assertIn("isn't staged anymore", out)
+        kept = baton.re.search(r"baton-backup/staged\S+", out).group(0)
+        self.assertIn("staged\n", self.git(dana, "show", kept + ":f.txt"))
+        self.assertEqual(self.git(dana, "stash", "list"), "")
+        self.assertFalse(self.has_session(dana))
+        self.assertIn("nothing to undo", self.baton(dana, "undo", ok=False))
+
+    def test_undo_finishes_when_your_changes_conflict_and_keeps_their_stash(self):
+        dana, _ = self.moved_main(10)
         out = self.baton(dana, "undo", ok=False)
-        self.assertIn("still in stash@{0}", out)
-        self.assertEqual((dana / "notes.txt").read_text(), "in the way\n")
-        self.assertIn("auto-stash", self.git(dana, "stash", "list"))
+        self.assertIn("conflict in f.txt", out)
+        self.assertNotIn("stash pop", out)
+        self.assertNotIn("stash is gone", out)
+        self.assertFalse(self.has_session(dana))
+        self.assertIn("mine\n", self.git(dana, "show", "stash@{0}:f.txt"))
+        self.run_advice(dana, out, "stash drop")
+        self.assertIn("nothing to undo", self.baton(dana, "undo", ok=False))
+
+    def test_a_leftover_stash_isnt_advised_with_index_when_that_cant_work(self):
+        lines = ["l%d\n" % n for n in range(1, 21)]
+        self.on_main("f.txt", "".join(lines))
+        _, dana = self.handed_to_dana()
+        (dana / "f.txt").write_text("".join(lines[:9] + ["mine\n"] + lines[10:]))
+        self.git(dana, "add", "f.txt")
+        self.baton(dana, *self.PULL)
+        (dana / "f.txt").write_text("".join(lines[:7] + ["later\n"] + lines[8:]))
+        self.git(dana, "add", "-A")
+        self.git(dana, "commit", "-qm", "kept their work")
+        self.baton(dana, *self.PULL, "--force")
+        out = self.baton(dana, "undo")
+        self.run_advice(dana, out, "stash (?:pop|apply)")
+        self.assertIn("later\nl9\nmine\n", (dana / "f.txt").read_text())
+        self.assertEqual((dana / "notes.txt").read_text(), "my notes\n")
+
+    def test_undo_leaves_an_ignored_file_your_old_branch_no_longer_has(self):
+        self.on_main("conf.txt", "shared\n")
+        cory, dana = self.clone("cory"), self.clone("dana")
+        for app, name, partner in ((cory, "cory", "dana"), (dana, "dana", "cory")):
+            self.baton(app, "setup", "--name", name, "--partner", partner, "--continue", "off")
+        self.git(cory, "checkout", "-qb", "feature")
+        self.git(cory, "rm", "-q", "conf.txt")
+        (cory / ".gitignore").write_text("conf.txt\n")
+        self.git(cory, "add", "-A")
+        self.git(cory, "commit", "-qm", "own conf")
+        self.work(cory)
+        self.baton(cory, "push", "--session", self.SID, "--yes")
+        self.baton(dana, *self.PULL)
+        (dana / "conf.txt").write_text("dana's own\n")
+        self.on_main("conf.txt", None)
+        self.git(dana, "fetch", "-q", "origin", "main:main")
+        self.baton(dana, "undo")
+        self.assertEqual((dana / "conf.txt").read_text(), "dana's own\n")
+
+    def test_undo_moves_a_newer_file_out_of_the_way_of_your_stashed_one(self):
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                self.on_main(".gitignore", "*.tmp\n%s\n" % staged)
+                cory, dana = self.clone("cory"), self.clone("dana")
+                for app, name, partner in ((cory, "cory", "dana"), (dana, "dana", "cory")):
+                    self.baton(app, "setup", "--name", name, "--partner", partner, "--continue", "off")
+                (cory / ".gitignore").write_text("*.tmp\n*.log\n")
+                self.work(cory)
+                self.baton(cory, "push", "--session", self.SID, "--yes")
+                (dana / "a.txt").write_text("mine\n")
+                (dana / "run.log").write_text("before\n")
+                if staged:
+                    self.git(dana, "add", "run.log")
+                self.baton(dana, *self.PULL)
+                (dana / "run.log").write_text("after\n")
+                out = self.baton(dana, "undo")
+                self.assertEqual((dana / "run.log").read_text(), "before\n")
+                self.assertEqual((dana / "a.txt").read_text(), "mine\n")
+                self.assertEqual(self.git(dana, "stash", "list"), "")
+                saved = Path(baton.re.search(r"saved in (\S+)", out).group(1))
+                self.assertEqual((saved / "run.log").read_text(), "after\n")
+                for app in (cory, dana):
+                    shutil.rmtree(str(app.parent))
+
+    def test_undo_keeps_files_added_next_to_the_imported_conversation(self):
+        for mine, record in ((False, "new"), (True, "new"), (True, "0.13.0")):
+            with self.subTest(mine=mine, record=record):
+                cory, dana = self.clone("cory"), self.clone("dana")
+                for app, name, partner in ((cory, "cory", "dana"), (dana, "dana", "cory")):
+                    self.baton(app, "setup", "--name", name, "--partner", partner, "--continue", "off")
+                self.work(cory)
+                theirs = next((cory.parent / ".claude" / "projects").glob("*/%s.jsonl" % self.SID)).with_suffix("")
+                (theirs / "subagents").mkdir(parents=True)
+                (theirs / "subagents" / "agent-1.jsonl").write_text('{"by": "cory"}\n')
+                self.baton(cory, "push", "--session", self.SID, "--yes")
+                self.baton(dana, *self.PULL)
+                side = next((dana.parent / ".claude" / "projects").glob("*/%s.jsonl" % self.SID)).with_suffix("")
+                self.assertTrue((side / "subagents" / "agent-1.jsonl").exists())
+                if mine:
+                    (side / "subagents" / "agent-2.jsonl").write_text('{"by": "dana"}\n')
+                if record != "new":             # it didn't note which files came with the pull
+                    f = next((dana.parent / ".baton" / "state").glob("last-pull-*.json"))
+                    u = json.loads(f.read_text(encoding="utf-8"))
+                    del u["transcript"]["side"]
+                    f.write_text(json.dumps(u), encoding="utf-8")
+                out = self.baton(dana, "undo")
+                self.assertEqual("which changed since the pull" in out, mine and record == "new", out)
+                self.assertFalse(side.exists())
+                saved = baton.re.search(r"saved in (\S+)", out)
+                self.assertEqual(bool(saved), mine, out)
+                if mine:
+                    self.assertIn("dana", (Path(saved.group(1)) / "subagents" / "agent-2.jsonl").read_text())
+                for app in (cory, dana):
+                    shutil.rmtree(str(app.parent))
+
+    def test_undo_saves_an_ignored_file_your_old_branch_would_replace(self):
+        for branch in ("main", "feature"):
+            with self.subTest(branch=branch):
+                cory = self.clone("cory")
+                (cory / "conf.txt").write_text("shared, %s\n" % branch)
+                self.git(cory, "add", "conf.txt")
+                self.git(cory, "commit", "-qm", "conf")
+                self.git(cory, "push", "-q", "origin", "main")
+                dana = self.clone("dana")
+                for app, name, partner in ((cory, "cory", "dana"), (dana, "dana", "cory")):
+                    self.baton(app, "setup", "--name", name, "--partner", partner, "--continue", "off")
+                if branch != "main":
+                    self.git(cory, "checkout", "-qb", branch)
+                self.git(cory, "rm", "-q", "conf.txt")
+                (cory / ".gitignore").write_text("conf.txt\n")
+                self.git(cory, "add", "-A")
+                self.git(cory, "commit", "-qm", "everyone has their own conf")
+                self.work(cory)
+                self.baton(cory, "push", "--session", self.SID, "--yes")
+                self.baton(dana, *self.PULL)
+                (dana / "conf.txt").write_text("dana's own\n")
+                out = self.baton(dana, "undo")
+                self.assertEqual((dana / "conf.txt").read_text(), "shared, %s\n" % branch)
+                saved = Path(baton.re.search(r"saved in (\S+)", out).group(1))
+                self.assertEqual((saved / "conf.txt").read_text(), "dana's own\n")
+                for app in (cory, dana):
+                    shutil.rmtree(str(app.parent))
+
+    def test_undo_leaves_files_only_their_uncommitted_gitignore_hid(self):
+        cory = self.clone("cory")
+        (cory / ".gitignore").write_text("*.tmp\n")
+        self.git(cory, "add", ".gitignore")
+        self.git(cory, "commit", "-qm", "ignore")
+        self.git(cory, "push", "-q", "origin", "main")
+        dana = self.clone("dana")
+        for app, name, partner in ((cory, "cory", "dana"), (dana, "dana", "cory")):
+            self.baton(app, "setup", "--name", name, "--partner", partner, "--continue", "off")
+        (cory / ".gitignore").write_text("*.tmp\nlocal/\n*.log\n")
+        self.work(cory)
+        (cory / "new").mkdir()
+        (cory / "new" / "theirs.txt").write_text("theirs\n")
+        self.baton(cory, "push", "--session", self.SID, "--yes")
+        self.baton(dana, *self.PULL)
+        (dana / "local").mkdir()
+        (dana / "local" / "db.txt").write_text("dana's data\n")
+        (dana / "new" / "run.log").write_text("dana's log\n")
+        self.baton(dana, "undo")
+        self.assertEqual((dana / "local" / "db.txt").read_text(), "dana's data\n")
+        self.assertEqual((dana / "new" / "run.log").read_text(), "dana's log\n")
+        self.assertEqual((dana / ".gitignore").read_text(), "*.tmp\n")
+        for gone in ("wip.txt", "new/theirs.txt"):
+            self.assertFalse((dana / gone).exists(), gone)
+
+    def test_undo_brings_back_what_you_had_staged(self):
+        _, dana = self.handed_to_dana()
+        (dana / "a.txt").write_text("staged\n")
+        self.git(dana, "add", "a.txt")
+        (dana / "a.txt").write_text("mine\n")
+        self.baton(dana, *self.PULL)
+        self.baton(dana, "undo")
+        self.assertEqual(self.git(dana, "show", ":a.txt"), "staged\n")
+        self.assert_dana_is_back(dana)
+
+    def test_undoing_a_crashed_pull_leaves_an_older_pulls_stash_alone(self):
+        _, dana = self.handed_to_dana()
+        self.baton(dana, *self.PULL)
+        self.git(dana, "add", "-A")
+        self.git(dana, "commit", "-qm", "kept their work")
+        self.baton(dana, *self.PULL, "--force", ok=False, BATON_CRASH_AT="pull:after-checkout")
+        out = self.baton(dana, "undo")
+        self.assertNotIn("with the uncommitted changes", out)
+        self.assertEqual((dana / "a.txt").read_text(), "one\n")
+        self.assertIn("kept their work", self.git(dana, "log", "-1", "--format=%s"))
+        self.run_advice(dana, out, "stash pop")
+        self.assertEqual((dana / "a.txt").read_text(), "mine\n")
+
+    def test_undo_leaves_your_own_branch_alone_when_the_pull_used_another_name(self):
+        _, dana = self.handed_to_dana("feature")
+        self.git(dana, "branch", "feature")
+        self.baton(dana, *self.PULL, "--branch-as", "review")
+        mine = self.git(dana, "commit-tree", "HEAD^{tree}", "-p", "feature", "-m", "dana's own commit").strip()
+        self.git(dana, "branch", "-f", "feature", mine)
+        out = self.baton(dana, "undo")
+        self.assertEqual(self.git(dana, "rev-parse", "feature").strip(), mine)
+        self.assertEqual(self.git(dana, "branch", "--list", "review", "baton-backup/*"), "", out)
+        self.git(dana, "branch", "-D", "feature")
+        self.assert_dana_is_back(dana)
+
+    def test_undoing_a_pull_without_code_doesnt_name_a_branch(self):
+        _, dana = self.handed_to_dana()
+        self.baton(dana, *self.PULL, "--no-code")
+        self.git(dana, "checkout", "-qb", "other")
+        out = self.baton(dana, "undo")
+        self.assertNotIn("back on", out)
+        self.assertFalse(self.has_session(dana))
+        self.assertEqual(self.git(dana, "branch", "--show-current").strip(), "other")
+        self.assertEqual((dana / "a.txt").read_text(), "mine\n")
 
     def test_undoing_a_pull_that_brought_nothing_new_keeps_your_conversation(self):
         """The copy an earlier pull replaced isn't this pull's to put back."""
