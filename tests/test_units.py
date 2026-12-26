@@ -2234,7 +2234,7 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.git(seed, "push", "-q", str(self.remote), "HEAD:refs/heads/main")
 
     def git(self, cwd, *args):
-        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull)
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")    # as baton runs
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t"] + list(args), cwd=str(cwd), env=env,
                               check=True, capture_output=True, text=True, encoding="utf-8").stdout
 
@@ -2912,7 +2912,7 @@ class SetupPublishesYourKey(unittest.TestCase):
                 self.assertFalse(self.has_session(dana))
                 self.assertIn("nothing to undo", self.baton(dana, "undo", ok=False))
                 for app in (cory, dana):
-                    shutil.rmtree(str(app.parent))
+                    baton.rmtree(app.parent)
 
     def test_two_pulls_in_the_same_second_make_two_stashes(self):
         """The same changes, message and second would give git the same commit, so the second stash wasn't recorded."""
@@ -2967,7 +2967,7 @@ class SetupPublishesYourKey(unittest.TestCase):
                 kept = baton.re.search(r"baton-backup/\S+", out).group(0)
                 self.assertIn("committed as it came", self.git(dana, "log", "-1", "--format=%s", kept))
                 for app in (cory, dana):
-                    shutil.rmtree(str(app.parent))
+                    baton.rmtree(app.parent)
 
     def test_a_second_pull_after_you_moved_on_says_where_your_first_changes_are(self):
         _, dana = self.handed_to_dana()
@@ -3009,7 +3009,7 @@ class SetupPublishesYourKey(unittest.TestCase):
                 self.assertNotIn("again", self.baton(dana, "undo"))
                 self.assert_dana_is_back(dana)
                 for app in (cory, dana):
-                    shutil.rmtree(str(app.parent))
+                    baton.rmtree(app.parent)
 
     def test_undo_doesnt_say_your_changes_are_back_when_their_stash_is_gone(self):
         _, dana = self.handed_to_dana()
@@ -3137,7 +3137,7 @@ class SetupPublishesYourKey(unittest.TestCase):
                 saved = Path(baton.re.search(r"saved in (\S+)", out).group(1))
                 self.assertEqual((saved / "run.log").read_text(), "after\n")
                 for app in (cory, dana):
-                    shutil.rmtree(str(app.parent))
+                    baton.rmtree(app.parent)
 
     def test_undo_keeps_files_added_next_to_the_imported_conversation(self):
         for mine, record in ((False, "new"), (True, "new"), (True, "0.13.0")):
@@ -3168,7 +3168,7 @@ class SetupPublishesYourKey(unittest.TestCase):
                 if mine:
                     self.assertIn("dana", (Path(saved.group(1)) / "subagents" / "agent-2.jsonl").read_text())
                 for app in (cory, dana):
-                    shutil.rmtree(str(app.parent))
+                    baton.rmtree(app.parent)
 
     def test_undo_saves_an_ignored_file_your_old_branch_would_replace(self):
         for branch in ("main", "feature"):
@@ -3196,7 +3196,7 @@ class SetupPublishesYourKey(unittest.TestCase):
                 saved = Path(baton.re.search(r"saved in (\S+)", out).group(1))
                 self.assertEqual((saved / "conf.txt").read_text(), "dana's own\n")
                 for app in (cory, dana):
-                    shutil.rmtree(str(app.parent))
+                    baton.rmtree(app.parent)
 
     def test_undo_leaves_files_only_their_uncommitted_gitignore_hid(self):
         cory = self.clone("cory")
