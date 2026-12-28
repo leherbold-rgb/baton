@@ -12,8 +12,8 @@ Everything baton can do, in detail. New here? Start with the [README](../README.
 /baton:setup
 ```
 
-Add `--partner <their-name>` if you like. It's optional: `baton pull` takes the newest handoff
-from anyone else on the repo.
+Add `--partner <their-name>` if you like. It's optional: `baton pull` takes your partner's handoff if
+there is one, and otherwise the newest from anyone else on the repo.
 
 **Or from any terminal**, in one line (in Claude Code, type `!` first to run it as a shell command):
 
@@ -24,7 +24,7 @@ curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh
 Either way, that's the whole setup. It installs `baton` to `~/.baton/app`, links it into `~/.local/bin`, and
 runs `baton setup`, which:
 
-- takes your name from your GitHub login (or `--name`),
+- uses `--name` or, on first setup, your GitHub login, first word of your git `user.name` or computer login,
 - wires up Claude Code: the statusline, a `PreCompact` and a `SessionStart` hook, and the
   `/handoff` and `/pickup` skills (your `settings.json` is backed up first, and an existing
   statusline is kept). A `handoff` or `pickup` skill of your own stays: setup says so, and you use `baton push` or
@@ -81,8 +81,8 @@ baton brief --set notes.md  # replace it (Claude does this itself; `baton brief 
 
 ## When you're away: your teammate's agent keeps going
 
-When your 5-hour or weekly usage runs out, or you hand off with `--wake`, the handoff carries a
-"please continue" flag. Your teammate's agent picks it up on **their** plan. There are two ways,
+When your 5-hour or weekly usage runs out, you hand off with `--wake`, or a `--relay` reaches an
+agent step, the handoff carries a "please continue" flag. Your teammate's agent picks it up on **their** plan. There are two ways,
 and they can use both:
 
 | | their **cloud agent** (recommended) | **`baton watch`** on their computer |
@@ -108,7 +108,7 @@ baton watch --install --from <your-name>     # on the teammate's machine; starts
   agent (below) they announced from that computer.
 - **Their checkout is never touched.** The run happens in a separate worktree, on a
   `baton/night-<you>-<time>` branch, resuming *your exact conversation* with
-  `claude -p --resume --permission-mode auto`.
+  `claude -p --resume <session-id> --permission-mode auto "<task>"`.
 - **Safe by default.** The run is told never to push to main, merge, deploy or delete data, and to stop and
   explain instead of guessing. Common commands for that (`git push`, `git merge`, `npm publish` and others)
   are also blocked. When it's done it hands back as `<them>-night`, with a brief.
@@ -171,7 +171,7 @@ pull-request label**. No API token is created, shared or stored.
   [Claude GitHub App](https://github.com/apps/claude) on the repo). Then `baton cloud announce`
   tells your baton it exists. That announcement is public policy and holds no secrets.
 - **Their limits, checked twice.** Your baton checks before labeling, and the cloud run's first step
-  is `baton gate`, which reads their rules (pause, unannounce, runs per day) from the repo and stops
+  is `baton gate --owner <their-name>`, which reads their rules (pause, unannounce, zero lending, runs per day) from the repo and stops
   itself if they say so. It takes only handoffs addressed to them, or to nobody.
 - **Only your own PRs can start it,** because the trigger filters on PR author. To stop it, they
   delete the trigger or run `baton cloud unannounce` (this also stops runs started with a token, below).
@@ -184,7 +184,7 @@ within their policy, and pushes the result to `claude/baton/<them>-cloud`. Then
 
 baton 0.7 offered sharing a routine token through the repo. That's gone: `baton cloud announce`
 deletes any token baton 0.7 shared and tells you to regenerate it. If you prefer an API-trigger
-routine, the token can still go privately to one teammate (`baton cloud add`). It then lives only
+routine, the token can still go privately to one teammate (`baton cloud add <name> --url <fire-url>`). It then lives only
 on their machine.
 
 ## Inbox
@@ -260,18 +260,18 @@ Code conversation on Eli's machine, and Eli's Gemini session comes back to Leo t
 calls and their results come across as text, with a note at the top saying where it came from.
 
 ```bash
-baton connect                                    # wire baton into every AI tool on this computer
+baton connect                                    # connect supported tools found here
 baton push --agent codex                         # hand off your Codex session (newest for this repo)
 baton push --agent cursor --note "..."           # tools baton can't read: code + brief
 baton pull --into gemini                         # continue in Gemini CLI, conversation included
 baton view                                       # read a handoff in the browser, no AI needed
 baton export --from eli --package ./handoff      # the neutral package (FORMAT.md)
-baton export --check ./handoff                   # every file matches its hash and what the handoff commit says
+baton export --check ./handoff                   # check hashes and compare with the repo where possible
 ```
 
-**`baton connect`** finds Codex, Gemini CLI, Cursor, Copilot and Windsurf and gives each one two
-things: baton's **MCP server** (`baton mcp`), with the tools `baton_handoff`, `baton_pickup`,
-`baton_inbox`, `baton_view` and `baton_why`, and a **baton skill** with the same steps for tools that read skills
+**`baton connect`** finds Codex, Gemini CLI, Cursor, Copilot and Windsurf and connects them to
+baton's **MCP server** (`baton mcp`), with the tools `baton_handoff`, `baton_pickup`,
+`baton_inbox`, `baton_view` and `baton_why`, and installs a **baton skill** for Codex, Gemini and Cursor
 (`~/.agents/skills`, Gemini's and Cursor's skill folders). Then you ask the tool in plain words: "hand
 this off to Eli", "pick up Leo's work". Existing settings are kept, a backup is written first, and
 `baton connect --remove` takes it all out. On a computer with no Claude Code, `baton setup` does this
@@ -289,14 +289,14 @@ notice, so CI installs the newest of each every week and checks that they still 
 ## Share a pickup link
 
 `baton push --share` prints your handoff PR's link: a private pickup page on GitHub (who, the brief,
-how to pick up), permissioned by repo access and revoked by closing the PR. To bring someone new
+how to pick up), available to anyone with repo access. To bring someone new
 in: `baton invite --github <their-username>`.
 
 **One line, from nothing to working.** The pickup page, `baton invite`, webhook messages, and the
 receipt when you hand off to someone who has never used baton all give the same line:
 
 ```bash
-curl -fsSL .../install.sh | bash -s -- --partner leo --pickup https://github.com/team/app/tree/baton/leo
+curl -fsSL https://raw.githubusercontent.com/leherbold-rgb/baton/main/install.sh | bash -s -- --partner leo --pickup https://github.com/team/app/tree/baton/leo
 ```
 
 It installs baton, finds their clone of the repo (in `~/code`, `~/dev`, `~/Projects` and similar) or
@@ -310,7 +310,7 @@ so `/handoff` goes straight back to them.
 
 | command | what it does |
 |---|---|
-| `baton try [--fast] [--agent codex\|gemini]` | the whole loop alone: push, inbox, pickup, hand-back with a pretend teammate, in a throwaway sandbox (no network, nothing of yours touched) |
+| `baton try [--fast] [--agent claude\|codex\|gemini]` | the whole loop alone: push, inbox, pickup, hand-back with a pretend teammate, in a throwaway sandbox (no network, nothing of yours touched) |
 | `baton setup` | one-shot setup (safe to re-run) |
 | `baton push` / `baton pull` | hand off / take over |
 | `baton pull <link>` / `setup --pickup <link>` | pick up from a link, from any folder; clones the repo if needed |
@@ -322,27 +322,28 @@ so `/handoff` goes straight back to them.
 | `baton cloud prompt\|announce\|unannounce` | your cloud agent for teammates' handoffs (no token) |
 | `baton inbox [pick N]` | everything waiting for you, running, done or sent |
 | `baton relay` / `push --relay` | hand work through people and agents in stages |
-| `baton connect [tool ...] [--remove]` | wire baton into Codex, Gemini CLI, Cursor, Copilot, Windsurf (MCP + skill) |
+| `baton connect [tool ...] [--remove]` | wire baton into Codex, Gemini CLI, Cursor, Copilot, Windsurf (MCP, plus a skill for the first three) |
 | `baton push --agent codex\|gemini\|cursor\|...` | hand off from another tool (Codex and Gemini send the conversation) |
-| `baton pull --into claude\|codex\|gemini\|cursor\|any` | continue in that tool, converting the conversation |
+| `baton pull --into claude\|codex\|gemini\|cursor\|cline\|copilot\|opencode\|windsurf\|any` | continue in that tool, converting the conversation |
 | `baton view [--from X]` | a handoff as one readable page: brief, diff, conversation |
 | `baton why FILE:LINE [--all] [--json] [--fetch]` | the handoff that brought this line: who, when, which AI, the brief, and the turn that wrote it (if your key can read it) |
 | `baton log [FILE] [-n N] [--json]` | past handoffs in this repo, one per line (only those that changed FILE) |
 | `baton log --forget` | delete this computer's record of past handoffs (each person's latest stays on the shared repo) |
 | `baton mcp` | baton as an MCP server (what `connect` registers) |
-| `baton export --package` | the provider-neutral handoff package |
-| `baton export --check DIR` | check a package: nothing edited, missing or added, and every file matches the handoff commit in the repo |
+| `baton export --package DIR` | the provider-neutral handoff package |
+| `baton export --check DIR` | check a package: nothing edited, missing or added, and compare with the handoff commit where possible |
 | `baton push --share` / `baton invite --github U` | a private pickup link / bring someone in |
-| `baton wake [name] [--note]` | start a teammate's cloud agent on your last handoff |
-| `baton push --wake` | hand off and start it in one go |
-| `baton watch [--install]` | run teammates' "please continue" handoffs with your own Claude |
-| `baton lend [who] --weekly N --session N` | cap how much of your usage teammates' runs may use |
+| `baton wake [name] [--note TEXT]` | start a token-based cloud agent on your last handoff |
+| `baton push --wake` | hand off and ask their watcher or cloud agent to continue |
+| `baton watch [--install] --from <who>` | run a teammate's "please continue" handoffs with your own Claude |
+| `baton lend <who> --weekly N --session N` | cap how much of your usage teammates' runs may use |
 | `baton ask <who> "..."` | send an instruction to a teammate's agent |
 | `baton team` | who's on this repo: watchers online, busy or idle, usage |
 | `baton follow <who>` / `baton chat <who>` | watch a teammate's night run live / and keep prompting it |
 | `baton brief [--set FILE]` | this session's living brief |
-| `baton policy [--add-stop TEXT ...]` | what an unattended agent on your usage may do |
+| `baton policy [--add-stop TEXT]` | what an unattended agent on your usage may do |
 | `baton pull --preview` / `baton undo` | see exactly what a pull would change / put it all back |
+| `baton verify` | re-run the sender's last test command and report the result |
 | `baton pull --mine` | your own latest handoff, from your other machine |
 | `baton keys [trust <who>\|upgrade]` | your encryption key and the ones you trust / switch to a post-quantum key |
 | `baton init --encrypt auto\|required\|pq-only\|off` | how conversations are encrypted (`pq-only`: never a classic copy) |
@@ -351,8 +352,8 @@ so `/handoff` goes straight back to them.
 | `baton init --repo PATH` | hand off sessions that aren't inside a repo through this one |
 | `baton init --private [off]` | confirm this repo's remote is private, for hosts baton can't check (GitLab, Bitbucket) |
 | `baton init --webhook URL` | tell Slack, Discord or any webhook about handoffs |
-| `baton guide [--all]` (or `/baton:help`) | the few commands you'll use most, with your names filled in (`--all`: every command) |
-| `baton update` | pull the latest baton |
+| `baton guide [--all]` (or `/baton:help`) | the few commands you'll use most, with your names filled in (`--all`: longer guide) |
+| `baton update` | pull the latest baton in a git install |
 | `baton init --threshold 90 --watch context,five_hour --auto push\|snapshot\|off` | tune the auto-handoff |
 | `baton uninstall` | remove baton's hooks, statusline and skills (config, backups and your own skills stay) |
 
@@ -398,7 +399,7 @@ It's safe to re-run, and you can delete the old folder when you're happy.
 | the remote refuses `refs/baton/*` | baton switches to `baton/<you>-session` branches and remembers it |
 | the repo is in iCloud and git is stuck | the conversation is still backed up locally; `baton doctor --fix` moves the work out |
 | a handoff's metadata has been tampered with | unsafe session ids, paths and SHAs are refused before anything is written |
-| you regret a pull | `baton undo`; if you pulled more than once, each `baton undo` reverses one pull, newest first, as long as you haven't committed or switched branches in between |
+| you regret a pull | `baton undo`; if you pulled more than once, each `baton undo` reverses one pull, newest first. If you changed files since, it stops and says how to keep them |
 
 ## Two machines, one person
 
@@ -449,7 +450,7 @@ is public, removing access doesn't stop it from reading: anyone can fetch from a
 - **What you can't undo:** it keeps what it already had, such as your clone, your conversations, baton's backups and the
   handoffs it fetched. Its encryption key has no password, so it also opens any handoff encrypted to it that someone gets
   another way, from another clone for instance.
-- **Tokens saved there work without the repo.** If you ran `baton cloud add` on it, ask that teammate to replace the
+- **Tokens saved there work without the repo.** If you ran `baton cloud add <name> --url <fire-url>` on it, ask that teammate to replace the
   token: it can still start their cloud agent. If you set a `--webhook`, replace that URL too.
 
 ## Post-quantum encryption
@@ -495,7 +496,7 @@ can read the repo can read:**
 A brief your AI writes, or you do, is sent as written, so keep out of it what only your teammate should read. An
 **automatic brief** next to an encrypted conversation repeats nothing from it. Someone who can't open the
 conversation, a cloud agent for instance, then has only your `--note` to go on. (When a push starts a cloud
-agent with a token, `baton cloud add`, that agent still gets the longer automatic brief, sent to it directly and not
+agent with a token, that agent still gets the longer automatic brief, sent to it directly and not
 through the repo. Started later with `baton wake`, it gets the short one, so add `--note` there too.)
 
 baton 0.12.1 and older also left the conversation's title and the start of your last prompt readable, and copied
@@ -570,7 +571,7 @@ that git collects. Code snapshots contain only your changed files.
   Max plans, `rate_limits.five_hour` and `rate_limits.seven_day`. baton fires once per crossing.
   Context re-arms after a compaction; plan limits fire once per reset window. The `PreCompact` hook
   does the same just before Claude Code compacts a conversation on its own, whatever `--threshold` and
-  `--watch` say. Both follow `baton init --auto`: `push` hands off, `snapshot` only keeps a local
+  `--watch` say. Both follow `baton init --auto MODE`: `push` hands off, `snapshot` only keeps a local
   backup, `off` does nothing. An automatic handoff runs in the background, never blocks the statusline,
   skips the push when nothing changed, and every git call has a timeout. If it isn't sent because
   encryption is required and your teammate has no key yet, macOS and Linux show a notification. If it was sent
@@ -578,6 +579,7 @@ that git collects. Code snapshots contain only your changed files.
 
 ## Caveats
 
+- Personal “always allow” approvals and MCP server settings stay on your machine. Project settings such as `.mcp.json` can travel with the code.
 - Redaction is pattern-based (Anthropic, OpenAI, GitHub, AWS, Slack and Stripe keys, JWTs,
   private keys). Treat transcripts as sensitive anyway, and only use private repos.
 - Gitignored files (`node_modules`, `.env`, build output) don't travel.
@@ -592,7 +594,9 @@ that git collects. Code snapshots contain only your changed files.
 python3 tests/test_units.py      # helpers: redaction, path rewriting, iCloud detection
 python3 tests/test_redaction.py  # adversarial corpus: 38 secret kinds that must go, text that must stay
 tests/e2e.sh                     # fake machines, a fake cloud routine, a fake Claude, bare remotes: 290+ checks
-tests/xos.py                     # one machine per CI job: handoffs between Windows, Linux and macOS
+python3 tests/xos.py state init eli leo     # first machine: set up Eli
+python3 tests/xos.py state send leo eli     # second: send to Eli
+python3 tests/xos.py state receive eli leo  # first: pick up (carry state/ between machines)
 claude plugin validate --strict .   # plugin + marketplace manifests
 ```
 

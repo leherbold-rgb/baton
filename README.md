@@ -59,8 +59,8 @@ going?* That's it. The plugin brings the `baton` command with it; no separate in
 Two things that trip people up:
 
 - **`<the other person's name>` is the name baton uses for them**, which their own setup prints
-  ("set up as 'sam'"): their GitHub login if they have `gh`, otherwise the first word of their git
-  `user.name`. Got it wrong? With age installed, and once someone else is known on the repo (they've run
+  ("set up as 'sam'"): by default, their GitHub login via `gh`, the first word of their git
+  `user.name`, or their computer login. Got it wrong? With age installed, and once someone else is known on the repo (they've run
   setup there or handed off), baton won't send your conversation to a name nobody there uses unless you
   confirm it. It tells you who does, and `baton init --partner <name>` fixes the default. Before that it
   can't tell, so check the name.
@@ -101,6 +101,10 @@ then `baton setup --partner <name>`.
 Claude writes a short brief (goal, decisions, what's half done, next steps) and hands over your
 conversation and uncommitted code. Before you send, baton shows exactly what's going.
 In a terminal, run `baton push --note "what's next"` instead: your note stands in for the brief.
+Outside an AI tool, baton looks for a Claude Code conversation by default. For Codex or Gemini CLI,
+add `--agent codex` or `--agent gemini` to both `baton push --preview` and the send command, including
+when sending work back. If baton finds no conversation, `--note` sends just the code and note.
+Preview that with `baton push --preview --note "what's next"`.
 
 This also happens **on its own**, without asking first, when your 5-hour or weekly usage or the
 conversation's context is nearly full, and before Claude Code compacts a conversation. `baton init --auto off`
@@ -144,7 +148,7 @@ brief doesn't mention.
 | Cursor, Copilot, Windsurf, any MCP tool | the code and brief | any of these, with a briefing |
 
 ```
-baton connect          # wire baton into every AI tool on this computer
+baton connect          # connect supported tools found here
 ```
 
 Then ask your tool in plain words: "hand this off to Eli", "pick up Leo's work". No Claude Code on
@@ -162,11 +166,11 @@ handoff as one readable page: the brief, the diff and the whole conversation.
   Never in watch, night or cloud runs.
 - **Let their AI continue.** When you can't continue (you're away, or out of usage), your teammate's
   Claude can pick up where you stopped: on their computer, or in the cloud with their computer off.
-- **Watch it and talk to it from any terminal:** `baton chat <them>`.
-- **Chain people and agents:** `baton push --relay "agent:eli:write the tests" --relay "human:eli:review"`.
+- **Watch and message their local run from any terminal:** `baton chat <them>`.
+- **Chain people and agents:** `baton push --note "what's next" --relay "agent:eli:write the tests" --relay "human:eli:review"`.
 - **Ask why a line is there:** `baton why src/net.py:42` finds the handoff that brought that line (who,
   when, which AI), its brief, and the turn whose edit wrote it, if your key can read that conversation.
-  `baton log` lists past handoffs, one per line. Both read what's on your machine; `--fetch` asks the remote.
+  `baton log` lists past handoffs, one per line. Both fetch if history is empty. Use `--fetch` to refresh or `--no-fetch` to stay offline.
 
 ## Your agent, your usage, your rules
 

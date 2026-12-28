@@ -229,7 +229,7 @@ check "ignored .env not carried" [ ! -e "$R/.env" ]
 
 echo "hung git: conversation still backed up, statusline shows the error"
 mkdir -p "$T/fakebin"; REALGIT="$(command -v git)"
-printf '#!/bin/bash\n[ "$1" = add ] && sleep 5\nexec "%s" "$@"\n' "$REALGIT" > "$T/fakebin/git"; chmod +x "$T/fakebin/git"
+printf '#!/bin/bash\ncase " $* " in *" add "*) sleep 5;; esac\nexec "%s" "$@"\n' "$REALGIT" > "$T/fakebin/git"; chmod +x "$T/fakebin/git"
 nb="$(ls -td "$LEO/.baton/backups/"*/[0-9]* | head -1)"; sleep 1
 if (cd "$LR" && PATH="$T/fakebin:$PATH" BATON_GIT_TIMEOUT=1 asleo "$BATON" push >/dev/null 2>"$T/err"); then fail "hung git should fail"; fi
 check "error points at doctor --fix" grep -q "doctor --fix" "$T/err"
@@ -983,7 +983,7 @@ check "both of leo's machines are in his published keys" bash -c "git --git-dir=
 out="$(cd "$B" && aseli "$BATON" push --session "$S5" --to leo --preview --force 2>&1)" || true
 check "eli doesn't see leo's key as CHANGED when leo adds a machine" bash -c '! grep -q CHANGED <<<"$1" && grep -q "only eli and leo can read" <<<"$1" && grep -q "leo has a new machine" <<<"$1"' _ "$out"
 out="$(cd "$A" && asleo "$BATON" push --session "$S13" --to eli --force 2>&1)" || { echo "$out"; fail "push with an untrusted own machine failed"; }
-check "leo's laptop says how to let his desktop read his handoffs" grep -q "your other machine .* baton keys trust leo" <<<"$out"
+check "leo's laptop says how to let his desktop read his handoffs" grep -q "your other machine .*baton keys trust leo.*resend" <<<"$out"
 out="$(cd "$A" && asleo "$BATON" keys trust leo 2>&1)" && fail "approved a machine without its key being checked" || true
 check "approving your own machine asks for the end of its key" grep -q "baton keys trust leo ............ " <<<"$out"
 ending="$(asdesk "$BATON" keys | sed -n 's/^your key: *//p' | tail -c 13)"

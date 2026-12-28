@@ -57,7 +57,7 @@ gzip, tarfile, tempfile = _Lazy("gzip"), _Lazy("tarfile"), _Lazy("tempfile")
 queue, threading, difflib = _Lazy("queue"), _Lazy("threading"), _Lazy("difflib")
 urllib = _LazyPackage("urllib")
 
-VERSION = "0.13.0"
+VERSION = "0.13.1"
 REPO_SLUG = "leherbold-rgb/baton"
 INSTALL_URL = "https://raw.githubusercontent.com/%s/main/install.sh" % REPO_SLUG
 HOME = Path.home()
@@ -120,6 +120,7 @@ DEFAULTS = {
                           ".gnupg/*", "*.kdbx"],
     "keep_backups": 10,          # local snapshots kept per repo
     "max_backup_mb": 200,        # hard cap for all local snapshots together
+    "previous_statusline": None,
     "chain_statusline": None,  # your previous statusline command, rendered before baton's segment
     "allow_public": False,
     "allow_unverified": False,     # push to github.com even when its privacy can't be confirmed
@@ -146,6 +147,7 @@ DEFAULTS = {
                          "Bash(kubectl apply:*)", "Bash(terraform apply:*)"],   # enforced in night runs
     "lend_unknown_charge": 5,      # % charged per capped window when a run reports no usage (conservative)
     "lend_paused": False,          # baton lend --pause: no teammate runs at all (local or cloud) until --resume
+    "lend_pause_pending": [],
     "lend_paused_at": 0,           # when you last paused or resumed here: the newest one counts across your machines
     "continue_policy": {           # what an unattended agent running on YOUR usage may do (night shift + cloud)
         "continue": ["run the tests and fix what fails", "fix lint and type errors",
@@ -215,7 +217,7 @@ def key_machine():
     return hashlib.sha1(("%s|%s" % (nodename(), BATON_HOME)).encode("utf-8", "replace")).hexdigest()[:10]
 
 # Secrets whose *value* sits after a recognisable prefix: keep the prefix, scrub the value.
-_ENV_VALUE_SKIP = re.compile(r"^(?:process\.env|os\.environ|os\.getenv|import\.meta|env\(|getenv|\$|<|\{|%|None|null|true|false|undefined|string|str|your[_-])", re.I)
+_ENV_VALUE_SKIP = re.compile(r"^(?:process\.env|os\.environ|os\.getenv|import\.meta|env\(|getenv|\$|<|\{|%|(?:None|null|true|false|undefined|string|str)\b|your[_-])", re.I)
 
 
 # In quotes only a whole type name is one: "string1234567890" is a value.
@@ -242,6 +244,10 @@ def _secret_value(value, quoted):
 
 
 def _keep_prefix(m):
+    if m.lastgroup == "url_end" and not m.group(2).startswith(("$", "{")):
+        if re.fullmatch(r"%(?:\([A-Za-z_]\w*\)s|[A-Za-z_]\w*%)", m.group(2)):
+            return m.group(0)
+        return m.group(1) + REDACTED + "@"
     if not _secret_value(m.group(2), m.group(1)[-1:] in ("'", '"')):
         return m.group(0)
     return m.group(1) + REDACTED + (m.group(3) if m.lastindex and m.lastindex >= 3 else "")
@@ -252,7 +258,11 @@ def _keep_name(m):
     value, name, quoted_name = m.group(2), _NAME.search(m.group(1)), _QUOTED_NAME.search(m.group(1))
     if name and _token_setting(name.group(1), value):
         return m.group(0)
+    if m.group(1).rstrip().endswith(":") and re.fullmatch(r"(?:typing\.)?Optional\[(?:str|SecretStr)\]", value):
+        return m.group(0)
     if quoted_name:
+        if re.fullmatch(r"\[*(?:true|false|null)[}\]]*", value):
+            return m.group(0)
         number, q = _JSON_NUMBER.match(value), quoted_name.group(1)
         if number:                  # keep the brackets and add quotes, or the row is no longer valid JSON
             return m.group(1) + number.group(1) + q + REDACTED + q + number.group(2)
@@ -341,7 +351,7 @@ def _redact_quoted(pat, shortest, text):
 NAMED_SECRET = re.compile(r"(?i)\b(" + _SECRET_NAME.replace("{0,200}", "*") + r"(?:\\*[\"'])?\s*[=:]\s*(?:\\*[\"'])?)([^\s\"'\\,;)]{8,})")
 PREFIXED_SECRETS = [
     # scheme://user:PASSWORD@host  (user may be empty, as in redis://:pass@host)
-    re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{1,20}://[^/\s:@\"'<>]*:)([^@\s/\"'<>]{3,})(@)"),
+    re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{1,20}://[^/\s:@\"'<>]*:)([^@\s/\"'<>]{3,})(?P<url_end>@)"),
     # Azure connection strings
     re.compile(r"(?i)((?:AccountKey|SharedAccessKey)=)([A-Za-z0-9+/=]{20,})"),
     # passwords on command lines: any distance from the command, then right after a new line in a conversation
@@ -481,9 +491,13 @@ def _run_git(args, cwd, env, input, timeout, text):
     if isinstance(input, str):
         input = input.encode("utf-8")
     try:
-        p = subprocess.run(["git", *args], cwd=None if cwd is None else str(cwd), env=env, input=input,
+        p = subprocess.run(["git", "-c", "core.hooksPath=" + os.devnull, *args],
+                           cwd=None if cwd is None else str(cwd), env=env, input=input,
                            capture_output=True, timeout=timeout or GIT_TIMEOUT)
     except subprocess.TimeoutExpired:
+        operation = args[1] if args[0].startswith("--git-dir=") else args[0]
+        if operation in ("fetch", "push", "ls-remote", "clone"):
+            raise GitStuck("git %s timed out after %s seconds contacting the remote." % (operation, timeout or GIT_TIMEOUT))
         raise GitStuck(stuck_hint(cwd))
     if text:
         p.stdout, p.stderr = _untext(p.stdout), _untext(p.stderr)
@@ -869,7 +883,11 @@ def tty():
 def confirm(question, default=True):
     if not tty():
         return default
-    ans = input("%s [%s] " % (question, "Y/n" if default else "y/N")).strip().lower()
+    try:
+        ans = input("%s [%s] " % (question, "Y/n" if default else "y/N")).strip().lower()
+    except KeyboardInterrupt:
+        say("\nCancelled, nothing was sent.", err=True)
+        raise SystemExit(130)
     return default if not ans else ans.startswith("y")
 
 
@@ -885,6 +903,8 @@ def load_config():
             die("%s isn't valid JSON (%s). Fix it, or delete it and run `baton setup`." % (f, e))
         if not isinstance(saved, dict):
             die("%s should contain a JSON object." % f)
+        if type(saved.get("keep_backups", 0)) not in (int, type(None)):     # null: no count limit
+            die("%s: keep_backups should be a whole number." % f)
         if saved.get("keep_backups") == 30:      # v0.1/v0.2.0 wrote the old default explicitly
             saved.pop("keep_backups")
         if saved.get("exclude_untracked") == [".env", ".env.*", "*.pem", "*.key", "*.p12", "id_rsa*", "*.keystore", "*.jks"]:
@@ -919,7 +939,7 @@ def detect_name():
         except subprocess.TimeoutExpired:
             pass
     try:
-        p = subprocess.run(["git", "config", "--global", "user.name"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
+        p = subprocess.run(["git", "config", "user.name"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
         if p.stdout.strip():
             return slug(p.stdout.split()[0])
     except subprocess.TimeoutExpired:
@@ -1094,7 +1114,7 @@ def projects_dir():
 def transcript_info(path, scrub=str):
     """cwd, title and message counts from a transcript without loading it all."""
     info = {"cwd": None, "title": None, "user": 0, "assistant": 0, "last_prompt": None}
-    with open(path, encoding="utf-8", errors="replace") as f:
+    with open(path, encoding="utf-8-sig", errors="replace") as f:
         for line in f:
             if not line.startswith("{"):
                 continue
@@ -1122,7 +1142,7 @@ def transcript_info(path, scrub=str):
 
 def first_cwd(path, limit=400):
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8-sig", errors="replace") as f:
             for i, line in enumerate(f):
                 if i > limit:
                     break
@@ -1158,6 +1178,10 @@ def find_transcript(root, session_id=None, transcript=None):
         return Path(transcript)
     if session_id:
         hits = sorted(projects_dir().glob("*/%s.jsonl" % session_id), key=lambda p: p.stat().st_mtime, reverse=True)
+        if len(hits) > 1:
+            hits = [p for p in sessions_under(root) if p in hits]
+            if len(hits) != 1:
+                die("multiple Claude Code transcripts for session %s. Pass --transcript <path>." % session_id)
         if hits:
             return hits[0]
         die("no transcript found for session %s under %s" % (session_id, projects_dir()))
@@ -1194,9 +1218,11 @@ def install_transcript(raw, extras, dest_cwd, rewrite, sid, backup_key, notes=No
         die("couldn't create Claude's folder for %s: %s" % (dest_cwd, e))
     target = ddir / ("%s.jsonl" % sid)
     new = rewrite(raw)
-    if target.exists():
-        old = target.read_text(encoding="utf-8", errors="replace")
-        if old == new:
+    extra_turns = 0
+    if os.path.lexists(target):
+        regular = not target.is_symlink() and target.is_file()
+        old = target.read_text(encoding="utf-8", errors="replace") if regular else ""
+        if regular and old == new:
             return target
         extra_turns = len(row_ids(old) - row_ids(new))
         if extra_turns and keep_newer:
@@ -1205,30 +1231,42 @@ def install_transcript(raw, extras, dest_cwd, rewrite, sid, backup_key, notes=No
                              % (short(sid), extra_turns))
             return target
         bk = BATON_HOME / "backups" / backup_key / "replaced"
-        bk.mkdir(parents=True, exist_ok=True)
         saved = bk / ("%s-%s.jsonl" % (snap_stamp(), sid))
-        shutil.copy2(str(target), str(saved))
+        copy_path(target, saved)
+        if not regular:
+            remove_path(target)
         if extra_turns and notes is not None:
             notes.append("your copy of this conversation had %d turn(s) that aren't in theirs; it's saved at %s"
                          % (extra_turns, saved))
     write_lf(target, new)
-    base = (ddir / sid).resolve()
+    base = ddir / sid
+    backup = BATON_HOME / "backups" / backup_key / ("conversation-files-%s" % snap_stamp())
     for rel, data in (extras or {}).items():
-        out = (base / rel).resolve()
-        if not within(out, base):
+        rel = Path(rel)
+        if not rel.parts or rel.anchor or ".." in rel.parts:
             continue
+        out = base / rel
+        hit = blocker(ddir, out.relative_to(ddir))
+        if hit:
+            copy_path(hit, backup / hit.relative_to(ddir))
+            remove_path(hit)
         out.parent.mkdir(parents=True, exist_ok=True)
         try:
             data = rewrite(data.decode("utf-8")).encode("utf-8")
         except UnicodeDecodeError:
             pass
         out.write_bytes(data)
+    if notes is not None and backup.exists():
+        if extra_turns:
+            notes[-1] += ", with conversation files saved in %s" % backup
+        else:
+            notes.append("your previous conversation files are saved in %s" % backup)
     return target
 
 
 # --------------------------------------------------------------------------- code snapshot
 
-def snapshot_code(root, cfg):
+def snapshot_code(root, cfg, warn=True):
     """Commit HEAD + every uncommitted/untracked change into a dangling commit.
 
     Uses a throwaway copy of the index, so your working tree, your real index and your
@@ -1237,11 +1275,15 @@ def snapshot_code(root, cfg):
     if not git_ok("rev-parse", "--verify", "-q", "HEAD", cwd=root):
         die("%s has no commits yet - make an initial commit first." % root)
     head = git("rev-parse", "HEAD", cwd=root)
-    p = _run_git(["symbolic-ref", "--short", "-q", "HEAD"], root, None, None, None, True)
-    branch = p.stdout.strip() or None
+    branch = current_branch(root)
     real_index = Path(root, git("rev-parse", "--git-path", "index", cwd=root))
     if real_index.exists() and is_dataless(real_index):
         return snapshot_without_index(root, cfg, head, branch)
+    modules = [row.split(" ", 8) for row in git_paths(root, "status", "--porcelain=v2", "-z",
+                                                      "--no-renames", "--ignore-submodules=none", "-uno")
+               if row.startswith("1 ") and row[5] == "S"]
+    if warn and modules:
+        say("Warning: changes to submodules won't be carried: " + ", ".join(m[8] for m in modules), err=True)
     with tempfile.TemporaryDirectory() as td:
         idx = Path(td) / "index"
         if real_index.exists():
@@ -1250,12 +1292,19 @@ def snapshot_code(root, cfg):
         if not real_index.exists():
             git("read-tree", "HEAD", cwd=root, env=env)
         git("add", "-A", cwd=root, env=env)
-        added = [x for x in git("diff", "--cached", "--name-only", "-z", "--diff-filter=A", "HEAD",
-                                cwd=root, env=env).split("\0") if x]
-        skipped = [x for x in added
-                   if is_secret_path(x, cfg)]
-        if skipped:
-            git("--literal-pathspecs", "rm", "--cached", "-q", "--", *skipped, cwd=root, env=env)
+        moved = [m[8] for m in modules if m[3] == m[4] == m[5] == "160000"]
+        if moved:
+            git("--literal-pathspecs", "reset", "-q", "HEAD", "--", *moved, cwd=root, env=env)
+        added = git("diff", "--cached", "--no-renames", "--raw", "-z", "--diff-filter=A", "HEAD",
+                    cwd=root, env=env).split("\0")
+        skipped = [x for x in added[1::2] if is_secret_path(x, cfg)]
+        nested = [x for meta, x in zip(added[::2], added[1::2]) if meta.split()[1] == "160000"
+                  and not git_ok("--literal-pathspecs", "ls-files", "--error-unmatch", "--", x, cwd=root)]
+        if nested and warn:
+            say("Warning: nested repositories won't be carried: " + ", ".join(nested), err=True)
+        if skipped or nested:
+            git("update-index", "--force-remove", "-z", "--stdin", cwd=root, env=env,
+                input="\0".join(skipped + nested))
         tree = git("write-tree", cwd=root, env=env)
     wip, changed = head, []
     if tree != git("rev-parse", "HEAD^{tree}", cwd=root):
@@ -1293,7 +1342,7 @@ def snapshot_without_index(root, cfg, head, branch):
             continue
         with it:
             for e in it:
-                rel = os.path.relpath(e.path, str(rootp))
+                rel = os.path.relpath(e.path, str(rootp)).replace(os.sep, "/")
                 if e.name == ".git" or rel in gitlinks:
                     continue                    # git dirs at any depth, and submodules, are never walked
                 try:
@@ -1452,7 +1501,8 @@ def check_visibility(root, cfg):
     """Refuse to put transcripts anywhere we can't confirm is private."""
     url = remote_url(root, cfg["remote"])
     if not url:
-        die("no git remote '%s' in %s (set one, or `baton init --remote <name>`)." % (cfg["remote"], root))
+        die("no git remote '%s' in %s. Add one with `git remote add %s <private-repo-url>`."
+            % (cfg["remote"], root, shell_quote(cfg["remote"])))
     p = _run_git(["remote", "get-url", "--push", cfg["remote"]], root, None, None, None, True)
     push_url = p.stdout.strip() or url
     host = real_host(remote_host(push_url))
@@ -1464,13 +1514,14 @@ def check_visibility(root, cfg):
         die("baton can't check whether %s repos are private, so it won't push session transcripts to %s.\n"
             "  If this repo is private, confirm it once (only this remote is trusted):\n"
             "    cd %s && baton init --private" % (host, scrub_url(push_url), shell_quote(str(root))))
-    if "github.com" not in push_url:            # an SSH alias for github.com: ask GitHub about the real repo
+    if push_url != url or "github.com" not in push_url:     # ask about where it goes: a push URL or SSH alias
         m = re.search(r"[:/]([^/:]+/[^/]+?)(?:\.git)?/?$", push_url)
-        url = "https://github.com/%s" % m.group(1) if m else url
+        url = "https://github.com/%s" % m.group(1) if m else push_url
     vis, _ = gh_repo(root, cfg, url)
     if vis == "PUBLIC":
-        die("%s is a PUBLIC repo; baton won't push session transcripts there.\n"
-            "  Set \"allow_public\": true in %s if you really mean it." % (scrub_url(url), BATON_HOME / "config.json"))
+        die("%s is public, so baton won't send your conversation there.\n"
+            "  Hand off from a private repo. Set \"allow_public\": true in %s only if you really mean it."
+            % (scrub_url(url), BATON_HOME / "config.json"))
     if not vis:
         if cfg.get("allow_unverified") or os.environ.get("CLAUDE_CODE_REMOTE") == "true":
             # Cloud sessions usually have no `gh`; they can only reach repos their owner connected.
@@ -1508,18 +1559,23 @@ def my_age_key():
     f = age_key_file()
     if not shutil.which("age-keygen"):
         return None
+    opts = dict(capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
     if not f.exists():
-        BATON_HOME.mkdir(parents=True, exist_ok=True)
-        # Post-quantum (ML-KEM-768 + X25519 hybrid) where age supports it (1.3+), classic X25519 on older age.
-        p = subprocess.run(["age-keygen", "-pq", "-o", str(f)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
-        if p.returncode != 0:
-            if f.exists():
-                f.unlink()
-            p = subprocess.run(["age-keygen", "-o", str(f)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
-            if p.returncode != 0:
-                return None
+        with Lock("age-key", wait=60):
+            if not f.exists():
+                tmp = f.with_name("age-key-%s.tmp" % uuid.uuid4().hex)
+                try:
+                    p = subprocess.run(["age-keygen", "-pq", "-o", str(tmp)], **opts)
+                    if p.returncode:
+                        tmp.unlink(missing_ok=True)
+                        p = subprocess.run(["age-keygen", "-o", str(tmp)], **opts)
+                        if p.returncode:
+                            return None
+                    os.replace(str(tmp), str(f))
+                finally:
+                    tmp.unlink(missing_ok=True)
     os.chmod(str(f), 0o600)
-    p = subprocess.run(["age-keygen", "-y", str(f)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
+    p = subprocess.run(["age-keygen", "-y", str(f)], **opts)
     pub = p.stdout.strip()
     return pub if AGE_PUB_RX.match(pub) else None
 
@@ -1547,19 +1603,32 @@ def known_keys_file():
 
 def load_known_keys():
     """Pinned keys, {person: {machine: key}}. Older baton stored one key per person; that becomes machine "legacy"."""
+    f = known_keys_file()
     try:
-        known = json.loads(known_keys_file().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        known = json.loads(f.read_text(encoding="utf-8"))
+        if not isinstance(known, dict):
+            raise ValueError
+        for who, entry in known.items():
+            if isinstance(entry, str):
+                known[who] = {"legacy": entry}
+            elif not isinstance(entry, dict) or not all(isinstance(k, str) for k in entry.values()):
+                raise ValueError
+        return known
+    except FileNotFoundError:
         return {}
-    if not isinstance(known, dict):
-        return {}
-    return {who: ({"legacy": v} if isinstance(v, str) else {str(m): k for m, k in v.items() if isinstance(k, str)})
-            for who, v in known.items() if isinstance(v, (str, dict))}
+    except (OSError, ValueError, RecursionError):
+        die("your list of trusted keys (%s) can't be read, so baton can't tell whether a key changed. "
+            "Move that file somewhere else, then run `baton keys trust <name>` for each teammate "
+            "(and for your own name, if you approved another computer of yours) and check the key with them" % f)
 
 
 def save_known_keys(known):
-    known_keys_file().parent.mkdir(parents=True, exist_ok=True)
-    known_keys_file().write_text(json.dumps(known, indent=2), encoding="utf-8")
+    f = known_keys_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=str(f.parent)) as d:
+        tmp = Path(d) / f.name
+        tmp.write_text(json.dumps(known, indent=2), encoding="utf-8")
+        tmp.replace(f)
 
 
 def published_keys(store, metas, who):
@@ -1729,6 +1798,12 @@ def say_who(me, others):
             "For a teammate: `baton push --to <name>`" % (WHO_IS_IT_FOR, others, me))
 
 
+def recipient_hint(who, others):
+    who = who.lstrip("@").lower()
+    matches = difflib.get_close_matches(who, others, n=1) if who not in others else []
+    return (" Did you mean %s?" % matches[0], matches[0]) if matches else ("", others[0])
+
+
 def unknown_recipient_ok(enc_info, to, args):
     """A handoff named for someone nobody on this repo is called, while others are: almost always a wrong
     --partner, and sending would put the conversation in the repo unencrypted for nobody to pick up. Only
@@ -1758,11 +1833,19 @@ def plan_encryption(root, cfg, to, private=False):
     """plan_or_reason, except that nothing on the way there sends a handoff for just you, or for nobody by name,
     unencrypted once you've approved another machine of yours; nor a conversation that came to you encrypted
     (private), whoever it's for. Turning encryption off yourself still does."""
-    keys, info, classic = plan_or_reason(root, cfg, to, private)
     me = base_name(cfg["name"])
+    known = {}
+    if cfg.get("encrypt") != "off":
+        try:
+            known = load_known_keys()
+        except BatonError as e:
+            return None, "%s, because %s" % (NOT_IN_THE_OPEN, e), []
+    keys, info, classic = plan_or_reason(root, cfg, to, private)
+    if not keys and to and base_name(to) != me and known.get(base_name(to)) and not shutil.which("age"):
+        return None, "%s, because %s" % (NOT_IN_THE_OPEN, info), []
     if (not keys and cfg.get("encrypt", "auto") != "off"
             and not any(x in info for x in ("CHANGED", "NEW machine", WHO_IS_IT_FOR))
-            and (private or ((not to or base_name(to) == me) and load_known_keys().get(me)))):
+            and (private or ((not to or base_name(to) == me) and known.get(me)))):
         info = "%s, because %s, and %s" % (NOT_IN_THE_OPEN, "this conversation came to you encrypted" if private else
                                            "you've approved another machine of yours", info)
     return keys, info, classic
@@ -1775,9 +1858,19 @@ def plan_or_reason(root, cfg, to, private=False):
     post-quantum) key. Or (None, why not, []). With encrypt "pq-only", classic keys are left out entirely.
     """
     mode = cfg.get("encrypt", "auto")
-    if mode == "off":
-        return None, "encryption is turned off (baton init --encrypt auto)", []
-    if not shutil.which("age"):
+    if mode == "off" or not shutil.which("age"):
+        if to:
+            who, me = base_name(to.lstrip("@").lower()), base_name(cfg["name"])
+            try:
+                store, metas = fetch_sessions(root, cfg)
+                others = others_on_repo(store, metas, [me])
+            except BatonError:
+                others = []
+            if others and who != me and who not in others:
+                hint, _ = recipient_hint(who, others)
+                say("baton ▸ Nobody called %s uses baton on this repo yet.%s" % (to, hint), err=True)
+        if mode == "off":
+            return None, "encryption is turned off (baton init --encrypt auto)", []
         return None, "age isn't installed (%s)" % AGE_INSTALL, []
     mine = my_age_key()
     if not mine:
@@ -1822,7 +1915,7 @@ def plan_or_reason(root, cfg, to, private=False):
                 return None, say_who(me, "%s is new here" % ", ".join(new_here[:5])), []
     if own_new and (own or not just_you):
         say("baton ▸ your other machine (%s) published a key. To let it read your handoffs, run here: "
-            "baton keys trust %s" % (", ".join(own_new), me), err=True)
+            "`baton keys trust %s`, then resend the handoff." % (", ".join(own_new), me), err=True)
     if to:
         targets, unvouched = [base_name(to)], []
     else:       # who has handed off here, and people you know. A key that's only published: see below
@@ -1834,6 +1927,15 @@ def plan_or_reason(root, cfg, to, private=False):
         if who == me:
             continue
         got, new, err = teammate_keys(store, metas, who)
+        if got and not new and metas.get(who):
+            last = metas[who][1]
+            pub, sent = last.get("age"), last.get("created_ts")
+            if isinstance(pub, str) and AGE_PUB_RX.match(pub) and pub not in got:
+                published = (read_policy(store, who) or {}).get("ts")
+                if finite(sent) and finite(published) and sent > published:
+                    say("baton ▸ %s's last handoff used a different key. That computer may not be able to read this. "
+                        "Ask %s to run `baton setup` there, then verify the key and run `baton keys trust %s` here."
+                        % (who, who, who), err=True)
         if not got and err and ("CHANGED" in err or "NEW machine" in err):
             blocked = blocked or err
         if got and pq_only and not any(is_pq_key(k) for k in got):
@@ -1850,8 +1952,8 @@ def plan_or_reason(root, cfg, to, private=False):
             if any(not is_pq_key(k) for k in got):
                 classic.append(who)
             if new:
-                say("baton ▸ %s has a new machine (%s) that won't be able to read this until you run: "
-                    "baton keys trust %s" % (who, ", ".join(new), who), err=True)
+                say("baton ▸ %s has a new machine (%s) that can't read this yet. Before trusting it, check with %s first. "
+                    "Then run `baton keys trust %s` and resend the handoff." % (who, ", ".join(new), who, who), err=True)
         elif to:
             why = err
             if err and "hasn't published" in err and who not in metas:
@@ -1860,9 +1962,10 @@ def plan_or_reason(root, cfg, to, private=False):
                 except BatonError:
                     others = sorted(set(base_name(w) for w in metas) - {me, who})
                 if others:
-                    why += (". " + UNKNOWN_RECIPIENT + " %s uses baton on this repo yet, but %s does: if that's who you "
+                    hint, name = recipient_hint(who, others)
+                    why += (". " + UNKNOWN_RECIPIENT + " %s uses baton on this repo yet, but %s does.%s If that's who you "
                             "meant, send with `--to %s` (and `baton init --partner %s` to make it the default)"
-                            % (who, ", ".join(others[:5]), others[0], others[0]))
+                            % (who, ", ".join(others[:5]), hint, name, name))
     if unvouched and not blocked:
         # Anyone who can push can publish a key under any name. So one you haven't confirmed only ever takes the place
         # of sending in the open, never locks out someone who has handed off here, is always named on screen, and
@@ -1895,7 +1998,7 @@ def plan_or_reason(root, cfg, to, private=False):
                           "baton keys trust %s" % (", ".join(own_new), me)), []
         return None, ("no other key is on this repo yet. Run `baton setup` in it on your other computer, or have your "
                       "teammate do it. It needs the latest baton: `baton update` there first"), []
-    if why or (len(names) < 2 and not just_you):
+    if blocked or why or (len(names) < 2 and not just_you):
         if approved and not to and not blocked:
             return None, say_who(me, "%s can't open an encrypted handoff yet" % ", ".join(others[:5])), []
         return None, why or blocked or "no teammate has published an encryption key yet", []
@@ -1989,6 +2092,8 @@ def cmd_keys(args):
             die("%s hasn't published a key%s." % (who, there))
         if who == base_name(cfg["name"]):
             return trust_own_machine(who, pubs, known, ending)
+        if ending is not None:
+            die("a key ending is only for approving another computer of your own. Check with %s before running `baton keys trust %s`" % (who, who))
         known[who] = {m: pub for m, (pub, _) in pubs.items()}
         save_known_keys(known)
         for m, (pub, label) in sorted(pubs.items()):
@@ -2023,7 +2128,7 @@ def keys_upgrade(cfg):
             say("baton ▸ your key is already post-quantum (ML-KEM-768 + X25519). Nothing to do.")
         return 0
     BATON_HOME.mkdir(parents=True, exist_ok=True)
-    new = BATON_HOME / "age-key.new.txt"
+    new = BATON_HOME / ("age-key.new-%d.txt" % os.getpid())
     if new.exists():
         new.unlink()
     p = subprocess.run(["age-keygen", "-pq", "-o", str(new)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
@@ -2034,11 +2139,16 @@ def keys_upgrade(cfg):
         die("your age (%s) can't make post-quantum keys. Update it to 1.3 or newer (brew upgrade age), "
             "then run baton keys upgrade again." % (v or "unknown version"))
     os.chmod(str(new), 0o600)
-    if age_key_file().exists():
-        retired = BATON_HOME / ("age-key-retired-%s.txt" % time.strftime("%Y%m%d-%H%M%S"))
-        os.replace(str(age_key_file()), str(retired))
-        os.chmod(str(retired), 0o600)
-    os.replace(str(new), str(age_key_file()))
+    with Lock("age-key", wait=60):
+        if age_key_file().exists():
+            stamp, n = time.strftime("%Y%m%d-%H%M%S"), 1
+            retired = BATON_HOME / ("age-key-retired-%s.txt" % stamp)
+            while retired.exists():         # another upgrade in the same second: never replace a key you may still need
+                n += 1
+                retired = BATON_HOME / ("age-key-retired-%s-%d.txt" % (stamp, n))
+            os.replace(str(age_key_file()), str(retired))
+            os.chmod(str(retired), 0o600)
+        os.replace(str(new), str(age_key_file()))
     pub = my_age_key()
     say("baton ▸ new post-quantum key (ML-KEM-768 + X25519): %s…%s" % (pub[:14], pub[-6:]))
     if old:
@@ -2058,10 +2168,15 @@ def keys_upgrade(cfg):
     return 0
 
 
-def bundle_session(transcript, cfg, stats=None):
+def bundle_session(transcript, cfg, stats=None, agent="claude"):
     """Transcript + side files (subagents, big tool results), redacted. Needs no git."""
     redactions = 0
+    if transcript.stat().st_size >= 10 * 1024 * 1024:
+        say("  Preparing a large conversation...", err=True)
     raw = read_session_raw(transcript)      # drops a half-written last line: the tool may be mid-write
+    if transcript.suffix == ".jsonl" and next(_jsonl_rows(raw), None) is None:
+        # A warning only: the code and brief still have to get there, on an automatic handoff above all.
+        say("  ! no readable conversation in %s. To send another one: baton push --agent %s --session <id>" % (transcript, agent), err=True)
     if cfg["redact"]:
         raw, redactions = redact(raw, cfg, jsonl=True, stats=stats)
     extras = {}
@@ -2072,13 +2187,14 @@ def bundle_session(transcript, cfg, stats=None):
                 continue
             data = f.read_bytes()
             if cfg["redact"]:
-                try:            # every text file, whatever its extension
-                    t, n = redact(data.decode("utf-8"), cfg, jsonl=f.suffix == ".jsonl", stats=stats)
+                errors = "strict" if b"\0" in data else "surrogateescape"
+                try:
+                    t, n = redact(data.decode("utf-8", errors), cfg, jsonl=f.suffix == ".jsonl", stats=stats)
                     redactions += n
-                    data = t.encode("utf-8")
+                    data = t.encode("utf-8", errors)
                 except UnicodeDecodeError:
                     pass
-            extras[str(f.relative_to(extra))] = data
+            extras[f.relative_to(extra).as_posix()] = data
     return raw, extras, redactions
 
 
@@ -2185,7 +2301,8 @@ def setup_hints(root, old_head, new_commit, meta):
 
 
 def project_key(path):
-    return "%s-%s" % (Path(path).name, hashlib.sha1(str(path).encode()).hexdigest()[:6])
+    name = Path(path).name.encode()[:230].decode("utf-8", "ignore")
+    return "%s-%s" % (name, hashlib.sha1(str(path).encode()).hexdigest()[:6])
 
 
 def save_local(key, stamp, files, keep):
@@ -2293,7 +2410,8 @@ def store_remote(store, root, cfg):
     p = _run_git(["remote", "get-url", "--push", cfg["remote"]], root, None, None, None, True)
     push_url = p.stdout.strip() if p.returncode == 0 else fetch_url
     if not fetch_url:
-        die("no git remote '%s' in %s." % (cfg["remote"], root))
+        die("no git remote '%s' in %s. Add one with `git remote add %s <private-repo-url>`."
+            % (cfg["remote"], root, shell_quote(cfg["remote"])))
     cur = _run_git(["--git-dir=%s" % store, "config", "--get", "remote.origin.url"], None, None, None, None, True)
     if cur.returncode != 0:
         sgit(store, "config", "remote.origin.url", fetch_url)
@@ -2334,7 +2452,7 @@ def write_bundle_commit(store, root, blobs, message, parent=None):
         shas = sgit(store, "hash-object", "-w", "--stdin-paths", input="\n".join(paths) + "\n").split()
     tree = mktree_nested(store, dict(zip(names, shas)))
     args = ["commit-tree", tree, "-m", message] + (["-p", parent] if parent else [])
-    return sgit(store, *args, env=git_env(root))
+    return sgit(store, *args, env=git_env(store))
 
 
 def chain_file(store):
@@ -2418,9 +2536,10 @@ def push_handoff(store, root, cfg, wip, bundle, also_branch=False):
             try:                                # all refs or none: code and conversation never get out of step
                 sgit(store, "push", "-q", "--no-verify", "--atomic", url, *refs, timeout=NET_TIMEOUT, env=net_env(root))
             except BatonError as e:
-                if not re.search(r"atomic", str(e), re.I):
+                if "--atomic" not in str(e).split("failed:\n", 1)[-1]:
                     raise
-                sgit(store, "push", "-q", "--no-verify", url, *refs, timeout=NET_TIMEOUT, env=net_env(root))
+                for ref in refs:                # one at a time, code first: if that's refused, nothing else goes out
+                    sgit(store, "push", "-q", "--no-verify", url, ref, timeout=NET_TIMEOUT, env=net_env(root))
             if attempt != mode:
                 cfg["session_ref_mode"] = attempt
                 save_config(cfg)
@@ -2431,7 +2550,8 @@ def push_handoff(store, root, cfg, wip, bundle, also_branch=False):
             stderr = str(e).split("failed:\n", 1)[-1]
             refused = (re.search(r"remote rejected|deny|declined|refus|not allowed|invalid ref|funny refname", stderr, re.I)
                        and not re.search(r"unpacker error|bad object|unable to|could not read|corrupt", stderr, re.I))
-            if attempt == "branch" or not refused:
+            code_rejected = " -> %sbaton/%s (hook declined)" % (prefix, cfg["name"]) in stderr
+            if attempt == "branch" or not refused or code_rejected:
                 raise
             say("baton: remote refused refs/baton/*; using branch %sbaton/%s-session instead." % (prefix, cfg["name"]), err=True)
 
@@ -2474,7 +2594,12 @@ class Lock:
         while True:
             try:
                 self.fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                os.write(self.fd, str(os.getpid()).encode())
+                try:
+                    os.write(self.fd, str(os.getpid()).encode())
+                except BaseException:
+                    os.close(self.fd)
+                    self.path.unlink()
+                    raise
                 return self
             except FileExistsError:
                 try:
@@ -2676,7 +2801,8 @@ def cmd_push(args, push=True):
         if cfg["redact"]:       # the steps also travel in meta.json
             relay = [dict(x, task=redact(x.get("task") or "", cfg)[0]) for x in relay]
         nxt = next((x for x in relay if x.get("status") == "active"), None)
-        if nxt and nxt["kind"] == "agent" and not CONTINUE_FLAG:
+        del CONTINUE_FLAG[:]
+        if nxt and nxt["kind"] == "agent":
             CONTINUE_FLAG.append(True)
         brief = relay_step_note(relay) + ("\n" + brief if brief else "")
     if brief and cfg["redact"]:     # last, so it covers everything put in above, wherever it came from
@@ -2687,7 +2813,7 @@ def cmd_push(args, push=True):
     with Lock(sid):
         # 1. Conversation backup first: needs no git, so it survives a broken/iCloud repo.
         red_stats = {}
-        raw, extras, redactions = bundle_session(transcript, cfg, red_stats) if transcript else ("", {}, 0)
+        raw, extras, redactions = bundle_session(transcript, cfg, red_stats, agent) if transcript else ("", {}, 0)
         nbytes = len(raw)
         files = local_files(raw, extras, brief)
         stamp = "%s-%s-%s" % (snap_stamp(), slug(reason), short(sid))
@@ -2917,9 +3043,9 @@ def cmd_push(args, push=True):
             tick("next", "%s:  %s%s" % ("you run" if to == "you" else "%s runs" % (to or "your teammate"), theirs,
                                         "" if to or cfg["name"] != load_config()["name"] else "  (or, %s)" % mine), mark="→")
         if to and first_handoff_to(root, to):
-            tick("new here?", "%s has never handed off on this repo. Send them this line: it installs baton, "
-                 "clones the repo if needed and picks this up:\n                  %s"
-                 % (to, join_line(cfg, pickup_link(root, cfg))), mark="→")
+            tick("new here?", "%s has never handed off on this repo. Send them the line for their system. The first installs baton, "
+                 "clones the repo if needed and picks this up:\n                  %s\n                  %s"
+                 % (to, join_line(cfg, pickup_link(root, cfg)), windows_join_line(cfg)), mark="→")
         targets = wake_targets(cfg, to, auto_only=args.auto and not getattr(args, "wake", False))
         route = meta.get("route")
         if route in ("local", "none"):
@@ -2937,7 +3063,7 @@ def cmd_push(args, push=True):
         elif getattr(args, "share", False):
             url, note = ensure_handoff_pr(root, cfg, meta, brief)
             tick("share", url or note, mark="→" if url else "!")
-        if getattr(args, "wake", False) or (args.auto and CONTINUE_FLAG):
+        if CONTINUE_FLAG:
             for name in targets:
                 why_not = cloud_wake_refusal(root, cfg, name)
                 if why_not:
@@ -2965,9 +3091,9 @@ def first_handoff_to(root, to):
     try:
         refs = sgit(store_for(root), "for-each-ref", "--format=%(refname)", "refs/baton-remote/%s/" % base_name(to),
                     "refs/baton-branch/%s-session" % base_name(to))
+        return not refs.strip() and base_name(to) not in load_known_keys()
     except BatonError:
         return False
-    return not refs.strip() and base_name(to) not in load_known_keys()
 
 
 def preflight_lines(cfg, code, stats, nbytes, transcript, brief, enc_keys, enc_info, to, enc_classic=(), test=None):
@@ -3061,6 +3187,7 @@ def post_webhook(cfg, event, meta, brief, root, extra=None):
         meta["from"], "to %s " % meta["to"] if meta.get("to") else "",
         "(%s) " % code.get("branch") if code.get("branch") else "", "- " + headline[:140] if headline else "",
         meta["from"], join)
+    text += "\n" + windows_join_line(cfg)
     if extra:
         text += "\n" + extra
     if "hooks.slack.com" in url:
@@ -3260,7 +3387,8 @@ def fetch_handoffs(root, cfg):
 def fetch_code(root, cfg):
     r = cfg["remote"]
     if not remote_url(root, r):
-        die("no git remote '%s' in %s." % (r, root))
+        die("no git remote '%s' in %s. Add one with `git remote add %s <private-repo-url>`."
+            % (r, root, shell_quote(r)))
     code_specs = ["+refs/heads/baton/*:refs/remotes/%s/baton/*" % r,
                   "+refs/heads/claude/baton/*:refs/remotes/%s/claude/baton/*" % r]
     try:
@@ -3449,9 +3577,9 @@ def pick_handoff(handoffs, cfg, who):
     if cfg.get("partner") in others:
         return cfg["partner"]
     if not others:
-        die("nothing to pull - no one else has handed off on this repo yet.%s" % (
-            "\n  To take over your own latest handoff, from your other computer:  baton pull --mine"
-            if cfg["name"] in handoffs else ""))
+        die("nothing to pull - no one else has handed off on this repo yet.\n  %s" % (
+            "To take over your own latest handoff, from your other computer:  baton pull --mine"
+            if cfg["name"] in handoffs else "Ask your teammate to run `baton push` in this repo."))
     return max(others, key=lambda k: others[k][1].get("created_ts", 0))
 
 
@@ -3481,18 +3609,43 @@ def describe(meta, brief=None, fixed_time=False):
     return "\n".join(lines)
 
 
+def outside_sparse(root, paths):
+    """Would a sparse checkout leave out any of these incoming paths? Git 2.41 can say. With an older git only
+    paths checked out now count as inside, so a new file is refused: guessing wrong would lose it."""
+    p = _run_git(["sparse-checkout", "check-rules", "-z"], root, None, paths, None, False)
+    if not p.returncode:
+        return p.stdout != paths
+    shown = {f[2:] for f in git_bytes("ls-files", "-z", "-t", cwd=root).split(b"\0") if f and f[:1] != b"S"}
+    return any(n not in shown for n in paths.split(b"\0") if n)
+
+
+def check_git_operation(root):
+    directory = git_dir_of(root)
+    for marker, operation in (("rebase-merge", "rebase"), ("rebase-apply/rebasing", "rebase"),
+                              ("rebase-apply/applying", "am"), ("MERGE_HEAD", "merge"),
+                              ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert"),
+                              ("sequencer/todo", "cherry-pick or revert")):
+        if (directory / marker).exists():
+            die("a git %s is in progress. Finish or abort it before changing code." % operation)
+
+
 def restore_code(root, code, who, force, branch_as=None):
+    check_git_operation(root)
     base, wip, branch = code["head"], code["wip"], branch_as or code.get("branch")
     if not git_ok("cat-file", "-e", wip + "^{commit}", cwd=root):
         die("code snapshot %s isn't available locally - did the fetch fail?" % short(wip))
+    if base != wip and _run_git(["config", "--bool", "core.sparseCheckout"], root, None, None, None, True).stdout.strip() == "true":
+        paths = git_bytes("diff", "--no-renames", "--name-only", "-z", base, wip, cwd=root)
+        if outside_sparse(root, paths):
+            die("Your sparse checkout may leave out incoming changes. Run git sparse-checkout disable and retry.")
     note = []
     if branch and git_ok("rev-parse", "--verify", "-q", "refs/heads/" + branch, cwd=root):
         local = git("rev-parse", "refs/heads/" + branch, cwd=root)
         if local != base and not git_ok("merge-base", "--is-ancestor", local, base, cwd=root):
             if not force:
                 die("your local '%s' has commits %s doesn't have.\n"
-                    "  Push them / merge first, or re-run with --force (your branch is saved as baton-backup/%s)."
-                    % (branch, who, branch))
+                    "  To keep yours on a backup branch and take theirs, retry with `--force`."
+                    % (branch, who))
             bk = "baton-backup/%s-%s" % (branch, now_stamp())
             git("branch", bk, local, cwd=root)
             note.append("old '%s' saved as %s" % (branch, bk))
@@ -3502,7 +3655,7 @@ def restore_code(root, code, who, force, branch_as=None):
             if wt and "branch refs/heads/%s" % branch in line.splitlines() and \
                     Path(wt.group(1)).resolve() != Path(root).resolve():
                 if within(Path(wt.group(1)).resolve(), (BATON_HOME / "worktrees").resolve()):
-                    git("checkout", "-q", "--detach", cwd=wt.group(1))     # baton's own night worktree: let go of it
+                    git("checkout", "-q", "--no-recurse-submodules", "--detach", cwd=wt.group(1))     # baton's own night worktree: let go of it
                     continue
                 die("'%s' is checked out in another worktree (%s). Switch that worktree to another branch first."
                     % (branch, wt.group(1)))
@@ -3520,46 +3673,114 @@ def restore_code(root, code, who, force, branch_as=None):
                        save_ignored(root, clobbered)))
     stashed = False
     if git("status", "--porcelain", cwd=root):
-        git("stash", "push", "-u", "-q", "-m", "baton: auto-stash before taking over from %s (%s)" % (who, snap_stamp()),
-            cwd=root)
+        git("-c", "submodule.recurse=false", "stash", "push", "-u", "-q", "-m", "baton: auto-stash before taking over from %s (%s) %s" % (
+            who, snap_stamp(), stash_marker(root)), cwd=root)
         stashed = True
         crash_point("pull:after-stash")
         note.append("your uncommitted changes were stashed (git stash list)")
     try:
         if branch:
-            git("checkout", "-q", "-B", branch, wip, cwd=root)
+            git("checkout", "-q", "--no-recurse-submodules", "-B", branch, wip, cwd=root)
         else:
-            git("checkout", "-q", "--detach", wip, cwd=root)
+            git("checkout", "-q", "--no-recurse-submodules", "--detach", wip, cwd=root)
         crash_point("pull:after-checkout")
-        git("reset", "-q", "--mixed", base, cwd=root)
+        git("reset", "-q", "--no-recurse-submodules", "--mixed", base, cwd=root)
+        if base != wip and _run_git(["config", "--bool", "core.ignorecase"], root, None, None, None, True).stdout.strip() == "true":
+            added = git_paths(root, "diff", "--no-renames", "--name-only", "-z", "--diff-filter=A", base, wip)
+            deleted = git_paths(root, "diff", "--no-renames", "--name-only", "-z", "--diff-filter=D", base, wip)
+            # Case-only renames disappear from git status unless they stay staged.
+            renamed = {p.lower() for p in added} & {p.lower() for p in deleted}
+            if renamed:
+                paths = [p for p in added + deleted if p.lower() in renamed]
+                git("--literal-pathspecs", "reset", "-q", wip, "--", *paths, cwd=root)
     except BatonError as e:
         if stashed:
             die("%s\n  Your uncommitted changes are safe in stash@{0}: %s."
                 % (e, stash_advice(root, git("rev-parse", "refs/stash", cwd=root), "stash@{0}")))
         raise
+    pointers = []
+    for path in git_paths(root, "diff", "--no-renames", "--name-only", "--diff-filter=AMT", "-z", head or base, wip):
+        file = Path(root) / path
+        try:
+            if file.is_symlink() or not file.is_file() or file.stat().st_size > 1024:
+                continue
+            with file.open("rb") as f:
+                if f.read(1024).startswith(b"version https://git-lfs.github.com/spec/v1\noid sha256:"):
+                    pointers.append(path)
+        except OSError:
+            continue
+    if pointers:
+        note.append("Only Git LFS pointers arrived. Get the file contents from %s: %s" % (who, some(pointers)))
+    updates = []
+    for entry in git_paths(root, "ls-files", "--stage", "-z"):
+        if entry.startswith("160000 "):
+            info, path = entry.split("\t", 1)
+            repo = Path(root) / path
+            if os.path.realpath(repo) != os.path.join(os.path.realpath(root), os.path.normpath(path)):
+                continue        # a link stands there: their tree must not point git at another repository
+            current = (repo / ".git").exists() and _run_git(
+                ["rev-parse", "--verify", "HEAD"], repo, None, None, None, True).stdout.strip()
+            if current != info.split()[1]:
+                updates.append(shell_quote(path))
+    if updates:
+        note.append("To update your submodules, run git submodule update --init -- " + " ".join(updates))
     return note
+
+
+def blocker(root, rel):
+    """The first file or link in the way, or the destination itself if it exists."""
+    path = Path(root)
+    for part in Path(rel).parts:
+        path = path / part
+        if path.is_symlink():
+            return path
+        if not path.exists():
+            return None
+        if not path.is_dir():
+            return path
+    return path
+
+
+def copy_path(src, dst):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not src.is_symlink() and src.is_dir():
+        shutil.copytree(str(src), str(dst), symlinks=True)
+    else:
+        shutil.copy2(str(src), str(dst), follow_symlinks=False)
+
+
+def remove_path(path):
+    if path.is_symlink() or not path.is_dir():
+        path.unlink()
+    else:
+        shutil.rmtree(str(path))
 
 
 def save_ignored(root, rels):
     """Copy files git can't bring back before they're replaced. Returns the folder they're in."""
     bk = BATON_HOME / "backups" / project_key(root) / ("ignored-files-%s" % snap_stamp())
     for rel in rels:
-        dst = bk / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(str(Path(root) / rel), str(dst))
+        copy_path(Path(root) / rel, bk / rel)
     return bk
 
 
-def ignored_overwrites(root, head, wip):
+def ignored_overwrites(root, *targets):
     """Files that exist here but git ignores (so stash won't save them) and that the checkout would replace."""
-    rng = [head, wip] if head else [wip]
-    p = _run_git(["diff", "--name-only", "-z", *rng] if head else ["ls-tree", "-r", "-z", "--name-only", wip],
-                 root, None, None, None, True)
-    paths = [x for x in p.stdout.split("\0") if x and (Path(root) / x).is_file()]
+    paths = set()
+    for target in set(filter(None, targets)):
+        for rel in git_bytes("diff", "--no-renames", "--name-only", "-z", target, cwd=root).split(b"\0"):
+            if rel:
+                hit = blocker(root, os.fsdecode(rel))
+                if hit:
+                    paths.add(hit.relative_to(root))
     if not paths:
         return []
-    ign = _run_git(["check-ignore", "-z", "--stdin"], root, None, "\0".join(paths), None, True)
-    return sorted(x for x in ign.stdout.split("\0") if x)
+    ignored = {Path(os.fsdecode(f)) for f in git_bytes(
+        "ls-files", "-oi", "--directory", "--exclude-standard", "-z", cwd=root).split(b"\0") if f}
+    hits = {p for p in paths if p in ignored or any(parent in ignored for parent in p.parents)}
+    for f in ignored:
+        hits.update(parent for parent in f.parents if parent in paths)
+    return sorted(p.as_posix() for p in hits if not any(parent in hits for parent in p.parents))
 
 
 def import_session(root, store, ref, meta):
@@ -3593,14 +3814,15 @@ def import_session(root, store, ref, meta):
 IMPORT_NOTES = []
 
 
-def cant_open(store, meta, who):
+def cant_open(store, meta, who, into, no_code=False):
     """Why this computer can't open an encrypted conversation and, if it's for you, what to run to get it."""
     name = load_config()["name"]
     me = base_name(name)
     to = meta["encrypted"].get("to") or ["someone else"]
     if me not in to:
         return "encrypted for %s, not you: you got the code and brief only" % " and ".join(to)
-    again = "`baton pull %s`" % ("--mine" if who == name else "--from " + who)
+    again = "`baton pull %s%s%s`" % ("--mine" if who == name else "--from " + who,
+                                     " --into " + into if into else "", " --no-code" if no_code else "")
     has_age, has_key = bool(shutil.which("age")), age_key_file().exists()
     if has_key and not has_age:
         return ("encrypted, and age isn't installed here to open it: you got the code and brief only. Install it (%s), "
@@ -3614,6 +3836,9 @@ def cant_open(store, meta, who):
     keep = named if named in others else others[0] if len(others) == 1 else me
     trust, push = "run `baton keys trust %s`" % me, "`baton push%s --to %s`" % (
         " --as " + who if who != base_name(who) else "", keep if base_name(who) == me else me)
+    missed = [w for w in others if w != base_name(who)]
+    if missed and (base_name(who) != me or keep == me):
+        push += " (this resend is for you only; send it again to %s)" % " and ".join(missed)
     here.append("on your other computer %s and then %s" % (trust, push) if base_name(who) == me else
                 "ask %s to %s (after checking with you that it's really your new computer) and then %s"
                 % (base_name(who), trust, push))
@@ -3653,6 +3878,27 @@ def cmd_pull(args):
         say("baton ▸ preview of %s's handoff (nothing changed yet)\n%s" % (who, describe(meta, brief)))
         print_preview(preview, who)
         return 0
+    from contextlib import ExitStack
+    with ExitStack() as locks:
+        locks.enter_context(Lock("pull-" + project_key(root)))
+        return apply_pull(args, cfg, root, store, ref, meta, who, brief, code, preview, back_to, new_partner, locks)
+
+
+def apply_pull(args, cfg, root, store, ref, meta, who, brief, code, preview, back_to, new_partner, locks):
+    last = load_undo(root)
+    handoff = sgit(store, "rev-parse", ref)
+    if (last and last.get("handoff") == handoff and last.get("who") == who and code and last.get("code") == code
+            and not (args.force or args.cloud or args.resume or args.verify or args.briefing or args.branch_as)
+            and agent_key(args.into or cfg.get("agent") or "claude") == "claude"
+            and position(root) == (code.get("branch"), code["head"])):
+        chat = last.get("transcript")
+        now = snapshot_code(root, cfg, warn=False)
+        if (not now["skipped"] and now["tree"] == git("rev-parse", code["wip"] + "^{tree}", cwd=root)
+                and git_ok("diff", "--cached", "--quiet", "HEAD", cwd=root)
+                and (not meta.get("session") or (chat and Path(chat["path"]).is_file()
+                     and file_digest(chat["path"]) == chat["digest"] and side_files(chat["path"]) == chat.get("side_all")))):
+            say("baton ▸ %s's handoff is already here. To pull it again, add --force." % who)
+            return 0
     if preview and preview["collisions"]:
         say("baton ▸ heads-up: %d of your uncommitted file(s) are also changed in %s's handoff:" % (
             len(preview["collisions"]), who))
@@ -3660,7 +3906,7 @@ def cmd_pull(args):
             say("    %s" % f)
         say("  Your versions go into a stash (git stash list), so nothing is lost.")
 
-    old = {"branch": _run_git(["symbolic-ref", "--short", "-q", "HEAD"], root, None, None, None, True).stdout.strip() or None,
+    old = {"branch": current_branch(root),
            "head": _run_git(["rev-parse", "-q", "--verify", "HEAD"], root, None, None, None, True).stdout.strip() or None}
     if code and getattr(args, "branch_as", None):
         code = dict(code, branch=args.branch_as)        # the branch it lands on here, for undo too
@@ -3668,10 +3914,10 @@ def cmd_pull(args):
         p = _run_git(["rev-parse", "-q", "--verify", "refs/heads/" + code["branch"]], root, None, None, None, True)
         old["target_branch_sha"] = p.stdout.strip() or None
     stash_before = _run_git(["rev-parse", "-q", "--verify", "refs/stash"], root, None, None, None, True).stdout.strip()
-    last = load_undo(root)
     earlier = earlier_pulls(root, last, old)
+    stashes = [s[0] for s in auto_stashes(root)]
     save_undo(root, {"root": str(root), "who": who, "ts": time.time(), "old": old, "code": code, "stash": None,
-                     "partial": True, "stashes": [s[0] for s in auto_stashes(root)],
+                     "partial": True, "stashes": stashes,
                      "earlier": earlier})                       # written first, so even a crash mid-pull can be undone
     try:
         notes = restore_code(root, code, who, args.force, getattr(args, "branch_as", None)) if code else []
@@ -3680,9 +3926,9 @@ def cmd_pull(args):
         if stash_now == stash_before and position(root) == (old["branch"], old["head"]):
             save_undo(root, last)       # it stopped before changing anything: the pull before it is still the last one
         raise
-    stash_after = _run_git(["rev-parse", "-q", "--verify", "refs/stash"], root, None, None, None, True).stdout.strip()
+    stash = next((sha for sha, _, _, _ in auto_stashes(root) if sha not in stashes), None) if code else None
     undo = {"root": str(root), "who": who, "ts": time.time(), "old": old, "code": code,
-            "stash": stash_after if stash_after and stash_after != stash_before else None, "earlier": earlier}
+            "stash": stash, "earlier": earlier}
     hints = setup_hints(root, old["head"], code["wip"], meta) if code else []
 
     reader = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
@@ -3701,13 +3947,13 @@ def cmd_pull(args):
         mark_seen(root, who, meta.get("created_ts", 0))
         remember_relay(root, cfg, meta)
         save_partner(new_partner)
-        return hand_to_other_agent(root, store, ref, meta, who, brief, notes + hints, target,
-                                   launch=not getattr(args, "no_launch", False))
+        return hand_to_other_agent(root, store, ref, meta, who, brief, notes + hints, target, undo=undo, locks=locks,
+                                   launch=not getattr(args, "no_launch", False), no_code=args.no_code)
     sid = dest_cwd = None
     if meta.get("session") and meta.get("encrypted"):
         talk = session_text(store, ref)
         if talk is None:
-            notes.append("the conversation is " + cant_open(store, meta, who))
+            notes.append("the conversation is " + cant_open(store, meta, who, args.into, args.no_code))
             meta = dict(meta, session=None)
         elif not meta["session"].get("title"):      # it travels only inside the conversation
             meta["session"]["title"] = clean(conversation_title(session_format(meta), talk))
@@ -3715,7 +3961,7 @@ def cmd_pull(args):
         sid = meta["session"]["id"]
         dest_cwd = session_dest(root, meta)
         target = projects_dir() / encode_project(dest_cwd) / ("%s.jsonl" % sid)
-        undo["transcript"] = {"path": str(target), "existed": target.exists()}
+        undo["transcript"] = {"path": str(target), "existed": os.path.lexists(target)}
         save_undo(root, undo)
         replaced, side = latest_replaced(root, sid), side_files(target)
         sealed = came_encrypted(store, ref, meta)
@@ -3733,7 +3979,8 @@ def cmd_pull(args):
         backup = latest_replaced(root, sid) if undo["transcript"]["existed"] else None
         undo["transcript"].update({"backup": backup if backup != replaced else None,     # not one an earlier pull made
                                    "digest": file_digest(imported),
-                                   "side": {f: d for f, d in side_files(imported).items() if side.get(f) != d}})
+                                   "side": {f: d for f, d in side_files(imported).items() if side.get(f) != d},
+                                   "side_all": side_files(imported)})
         st = load_state(sid)
         st.update({"pulled_ts": meta.get("created_ts"), "pulled_from": who, "held_by": None,
                    "came_encrypted": sealed})
@@ -3742,10 +3989,12 @@ def cmd_pull(args):
         pend.mkdir(parents=True, exist_ok=True)
         (pend / ("%s.json" % sid)).write_text(json.dumps({"from": who, "meta": meta, "brief": brief,
                                                          "cwd": str(dest_cwd), "ts": time.time()}), encoding="utf-8")
+    undo["handoff"] = handoff
     save_undo(root, undo)
     mark_seen(root, who, meta.get("created_ts", 0))
     remember_relay(root, cfg, meta)
     save_partner(new_partner)       # only now: the takeover worked
+    locks.close()
     enforce_backup_cap(cfg)
 
     say("baton ▸ took over from %s%s\n%s" % (who, "" if sid else " (code + brief, no conversation)", describe(meta, brief)))
@@ -3810,7 +4059,7 @@ def write_briefing_file(root, store, ref, meta, who, brief, notes):
     return f
 
 
-def hand_to_other_agent(root, store, ref, meta, who, brief, notes, target, launch=True):
+def hand_to_other_agent(root, store, ref, meta, who, brief, notes, target, launch=True, undo=None, locks=None, no_code=False):
     """Continue someone's work in another tool. Codex and Gemini CLI get the conversation itself, in their own
     format (converted if it came from a different tool); every tool gets a briefing it can read."""
     f = write_briefing_file(root, store, ref, meta, who, brief, notes)
@@ -3821,13 +4070,13 @@ def hand_to_other_agent(root, store, ref, meta, who, brief, notes, target, launc
     native = None
     raw = session_text(store, ref) if meta.get("session") else None
     if meta.get("session") and raw is None:
-        tick("conversation", cant_open(store, dict(meta, encrypted=meta.get("encrypted") or {}), who), mark="!")
+        tick("conversation", cant_open(store, dict(meta, encrypted=meta.get("encrypted") or {}), who, target, no_code), mark="!")
     if raw is not None and target in ("codex", "gemini"):
         try:
             sealed = came_encrypted(store, ref, meta)
             if sealed:
                 mark_encrypted(meta["session"]["id"])
-            native = install_for_agent(target, root, meta, raw, who)
+            native = install_for_agent(target, root, meta, raw, who, undo=undo)
             crash_point("pull:after-import")
             st = load_state(native[0])      # so handing it back isn't mistaken for a clash with the sender
             st.update({"pulled_ts": meta.get("created_ts"), "pulled_from": who, "held_by": None,
@@ -3838,6 +4087,8 @@ def hand_to_other_agent(root, store, ref, meta, who, brief, notes, target, launc
                                                      "" if src == agent_name(target) else ", converted from " + src))
         except (OSError, ValueError, BatonError) as e:
             tick("conversation", "couldn't write a %s session (%s); the briefing has the conversation" % (agent_name(target), e), mark="!")
+    if locks is not None:
+        locks.close()
     tick("briefing", str(f))
     tick("undo", "baton undo  (reverses this pull)", mark="↺")
     hand_back = "baton push --agent %s" % target if target != "any" else "baton push --agent <your tool> --brief <notes.md>"
@@ -3936,11 +4187,21 @@ def save_undo(root, undo):
         f.unlink()
         return
     f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(json.dumps(undo, indent=2), encoding="utf-8")
+    with tempfile.TemporaryDirectory(dir=str(f.parent)) as d:
+        tmp = Path(d) / f.name
+        tmp.write_text(json.dumps(undo, indent=2), encoding="utf-8")
+        tmp.replace(f)
+
+
+def current_branch(root):
+    """The checked-out branch's name, or None when detached. The full ref, so a tag of the same name can't
+    change it, and older git understands it."""
+    ref = _run_git(["symbolic-ref", "-q", "HEAD"], root, None, None, None, True).stdout.strip()
+    return ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else None
 
 
 def position(root):
-    return (_run_git(["symbolic-ref", "--short", "-q", "HEAD"], root, None, None, None, True).stdout.strip() or None,
+    return (current_branch(root),
             _run_git(["rev-parse", "-q", "--verify", "HEAD"], root, None, None, None, True).stdout.strip() or None)
 
 
@@ -3959,16 +4220,24 @@ def earlier_pulls(root, last, old):
     return [{k: v for k, v in last.items() if k != "earlier"}] + (last.get("earlier") or []) if live else []
 
 
-def auto_stashes(root):
-    """The stashes `baton pull` made, newest first: (sha, stash@{n}, when, message)."""
+def stash_marker(root):
+    return "[worktree %s]" % hashlib.sha256(os.fsencode(Path(root).resolve())).hexdigest()[:8]
+
+
+def auto_stashes(root, recorded=None):
+    """The stashes `baton pull` made in this worktree, newest first: (sha, stash@{n}, when, message). Ones from before
+    0.13.1 don't say which worktree they're from, so they count when there is only one, or when the pull recorded them."""
+    marker = stash_marker(root)
+    alone = sum(l.startswith("worktree ") for l in git("worktree", "list", "--porcelain", cwd=root).splitlines()) < 2
     rows = [(line.split("\t", 2) + ["", ""])[:3]
             for line in git("stash", "list", "--format=%H%x09%ct%x09%gs", cwd=root).splitlines()]
     return [(sha, "stash@{%d}" % n, int(ct or 0), msg) for n, (sha, ct, msg) in enumerate(rows)
-            if "auto-stash before taking over from " in msg]
+            if "auto-stash before taking over from " in msg and
+            (msg.endswith(marker) or ((alone or sha == recorded) and "[worktree " not in msg))]
 
 
 def stash_name(root, sha):
-    return next((name for have, name, _, _ in auto_stashes(root) if have == sha), None)
+    return next((name for have, name, _, _ in auto_stashes(root, sha) if have == sha), None)
 
 
 def lost_stash(root, u):
@@ -3996,11 +4265,10 @@ def stash_blockers(root, sha):
         f for f in git_paths(root, "diff-tree", "-r", "-z", "--no-renames", "--name-only", "--diff-filter=A", sha + "^1", sha)
         if f not in tracked]
     hits = set()
-    for f in map(Path, new):
-        for p in list(f.parents)[-2::-1] + [f]:         # from the top folder down
-            if os.path.lexists(str(Path(root) / p)) and (p == f or not (Path(root) / p).is_dir()):
-                hits.add(p.as_posix())
-                break
+    for f in new:
+        hit = blocker(root, f)
+        if hit:
+            hits.add(hit.relative_to(root).as_posix())
     return sorted(hits)
 
 
@@ -4009,6 +4277,9 @@ def stash_advice(root, sha, name):
     patch = git_bytes("diff-tree", "-p", "--binary", sha + "^1", sha + "^2", cwd=root)
     fits = not patch or _run_git(["apply", "--cached", "--check"], root, None, patch, None, True).returncode == 0
     here = stash_blockers(root, sha)
+    if name == sha:
+        return "%stry `git stash apply%s %s` and resolve any conflicts" % (
+            "move %s somewhere else, then " % some(here) if here else "", " --index" if fits else "", sha)
     return "%s`git stash %s %s` brings them back" % (
         "move %s somewhere else, then " % some(here) if here else "", "pop --index" if fits else "apply", name)
 
@@ -4023,18 +4294,23 @@ def unstash(root, sha, notes):
     if here:
         bk = BATON_HOME / "backups" / project_key(root) / ("untracked-files-%s" % snap_stamp())
         for f in here:
-            (bk / f).parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(Path(root) / f), str(bk / f))
+            copy_path(Path(root) / f, bk / f)
+        for f in here:
+            remove_path(Path(root) / f)
         notes.append("%d file(s) here were in the way of the ones you had before the pull (%s); they're saved in %s"
                      % (len(here), some(here), bk))
     before = git("status", "--porcelain", cwd=root)
-    p = _run_git(["stash", "pop", "--index", "-q", name], root, None, None, None, True)
+    # By commit, not by stash@{n}: worktrees share the list, so another one's new stash would shift the numbers.
+    p = _run_git(["-c", "submodule.recurse=false", "stash", "apply", "--index", "-q", sha], root, None, None, None, True)
     if p.returncode and git("status", "--porcelain", cwd=root) == before:       # it can't be staged again on this commit
         bk = "baton-backup/staged-%s" % now_stamp()
         git("branch", bk, sha + "^2", cwd=root)
         notes.append("what you had staged isn't staged anymore; the staged version is saved as %s" % bk)
-        p = _run_git(["stash", "pop", "-q", name], root, None, None, None, True)
+        p = _run_git(["-c", "submodule.recurse=false", "stash", "apply", "-q", sha], root, None, None, None, True)
+    name = stash_name(root, sha) or sha
     if not p.returncode:
+        if name != sha:
+            _run_git(["stash", "drop", "-q", name], root, None, None, None, True)
         return True
     clash = git_paths(root, "diff", "--name-only", "-z", "--diff-filter=U")
     if clash:
@@ -4053,7 +4329,10 @@ def untracked_files(root):
 def side_files(transcript):
     """What sits next to a conversation in <session-id>/ (subagents, long results): {path: digest}."""
     d = Path(transcript).with_suffix("")
-    return {f.relative_to(d).as_posix(): file_digest(f) for f in d.rglob("*") if f.is_file()} if d.is_dir() else {}
+    if d.is_symlink():
+        return {".": "link:" + os.readlink(d)}
+    return {f.relative_to(d).as_posix(): "link:" + os.readlink(f) if f.is_symlink() else file_digest(f)
+            for f in d.rglob("*") if f.is_symlink() or f.is_file()} if d.is_dir() else {}
 
 
 def cmd_undo(args):
@@ -4061,10 +4340,17 @@ def cmd_undo(args):
     root = repo_root(Path(os.getcwd()))
     if not root:
         die("run `baton undo` inside the repo you pulled into.")
+    with Lock("pull-" + project_key(root)):
+        return undo_pull(args, cfg, root)
+
+
+def undo_pull(args, cfg, root):
     u = load_undo(root)
     if not u:
         die("nothing to undo here: no `baton pull` recorded for %s." % root)
     old, code, earlier = u["old"], u.get("code"), u.get("earlier") or []
+    if code:
+        check_git_operation(root)
     u["stash"] = u.get("stash") or lost_stash(root, u)
     branch_now, head_now = position(root)
     untouched = head_now == old.get("head") and branch_now == old.get("branch") and not git("status", "--porcelain", cwd=root)
@@ -4073,11 +4359,25 @@ def cmd_undo(args):
         code = None
         back = unstash(root, u.get("stash"), kept)
     if code:
-        now = snapshot_code(root, cfg)
+        now = snapshot_code(root, cfg, warn=False)
         pulled_tree = git("rev-parse", code["wip"] + "^{tree}", cwd=root)
-        if (now["tree"] != pulled_tree or now["skipped"]) and not args.force:
-            die("you've changed files since the pull, and undo would throw those changes away.\n"
-                "  To keep them, run `git stash -u` (it includes new files). Then run `baton undo --force`.")
+        # Staged and neither as before the pull nor as pulled: `git add` alone changes nothing.
+        cached = ("diff", "--cached", "--no-renames", "--ignore-submodules=none", "--name-only", "-z")
+        staged = set(git_paths(root, *cached, "HEAD")) & set(git_paths(root, *cached, pulled_tree))
+        if now["tree"] != pulled_tree or now["skipped"] or staged:
+            if not args.force:
+                die("you've changed files since the pull, and undo would throw those changes away.\n"
+                    "  To keep them, run `git stash -u` (it includes new files). Then run `baton undo --force`.")
+            bk = BATON_HOME / "backups" / project_key(root) / ("before-undo-%s" % snap_stamp())
+            diff = ("diff", "--no-renames", "--diff-filter=d", "--name-only", "-z")
+            edits = git_bytes(*diff, pulled_tree, now["tree"], cwd=root)
+            for rel in [os.fsdecode(f) for f in edits.split(b"\0") if f] + now["skipped"]:
+                copy_path(Path(root) / rel, bk / "files" / rel)
+            if staged:
+                names = git_bytes(*diff, "--cached", "HEAD", cwd=root)
+                git("checkout-index", "--prefix=%s/" % (bk / "staged"), "-z", "--stdin", input=names, cwd=root)
+            if bk.exists():
+                kept.append("your changes since the pull are saved in %s" % bk)
         b = code.get("branch")
         tip = b and _run_git(["rev-parse", "-q", "--verify", "refs/heads/" + b], root, None, None, None, True).stdout.strip()
         for sha, name in ((tip, b), (None if branch_now else head_now, "detached")):
@@ -4087,12 +4387,12 @@ def cmd_undo(args):
                 kept.append("your commits since the pull are saved as %s" % bk)
         targets = ["refs/heads/" + old["branch"]] if old.get("branch") else []
         targets += [old["head"]] if old.get("head") and (not targets or b == old["branch"]) else []
-        clobbered = sorted(set(f for t in targets for f in ignored_overwrites(root, head_now, t)))
+        clobbered = ignored_overwrites(root, head_now, *targets)
         if clobbered:
             kept.append("%d git-ignored file(s) were in the way of your old ones (%s); they're saved in %s" % (
                 len(clobbered), some(clobbered), save_ignored(root, clobbered)))
         seen = untracked_files(root) | set(clobbered)
-        git("reset", "-q", "--hard", cwd=root)
+        git("reset", "-q", "--no-recurse-submodules", "--hard", cwd=root)
         # Not `git clean`: a file only their .gitignore hid is yours. The copied ones would now stop the checkout.
         for f in seen & untracked_files(root):
             if f.endswith("/"):
@@ -4105,9 +4405,9 @@ def cmd_undo(args):
                     break
         try:
             if old.get("branch"):
-                git("checkout", "-q", old["branch"], cwd=root)
+                git("checkout", "-q", "--no-recurse-submodules", old["branch"], cwd=root)
             elif old.get("head"):
-                git("checkout", "-q", "--detach", old["head"], cwd=root)
+                git("checkout", "-q", "--no-recurse-submodules", "--detach", old["head"], cwd=root)
         except BatonError as e:
             die("%s%s" % (e, "".join("\n  Also: " + n for n in kept)))
         if b and b != old.get("branch"):
@@ -4116,30 +4416,38 @@ def cmd_undo(args):
             else:
                 _run_git(["branch", "-D", b], root, None, None, None, True)
         elif b and old.get("head"):
-            git("reset", "-q", "--hard", old["head"], cwd=root)
+            git("reset", "-q", "--no-recurse-submodules", "--hard", old["head"], cwd=root)
         back = unstash(root, u.get("stash"), kept)
     t, talk = u.get("transcript"), None
     if t:
         tp = Path(t["path"])
-        restore = bool(t.get("existed") and t.get("backup") and Path(t["backup"]).exists())
+        restore = bool(t.get("existed") and t.get("backup") and os.path.lexists(t["backup"]))
         talk = "restored your previous copy" if restore else "left as it is" if t.get("existed") else "removed the imported copy"
-        if tp.exists() and (restore or not t.get("existed")):
-            if file_digest(tp) != t.get("digest"):          # it went on after the pull, or an older baton pulled it
+        if t.get("existed") and "digest" not in t:
+            previous = latest_replaced(root, tp.stem)
+            if previous:
+                talk += ". The latest backup is at %s" % previous
+        if os.path.lexists(tp) and (restore or not t.get("existed")):
+            continued = tp.is_symlink() or not tp.is_file() or file_digest(tp) != t.get("digest")
+            if continued:
                 saved = BATON_HOME / "backups" / project_key(root) / "replaced" / ("%s-%s.jsonl" % (snap_stamp(), tp.stem))
-                saved.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(tp), str(saved))
+                copy_path(tp, saved)
                 kept.append("the conversation as it was before this undo is saved at %s" % saved)
             if not restore:
                 side, theirs = tp.with_suffix(""), t.get("side") or {}
-                if any(theirs.get(f) != d for f, d in side_files(tp).items()):
+                changed = any(theirs.get(f) != d for f, d in side_files(tp).items())
+                if changed or (continued and side.is_dir()):
                     saved = BATON_HOME / "backups" / project_key(root) / ("conversation-files-%s" % snap_stamp())
-                    shutil.copytree(str(side), str(saved), symlinks=True)
+                    copy_path(side, saved)
                     kept.append("the files next to the conversation (subagents, long results)%s are saved in %s" % (
-                        ", which changed since the pull," if "side" in t else "", saved))
-                tp.unlink()
-                rmtree(side)
+                        ", which changed since the pull," if changed and "side" in t else "", saved))
+                if side.is_symlink():
+                    side.unlink()
+                else:
+                    rmtree(side)
+            remove_path(tp)
         if restore:
-            shutil.copy2(t["backup"], str(tp))
+            copy_path(Path(t["backup"]), tp)
     save_undo(root, dict(earlier[0], earlier=earlier[1:]) if earlier else None)
     say("baton ▸ undid the pull from %s" % u["who"])
     tick("code", "back on %s%s" % (old.get("branch") or "detached HEAD",
@@ -4147,7 +4455,7 @@ def cmd_undo(args):
          if u.get("code") else "left as it is: that pull didn't change any")
     if u.get("stash") and back is False:
         tick("your work", "the uncommitted changes baton stashed before the pull are not back: their stash is gone. %s" % (
-            "If you didn't take them out yourself, " + stash_advice(root, u["stash"], u["stash"]).replace("stash pop", "stash apply")
+            "If you didn't take them out yourself, " + stash_advice(root, u["stash"], u["stash"])
             if git_ok("cat-file", "-e", u["stash"] + "^{commit}", cwd=root) else "git has no copy of them anymore"), mark="!")
     if talk:
         tick("conversation", talk)
@@ -4387,13 +4695,20 @@ def shown_commands(root, who=None, cmd=None):
     f = BATON_HOME / "state" / ("verify-shown-%s.json" % project_key(root))
     try:
         shown = json.loads(f.read_text(encoding="utf-8"))
-        shown = shown if isinstance(shown, dict) else {}
-    except (OSError, ValueError):
-        shown = {}
-    if who and shown.get(who) != cmd:
+        if not isinstance(shown, dict) or not all(isinstance(v, str) for v in shown.values()):
+            shown = None
+    except FileNotFoundError:
+        shown = None if f.is_symlink() else {}
+    except (OSError, ValueError, RecursionError):
+        shown = None
+    if who and (shown is None or shown.get(who) != cmd):
+        shown = shown or {}
         shown[who] = cmd
         f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(json.dumps(shown), encoding="utf-8")
+        with tempfile.TemporaryDirectory(dir=str(f.parent)) as d:
+            tmp = Path(d) / f.name
+            tmp.write_text(json.dumps(shown), encoding="utf-8")
+            tmp.replace(f)
     return shown
 
 
@@ -4461,13 +4776,21 @@ def cmd_verify(args):
     if not cmd:
         say("baton ▸ nothing to re-run: %s." % why)
         return 0
-    changed = args.yes and shown_commands(root).get(who) not in (None, cmd)     # they pushed again after you read it
-    if changed:
+    shown = shown_commands(root) if args.yes else {}
+    changed = shown is None or bool(shown) and shown.get(who) != cmd    # nothing recorded yet: --yes is enough
+    if shown is None:
+        say("baton ▸ couldn't tell which command you were shown before.")
+    elif changed and who not in shown:
+        say("baton ▸ you haven't been shown %s's command here yet." % who)
+    elif changed:
         say("baton ▸ %s has pushed again since: the command isn't the one you were shown." % who)
     if changed or not args.yes and not (tty() and sys.stdout.isatty()):
         shown_commands(root, who, cmd)
+        options = " --from " + shell_quote(args.frm) if args.frm else ""
+        if args.cwd:
+            options += " --cwd " + shell_quote(str(args.cwd))
         say("baton ▸ %s's last test command:\n      %s\n  It's their command, so baton only runs it when you say so:"
-            "  baton verify --yes" % (who, cmd))
+            "  baton verify --yes%s" % (who, cmd, options))
         return 1 if changed else 0
     proof = offer_proof(root, cfg, who, meta, session_dest(root, meta), "yes" if args.yes else "ask")
     return 0 if proof is None or proof["result"] == "passed" else 1
@@ -4521,6 +4844,11 @@ def untouched_package_files(d):
 def write_package(root, store, ref, meta, who, brief, out_dir):
     """baton handoff package v1 (see FORMAT.md): readable by any agent or tool, not only Claude Code."""
     out = Path(out_dir)
+    for name in PACKAGE_FILES:
+        if (out / name).is_symlink():
+            die("%s is a symbolic link, so pick an empty folder for the export." % (out / name))
+        if (out / name).is_file() and (out / name).stat().st_nlink > 1:
+            die("%s has another hard link, so pick an empty folder for the export." % (out / name))
     old = untouched_package_files(out)
     there = [n for n in PACKAGE_FILES if os.path.lexists(str(out / n)) and n not in old]
     if there:
@@ -4706,7 +5034,8 @@ def cmd_export(args):
         return 0
     md = briefing_markdown(root, store, ref, meta, who, brief, setup_hints(root, None, None, meta))
     if args.output and args.output != "-":
-        Path(args.output).write_text(md + "\n", encoding="utf-8")
+        with Path(args.output).open("x", encoding="utf-8") as f:
+            f.write(md + "\n")
         say("baton ▸ wrote %s's handoff to %s (paste it into any AI tool or editor)" % (who, args.output))
     else:
         say(md)
@@ -4765,7 +5094,31 @@ def conversation_digest(raw, max_turns=40, max_chars=30000, per_turn=2500, fmt="
     ai = agent_name(AGENT_OF_FORMAT.get(fmt, "claude")).split()[0].upper()
     turns = []
     for t in read_turns(fmt, raw):
-        text = _digest_turn(turn_parts(t), per_turn)
+        parts = turn_parts(t)
+        shortened = False
+        if t["role"] == "assistant" and sum(len(p) for p in parts if isinstance(p, str)) > per_turn:
+            compact = []
+            for p in parts:
+                if isinstance(p, dict):
+                    compact.append(p)
+                    continue
+                prose = []
+                for block in p.split("\n\n"):
+                    call = re.fullmatch(r"\[([^:\n\]]+)(?:: (.*?))?\](?:\n→ [^\n]*(?:\n  [^\n]*)*)?", block)
+                    if not call or (not call[2] and "\n→ " not in block):
+                        prose.append(block)
+                        continue
+                    if prose:
+                        compact.append("\n\n".join(prose))
+                        prose = []
+                    compact.append(dict(name=call[1], input=call[2]))
+                    shortened = True
+                if prose:
+                    compact.append("\n\n".join(prose))
+            parts = compact
+        text = _digest_turn(parts, per_turn)
+        if shortened and len(text) <= per_turn + 50:
+            text += "\n…[truncated]…"
         if not text:
             continue
         # The "not shown" line goes on top of a full turn, so it must not push what was said over the limit
@@ -4927,8 +5280,15 @@ def cmd_gate(args):
             message = sgit(store, "cat-file", "blob", metas[newest][0] + ":HANDOFF.md")
         except BatonError:
             message = None
+        if not message or not clean(message).strip():
+            print("stop: can't read the request from %s" % base_name(newest))
+            return 0
     caps = dict(pol.get("default") or {})
     caps.update((pol.get("lend") or {}).get(base_name(who)) or {})
+    for w in WINDOWS:
+        if isinstance(caps.get(w), (int, float)) and caps[w] <= 0:
+            print("stop: %s isn't lending any %s usage" % (owner, w.replace("_", "-")))
+            return 0
     ref = "refs/heads/claude/baton/%s-cloud-runs" % owner
     url = store_remote(store, root, cfg)
     local = "refs/baton-runs/%s" % owner
@@ -5100,7 +5460,8 @@ def cmd_wake(args):
         try:
             fetch_sessions(root, cfg)
         except BatonError:
-            pass
+            say("baton ▸ didn't wake %s's cloud agent: couldn't check their lending rules" % name)
+            continue
         why_not = cloud_wake_refusal(root, cfg, name)
         if why_not:
             say("baton ▸ didn't wake %s's cloud agent: %s" % (name, why_not))
@@ -5662,6 +6023,8 @@ def run_night_shift(root, cfg, who, meta, claude_bin, message=None, resume=None,
     With `resume` (a previous run's {sid, wt, branch}) and a `message`, continue that run's conversation instead."""
     cfg_me = cfg["name"]
     who = who[:-4] if who.endswith("-ask") else who
+    if "published_policy" not in cfg:
+        cfg = run_config(root, cfg)
     refusal = lend_refusal(cfg, who)
     if refusal:
         say("baton ▸ not running %s's handoff: %s (see `baton lend`)" % (who, refusal))
@@ -5822,15 +6185,43 @@ def ledger_file():
 
 
 def load_ledger():
+    f = ledger_file()
     try:
-        return json.loads(ledger_file().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(f.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {}
+    except ValueError as e:
+        die("%s isn't valid JSON (%s)." % (f, e))
+    if not isinstance(data, dict):
+        die("%s should contain a JSON object." % f)
+    for who, entry in data.items():
+        if not isinstance(entry, dict) or not isinstance(entry.get("runs", {}), dict):
+            die("%s: invalid lending history for %s." % (f, who))
+        if any(type(n) is not int or n < 0 for n in entry.get("runs", {}).values()):
+            die("%s: invalid run count for %s." % (f, who))
+        for w in WINDOWS:
+            usage = entry.get(w, {})
+            if not isinstance(usage, dict) or not all(finite(usage.get(k, 0)) for k in ("used", "window")):
+                die("%s: invalid %s usage for %s." % (f, w, who))
+    return data
 
 
 def lend_caps(cfg, who):
     caps = dict(cfg.get("lend_default") or {})
     caps.update((cfg.get("lend") or {}).get(who) or {})
+    policy = cfg.get("published_policy") or {}
+    rules = policy.get("lend")
+    teammate = rules.get(who) if isinstance(rules, dict) else None
+    for key in WINDOWS + ("runs_per_day",):
+        for source in (teammate, policy.get("default")):
+            value = source.get(key) if isinstance(source, dict) else None
+            if isinstance(value, bool) or not finite(value) or value < 0:
+                continue
+            if key == "runs_per_day" and not isinstance(value, int):
+                continue
+            if caps.get(key) is None or value < float(caps[key]):     # a hand-edited config may hold "20"
+                caps[key] = value
+            break
     return caps
 
 
@@ -5872,19 +6263,35 @@ def private_enough(root, cfg):
 POLICY_MOVED_RX = re.compile(r"stale info|cannot lock ref|failed to update ref|incorrect old value|already exists", re.I)
 
 
-def pause_now(cfg, pol):
+def pause_unpublished(cfg, root=None):
+    """Has a pause made here still to reach this repo (any repo, when root is None)?"""
+    pending = cfg.get("lend_pause_pending") or []
+    if root is None or "*" in pending:
+        return bool(pending)
+    return Path(root).resolve() in [Path(r).resolve() for r in pending]
+
+
+def pause_now(cfg, pol, root=None):
     """(paused, since): this machine's own setting or the published one, whichever was set last.
-    A published pause with no time (an older baton wrote it) counts until the next --resume."""
+    A pause not yet published to this repo stays in force there. A published pause with no time (an older baton wrote
+    it) counts until the next --resume."""
     here, there = (t if finite(t) else 0 for t in (cfg.get("lend_paused_at"), pol.get("paused_at")))
     ours, theirs = bool(cfg.get("lend_paused")), bool(pol.get("paused"))
+    if ours and pause_unpublished(cfg, root):
+        return True, here
     if here == there or (theirs and not there):
         return ours or theirs, max(here, there)
     return (ours, here) if here > there else (theirs, there)
 
 
+def run_config(root, cfg):
+    policy = read_policy(store_for(root), cfg["name"]) or {}
+    return dict(cfg, lend_paused=pause_now(cfg, policy, root)[0], published_policy=policy)
+
+
 def paused_on(root, cfg):
     """Are teammate runs paused here, as far as this machine knows without asking the remote?"""
-    return pause_now(cfg, read_policy(store_for(root), cfg["name"]) or {})[0]
+    return run_config(root, cfg)["lend_paused"]
 
 
 def rules_to_publish(old, mine, changed, elsewhere):
@@ -5944,10 +6351,13 @@ def publish_policy(root, cfg, key_only=False, tries=3, changed=None, retry=False
             policy.update((k, old[k]) for k in mine if k in old)
         else:
             policy.update(rules_to_publish(old, mine, changed, bool(others)))
-        policy["paused"], policy["paused_at"] = pause_now({} if key_only and old else cfg, old)
+        policy["paused"], policy["paused_at"] = pause_now({} if key_only and old else cfg, old, root)
         # This command's pause or resume counts, as the latest one even if the other machine's clock runs ahead. Only a
         # pause that landed while we were publishing (so on a retry) beats a resume.
-        if "paused" in changed and not (retry and policy["paused"]):
+        pending = pause_unpublished(cfg, root)
+        if pending and not key_only:
+            changed = dict(changed, paused=True)
+        if "paused" in changed and not (retry and policy["paused"] and not changed["paused"]):
             before = old.get("paused_at") if finite(old.get("paused_at")) else 0
             policy.update(paused=changed["paused"], paused_at=max(policy["paused_at"], before + 0.001))
         if policy["age"]:
@@ -5974,17 +6384,24 @@ def publish_policy(root, cfg, key_only=False, tries=3, changed=None, retry=False
         sgit(store, "push", "-q", "--no-verify", "--force-with-lease=%s:%s" % (ref, seen),
              store_remote(store, root, cfg), "%s:%s" % (commit, ref), timeout=NET_TIMEOUT, env=net_env(root))
         sgit(store, "update-ref", "refs/baton-remote/%s/policy" % cfg["name"], commit)      # what a fetch would now find
+        if pending and not key_only and policy["paused"]:
+            cfg["lend_pause_pending"] = [r for r in cfg["lend_pause_pending"]
+                                         if r != "*" and Path(r).resolve() != Path(root).resolve()]
+            save_config(cfg)
         say("  ✓ your encryption key is on %s, so handoffs to you can be encrypted" % root.name if key_only else
             "  ✓ shared with your teammates on %s" % root.name)
         if stranger:
             say("  · a machine that never ran setup already uses the name %s here, and new teammates will encrypt to its key "
                 "too. Not yours? Then someone else has your name: pick another with  baton setup --name <name>" % cfg["name"])
-        trusted = set((load_known_keys().get(base_name(cfg["name"])) or {}).values())
+        try:
+            trusted = set((load_known_keys().get(base_name(cfg["name"])) or {}).values())
+        except BatonError:
+            trusted = None
         waiting = sorted(clean(str(v.get("label") or m))[:40] for m, v in machines.items() if isinstance(v, dict)
-                         and m not in (key_machine(), "legacy") and v.get("age") not in trusted)
+                         and m not in (key_machine(), "legacy") and trusted is not None and v.get("age") not in trusted)
         if waiting and not stranger and shutil.which("age"):
             say("  · your other machine (%s) has a key here too. To encrypt the handoffs between your machines, run on "
-                "each:  baton keys trust %s" % (", ".join(waiting), base_name(cfg["name"])))
+                "each with the latest baton:  baton keys trust %s" % (", ".join(waiting), base_name(cfg["name"])))
         if policy["paused"] and not cfg.get("lend_paused"):
             say("  · teammate runs are still paused on %s, set earlier or on another machine (baton lend --resume)" % root.name)
         return True
@@ -6013,7 +6430,7 @@ def cloud_turned_off(rules):
 def read_policy(store, who):
     try:
         pol = json.loads(sgit(store, "cat-file", "blob", "refs/baton-remote/%s/policy:policy.json" % who))
-    except (BatonError, ValueError):
+    except (BatonError, ValueError, RecursionError):
         return None
     return pol if isinstance(pol, dict) else None
 
@@ -6099,12 +6516,13 @@ def pickup_card(cfg, meta, brief, link=None):
     joiner = dict(cfg, name=meta["from"])
     if link:
         lines += ["", "**Pick it up: one line**", "", "```", join_line(joiner, link), "```", "",
+                  windows_join_line(joiner), "",
                   "It installs baton (if you don't have it), finds your clone of this repo or clones it, and puts %s's "
                   "branch, uncommitted changes and conversation in front of you. Already have baton? "
                   "`baton pull %s`" % (meta["from"], link)]
     else:
         lines += ["", "**Pick it up**", "1. Install baton (once): `%s`" % join_line(joiner),
-                  "2. In your clone of this repo: `baton pull --from %s`" % meta["from"]]
+                  "2. In your clone of this repo: `baton pull --from %s`" % meta["from"], "", windows_join_line(joiner)]
     lines += ["", "When you're done, `/handoff` in Claude (or `baton push`) sends it back to %s." % meta["from"], "",
               "Closing this PR stops sharing; baton won't reopen it."]
     return "\n".join(lines)
@@ -6193,8 +6611,12 @@ def cloud_wake_refusal(root, cfg, name):
         return "%s has paused runs for teammates" % name
     if cloud_turned_off(pol):
         return "%s turned it off (baton cloud unannounce)" % name
+    allowed = pol.get("cloud_pr_from") or []
+    who = base_name(cfg["name"])
+    if allowed and who not in allowed:
+        return "%s hasn't allowed %s to start this agent" % (name, who)
     caps = dict(pol.get("default") or {})
-    caps.update((pol.get("lend") or {}).get(base_name(cfg["name"])) or {})
+    caps.update((pol.get("lend") or {}).get(who) or {})
     limit = caps.get("runs_per_day")
     try:
         wakes = json.loads(cloud_wakes_file().read_text(encoding="utf-8"))
@@ -6310,8 +6732,10 @@ def cmd_lend(args):
         cfg["lend_paused"] = changed["paused"] = bool(args.pause)
         cfg["lend_paused_at"] = time.time()
     if args.who or args.ceiling is not None or args.pause or args.resume:
-        save_config(cfg)
         repos = policy_repos(cfg)
+        if args.pause or args.resume:
+            cfg["lend_pause_pending"] = ([str(r) for r in repos] or ["*"]) if args.pause else []
+        save_config(cfg)
         for root in repos:
             publish_policy(root, cfg, changed=changed)
         if not repos:
@@ -6321,7 +6745,10 @@ def cmd_lend(args):
     say("baton ▸ how much of your Claude usage teammates' night runs may use (baton watch)")
     repos = policy_repos(cfg)
     if any(paused_on(r, cfg) for r in repos) if repos else cfg.get("lend_paused"):
-        say("  PAUSED    no teammate runs at all, local or cloud (baton lend --resume)")
+        if pause_unpublished(cfg):
+            say("  PAUSED locally    cloud runs may still start until the pause is shared (retry: baton lend --pause)")
+        else:
+            say("  PAUSED    no teammate runs at all, local or cloud (baton lend --resume)")
     say("  ceiling   never run while your own usage is at %s%% or more" % cfg.get("lend_ceiling"))
     if usage:
         say("  you now   " + "  ".join("%s %d%%" % (w.replace("_", "-"), usage[w]["pct"]) for w in WINDOWS if w in usage))
@@ -6559,7 +6986,9 @@ def cmd_chat(args):
     say("baton ▸ chatting with %s's Claude through baton. Type a message and press Enter; it runs as the next turn"
         " (after any turn in progress). Ctrl-D to leave." % who)
     if not args.once:
-        t = threading.Thread(target=follow_loop, args=(root, cfg, who, args.interval), kwargs={"keep": True}, daemon=True)
+        output = sys.stdout
+        t = threading.Thread(target=follow_loop, args=(root, cfg, who, args.interval),
+                             kwargs={"keep": True, "out": lambda line: print(line, file=output, flush=True)}, daemon=True)
         t.start()
     else:
         follow_loop(root, cfg, who, args.interval, once=True)
@@ -6569,7 +6998,7 @@ def cmd_chat(args):
             continue
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = main(["ask", who, msg, "--cwd", str(root)])
+            rc = main(["ask", "--cwd", str(root), who, "--", msg])
         say("  → sent to %s%s" % (who, "" if rc == 0 else " (failed: %s)" % buf.getvalue().strip()[-200:]))
     return 0
 
@@ -6672,7 +7101,10 @@ def cmd_inbox(args):
     if args.action == "pick":
         try:
             rows = json.loads(last_f.read_text(encoding="utf-8"))
-            row = rows[int(args.n) - 1]
+            n = int(args.n)
+            if n < 1:
+                raise ValueError
+            row = rows[n - 1]
         except (OSError, ValueError, IndexError, TypeError):
             die("run `baton inbox` first, then `baton inbox pick <number>`.")
         os.chdir(row["repo"])
@@ -6688,6 +7120,8 @@ def cmd_inbox(args):
     last_f.write_text(json.dumps(rows), encoding="utf-8")
     if not rows:
         say("baton ▸ inbox empty: nothing waiting for you, nothing running.")
+        if not find_git_root(Path(os.getcwd())) and not policy_repos(cfg) and not repos_with_sessions():
+            say("  Run `baton inbox` once inside the shared repo so baton knows where to look.")
         return 0
     say("baton ▸ inbox")
     width = max(len(r["project"]) for r in rows)
@@ -6702,7 +7136,7 @@ def cmd_ask(args):
     cfg = load_config()
     who = slug(args.who)
     argv = ["push", "--as", "%s-ask" % cfg["name"], "--no-session", "--to", who, "--wake",
-            "--note", args.message]
+            "--note=" + args.message]
     if args.cwd:
         argv += ["--cwd", args.cwd]
     return main(argv)
@@ -6770,6 +7204,9 @@ def cmd_repo(args):
         return 0
     if not shutil.which("gh"):
         die("baton repo create needs the GitHub CLI: %s && gh auth login" % GH_INSTALL)
+    owner = gh_login()
+    if not owner:
+        die("couldn't verify your GitHub login. Run `gh auth login`, then retry `baton repo create` with the same options.")
     if not root or not git_ok("rev-parse", "--verify", "-q", "HEAD", cwd=cwd):
         if not root:
             git("init", "-q", cwd=cwd)
@@ -6791,7 +7228,6 @@ def cmd_repo(args):
     p = subprocess.run(steps[-1 - len(args.invite or [])], cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", errors="replace")
     if p.returncode != 0:
         die("gh repo create failed: %s" % scrub(p.stderr.strip()))
-    owner = subprocess.run(["gh", "api", "user", "-q", ".login"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip()
     say("baton ▸ created private repo %s/%s and pushed %s" % (owner, name, cwd))
     for user in args.invite or []:
         q = subprocess.run(["gh", "api", "-X", "PUT", "repos/%s/%s/collaborators/%s" % (owner, name, user),
@@ -6842,6 +7278,33 @@ def cmd_watch(args):
                     pass
 
 
+def watch_messages(store, root, names, metas, st):
+    """Yield new handoffs and asks, oldest first for each teammate's queued messages."""
+    before = st.get("handled", {}).copy()
+    for who in names:
+        if who not in metas:
+            continue
+        ref, meta = metas[who]
+        handled = st.get("handled", {})
+        if meta["created_ts"] <= handled.get(who, 0):
+            continue
+        messages = [(who, ref, meta)]
+        last = handled.get(who, before.get(base_name(who)))
+        if who.endswith("-ask") and last is not None and meta["created_ts"] > last:
+            try:
+                commits = sgit(store, "rev-list", "--first-parent", "--max-count=%d" % CHAIN_MAX, ref).splitlines()
+                for commit in commits[1:]:
+                    older = check_meta(json.loads(sgit(store, "cat-file", "blob", commit + ":meta.json")), who, root)
+                    if older["created_ts"] <= last:
+                        break
+                    if older["created_ts"] < meta["created_ts"]:
+                        messages.append((who, commit, older))
+                        meta = older
+            except (BatonError, ValueError):
+                pass
+        yield from reversed(messages)
+
+
 def _watch_loop(args, cfg, roots, names, claude_bin):
     say("baton ▸ watching %s for 'please continue' handoffs from %s (every %ss; Ctrl-C to stop)" % (
         ", ".join(str(r) for r in roots), ", ".join(names), args.interval))
@@ -6868,7 +7331,10 @@ def _watch_loop(args, cfg, roots, names, claude_bin):
             def save():
                 if not args.dry_run:
                     st_f.parent.mkdir(parents=True, exist_ok=True)
-                    st_f.write_text(json.dumps(st), encoding="utf-8")
+                    with tempfile.TemporaryDirectory(dir=str(st_f.parent)) as d:
+                        tmp = Path(d) / st_f.name
+                        tmp.write_text(json.dumps(st), encoding="utf-8")
+                        tmp.replace(st_f)
 
             tips = remote_tips(root, cfg, watch_names)
             if tips is None or (tips == st.get("tips") and not st.get("pending")):
@@ -6879,19 +7345,18 @@ def _watch_loop(args, cfg, roots, names, claude_bin):
             except BatonError as e:
                 say("baton: %s" % e, err=True)
                 continue
-            st["pending"] = False
+            st["pending"] = True
+
+            waiting = set()
 
             def wait(who, why):
-                st["pending"] = True
+                waiting.add(who)
                 if deferred_msg.get(who) != why:
                     deferred_msg[who] = why
                     say("baton ▸ %s's handoff is waiting: %s" % (base_name(who), why))
 
-            for who in watch_names:
-                if who not in metas:
-                    continue
-                meta = metas[who][1]
-                if meta["created_ts"] <= st.get("handled", {}).get(who, 0):
+            for who, ref, meta in watch_messages(store, root, watch_names, metas, st):
+                if who in waiting:
                     continue
                 base = base_name(who)
 
@@ -6921,7 +7386,7 @@ def _watch_loop(args, cfg, roots, names, claude_bin):
                         wait(who, "meant for your cloud agent; running it here if that didn't happen in 10 minutes")
                         continue
                     say("baton ▸ %s's cloud wake never happened, so your machine takes it" % base)
-                mine = dict(cfg, lend_paused=paused_on(root, cfg))     # maybe paused or resumed on your other machine
+                mine = run_config(root, cfg)
                 why = lend_refusal(mine, base) or system_busy(cfg)      # fresh checks right before running
                 if why:
                     wait(who, why)
@@ -6940,12 +7405,17 @@ def _watch_loop(args, cfg, roots, names, claude_bin):
                 ask = None
                 if who.endswith("-ask"):
                     try:
-                        ask = sgit(store, "cat-file", "blob", metas[who][0] + ":HANDOFF.md")
+                        ask = sgit(store, "cat-file", "blob", ref + ":HANDOFF.md")
                         if not ask.strip():
                             die("it's empty")
                     except BatonError as e:
                         wait(who, "can't read their message (%s)" % str(e).splitlines()[0])
                         continue
+                if (ask and not last and ref != metas[who][0] and not meant_for(metas[who][1], cfg["name"])
+                        and not (base in metas and meant_for(metas[base][1], cfg["name"]))):
+                    done("baton ▸ not running an earlier message from %s: there's no earlier run to continue, and their "
+                         "newest code is for someone else. Ask them to send it again" % base)
+                    continue
                 if args.dry_run:
                     say("baton ▸ %s %s (dry run: would start your Claude now)" % (
                         base, "sent a message" if ask else "handed off and asked to keep going"))
@@ -6962,7 +7432,7 @@ def _watch_loop(args, cfg, roots, names, claude_bin):
                 try:
                     result = run_night_shift(root, mine, run_who, run_meta, claude_bin, message=ask,
                                              resume=last if ask else None,
-                                             ref=metas[run_who][0] if run_who in metas else None, pull_from=pull_from)
+                                             ref=ref if run_who == who else metas[run_who][0], pull_from=pull_from)
                 except BatonError as e:
                     say("  couldn't run it: %s" % str(e).splitlines()[0])
                     notify("baton", "Night shift for %s couldn't run: %s" % (base, str(e).splitlines()[0]))
@@ -6981,6 +7451,7 @@ def _watch_loop(args, cfg, roots, names, claude_bin):
                     msg = "didn't run"
                 say("  %s  (log: %s)" % (msg, log))
                 notify("baton", "Night shift for %s: %s." % (base, "finished" if handed else msg[:80]))
+            st["pending"] = bool(waiting)
             save()
         if args.once:
             return 0
@@ -7031,15 +7502,21 @@ def announced_elsewhere(cfg):
     if cfg.get("cloud_pr_from") is not None:
         return False
     root = find_git_root(Path(os.getcwd()))
+    unchecked = False
     if root and private_enough(root, cfg):
         try:
             fetch_sessions(root, cfg)           # the rules as they are now
         except BatonError:
-            pass                                # as last fetched, then
+            unchecked = True                    # go by the rules as last fetched
     where = still_announced(cfg, [])
     if where:
         say("  ! your cloud agent still takes teammates' handoffs on %s: you turned that on from another machine. To turn "
-            "it off, run `baton cloud unannounce` inside your clone of it." % ", ".join(scrub_url(u) for u in where))
+            "it off, run `baton cloud unannounce` inside your clone of it.%s"
+            % (", ".join(scrub_url(u) for u in where),
+               " (As last checked: this repo couldn't be reached just now.)" if unchecked else ""))
+    elif unchecked:
+        say("  ! couldn't check whether your cloud agent still takes teammates' handoffs on this repo")
+        return None
     return bool(where)
 
 
@@ -7180,8 +7657,9 @@ If the user gave a pickup link (a handoff PR, a github.com/.../tree/baton/<name>
 
 
 def is_ours(cmd):
+    flags = re.I if sys.platform in ("win32", "darwin") else 0
     return str(SELF) in (cmd or "") or bool(
-        re.search(r"(^|[/\\])baton(\.exe)?['\"]?\s+(statusline|snapshot|push|hook)\b", cmd or "", re.I))
+        re.search(r"(^|[/\\])baton(\.exe)?['\"]?\s+(statusline|snapshot|push|hook)\b", cmd or "", flags))
 
 
 # A line every released version of each skill has: how baton tells its own file from one you wrote. Never reword them.
@@ -7247,12 +7725,23 @@ def install_claude(cfg):
     exe = shell_cmd(not_a_cache_copy(SELF))         # before anything is written
     settings = CLAUDE_HOME / "settings.json"
     data = json.loads(settings.read_text(encoding="utf-8")) if settings.exists() else {}
+    if cfg.get("chain_statusline") and not cfg.get("previous_statusline"):
+        for backup in sorted(settings.parent.glob("settings.json.baton-backup-*"), reverse=True):
+            try:
+                saved = json.loads(backup.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            line = saved.get("statusLine") if isinstance(saved, dict) else None
+            if isinstance(line, dict) and line.get("command") == cfg["chain_statusline"]:
+                cfg["previous_statusline"] = line
+                break
     if settings.exists():
         shutil.copy2(str(settings), str(settings.with_name("settings.json.baton-backup-%s" % now_stamp())))
 
     sl = data.get("statusLine") or {}
     if sl.get("command") and not is_ours(sl["command"]):
         cfg["chain_statusline"] = sl["command"]
+        cfg["previous_statusline"] = sl
     if is_ours(cfg.get("chain_statusline")):        # saved by an older baton on Windows: it would start itself
         cfg["chain_statusline"] = None
     data["statusLine"] = {"type": "command", "command": "%s statusline" % exe, "padding": 0}
@@ -7346,6 +7835,8 @@ def cmd_setup(args):
                         agent_skill(skills, agent, exe)
                 except (OSError, BatonError) as e:
                     say("  ! couldn't connect %s: %s" % (agent_name(agent), e))
+                    others.remove(agent)
+    if others:
         say("  ✓ connected %s: ask it to hand off or pick up (restart it first)" % ", ".join(agent_name(a) for a in others))
         if not with_claude and not cfg.get("agent"):
             cfg["agent"] = others[0]
@@ -7401,6 +7892,7 @@ def cmd_setup(args):
         "restart Claude Code (or reload the VS Code window), then " if with_claude else ""))
     say("  (in Claude Code, they type ! first):")
     say("    " + join_line(cfg, pickup_link(here, cfg) if here and remote_url(here, cfg["remote"]) else None))
+    say("    " + windows_join_line(cfg))
     return 0
 
 
@@ -7445,7 +7937,7 @@ def setup_continuation(cfg, args):
     if choice in (None, "off", "keep"):
         if on and choice != "off":
             say("  · %s stays on. To change that: baton setup --continue local|cloud|off" % on)
-        if choice is None and not announced_elsewhere(cfg) and not on:
+        if choice is None and announced_elsewhere(cfg) is False and not on:
             say("  · when %s runs out of usage, their work won't continue on your plan. To allow it: baton setup "
                 "--continue local|cloud"
                 % partner)
@@ -7742,6 +8234,8 @@ def try_continue(agent, path, cwd, sid):
 
 
 def cmd_try(args):
+    import signal
+
     if not has_git():
         die(NO_GIT)
     agent = try_agent(args.agent)
@@ -7790,6 +8284,7 @@ def cmd_try(args):
     say("  sandbox  %s  (shown as …; deleted at the end)" % box)
     say("  safe     two pretend machines in there; your repos, ~/.baton, keys and %s history aren't touched; "
         "no network" % AGENTS[agent][0])
+    previous = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:
         you, mate = box / me, box / TRY_MATE
         remote = box / "remote.git"
@@ -7888,6 +8383,7 @@ def cmd_try(args):
         say("\nbaton try ▸ stopped.")
         return 130
     finally:
+        signal.signal(signal.SIGTERM, previous)
         rmtree(box)
     took = time.monotonic() - t0
     say("\nbaton try ▸ done in %.0fs: pushed%s, picked up, handed back. Sandbox deleted." % (
@@ -7928,6 +8424,10 @@ def join_line(cfg, link=None):
     """The one line a teammate runs: installs baton, finds or clones the repo, and picks up your work."""
     line = "curl -fsSL %s | bash -s -- --partner %s" % (INSTALL_URL, cfg["name"])
     return line + (" --pickup %s" % shlex.quote(link) if link else "")
+
+
+def windows_join_line(cfg):
+    return "Windows: pipx install baton-handover, then in your clone of the repo: baton setup --partner %(name)s, then baton pull --from %(name)s" % cfg
 
 
 def parse_pickup_link(link):
@@ -8026,6 +8526,7 @@ def cmd_invite(args):
     line = join_line(cfg, pickup_link(here, cfg) if here else None)
     if not args.github:
         say(line)
+        say(windows_join_line(cfg), err=True)        # stdout stays the one line a shell can run
         if here:
             say("  (it installs baton, clones %s if they don't have it, and picks up your latest handoff)" % here.name,
                 err=True)
@@ -8044,6 +8545,7 @@ def cmd_invite(args):
     say("  1. They accept at https://github.com/%s/invitations (check spam, or open that link while signed in as %s)"
         % (slug_, user))
     say("  2. They run one line: it installs baton, clones the repo and picks up your work:\n       %s" % line)
+    say("       " + windows_join_line(cfg))
     try:
         states = json.loads(pr_state_file().read_text(encoding="utf-8"))
         num = next((v for k, v in states.items() if k.startswith(slug_ + ":")), None)
@@ -8087,6 +8589,9 @@ def cmd_update(args):
         for line in p.stdout.decode("utf-8", "replace").splitlines():
             if "SKILL.md" in line:              # a skill of yours it left alone, or an edited one it replaced
                 say(line)
+        if p.returncode:
+            die("updated baton, but setup failed. Run `baton install` again.\n%s" %
+                p.stderr.decode("utf-8", "replace").strip())
     return 0
 
 
@@ -8095,21 +8600,41 @@ def cmd_uninstall(args):
     settings = CLAUDE_HOME / "settings.json"
     if settings.exists():
         data = json.loads(settings.read_text(encoding="utf-8"))
-        shutil.copy2(str(settings), str(settings.with_name("settings.json.baton-backup-%s" % now_stamp())))
-        if is_ours((data.get("statusLine") or {}).get("command")):
+        changed = is_ours((data.get("statusLine") or {}).get("command"))
+        if changed:
             if cfg.get("chain_statusline"):
-                data["statusLine"] = {"type": "command", "command": cfg["chain_statusline"]}
+                previous = cfg.get("previous_statusline") or {}
+                data["statusLine"] = dict(previous, type="command", command=cfg["chain_statusline"])
             else:
                 data.pop("statusLine", None)
         hooks = data.get("hooks", {})
         for event in list(hooks):
-            for grp in hooks[event]:
-                grp["hooks"] = [h for h in grp.get("hooks", []) if not is_ours(h.get("command"))]
-            hooks[event] = [g for g in hooks[event] if g.get("hooks")]
-            if not hooks[event]:
+            before_event = list(hooks[event])
+            for grp in before_event:
+                before = grp.get("hooks", [])
+                keep = [h for h in before if not is_ours(h.get("command"))]
+                if len(keep) == len(before):
+                    continue
+                changed = True
+                if keep:
+                    grp["hooks"] = keep
+                else:
+                    hooks[event].remove(grp)
+            if not hooks[event] and before_event:
                 del hooks[event]
-        settings.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        if changed:
+            shutil.copy2(str(settings), str(settings.with_name("settings.json.baton-backup-%s" % now_stamp())))
+            settings.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     claude_skills(shell_cmd(SELF), remove=True)
+    exe = baton_command()
+    for agent, path, kind, skills in connect_targets():
+        if path.exists():
+            try:
+                write_mcp_config(path, kind, agent, exe, remove=True, uninstall=True)
+            except (OSError, ValueError, BatonError) as e:
+                say("  ! couldn't disconnect %s: %s" % (agent_name(agent), e))
+        if skills is not None and read_skill(skills, "baton")[1]:
+            agent_skill(skills, agent, exe, remove=True)
     say("baton ▸ removed hooks, statusline and skills. Config and backups stay in %s." % BATON_HOME)
     return 0
 
@@ -8147,7 +8672,8 @@ def confirm_private(cfg, on):
         die("run `baton init --private` inside the repo you're confirming.")
     url = remote_url(root, cfg["remote"])
     if not url:
-        die("no git remote '%s' in %s (set one, or `baton init --remote <name>`)." % (cfg["remote"], root))
+        die("no git remote '%s' in %s. Add one with `git remote add %s <private-repo-url>`."
+            % (cfg["remote"], root, shell_quote(cfg["remote"])))
     p = _run_git(["remote", "get-url", "--push", cfg["remote"]], root, None, None, None, True)
     push_url = p.stdout.strip() or url
     key = private_key(push_url)
@@ -8261,7 +8787,7 @@ def gemini_home():
 
 
 def _jsonl_rows(raw):
-    for line in (raw or "").splitlines():
+    for line in (raw or "").split("\n"):
         line = line.strip()
         if line.startswith("{"):
             try:
@@ -8340,8 +8866,8 @@ def read_session_raw(path):
         r = subprocess.run([z, "-dc", str(p)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
         if r.returncode:
             raise BatonError("couldn't decompress %s" % p.name)
-        return r.stdout.decode("utf-8", "replace")
-    raw = p.read_text(encoding="utf-8", errors="replace")
+        return r.stdout.decode("utf-8-sig", "replace")
+    raw = p.read_text(encoding="utf-8-sig", errors="replace")
     if p.suffix == ".jsonl" and raw and not raw.endswith("\n"):
         raw = raw[:raw.rfind("\n") + 1]          # the tool may be mid-write: drop the unfinished last line
     return raw
@@ -8413,7 +8939,7 @@ def codex_meta(path):
         if str(path).endswith(".zst"):
             first = read_session_raw(path).split("\n", 1)[0]
         else:
-            with open(str(path), encoding="utf-8", errors="replace") as f:
+            with open(str(path), encoding="utf-8-sig", errors="replace") as f:
                 first = f.readline()
         row = json.loads(first)
         if isinstance(row, dict) and row.get("type") == "session_meta":
@@ -8436,12 +8962,11 @@ def codex_sessions(root):
 
 
 def turns_from_codex(raw, scrub=str):
-    turns, pending, saw_items = [], {}, False
+    turns, pending = [], {}
     rows = list(_jsonl_rows(raw))
     for row in rows:
         if row.get("type") != "response_item":
             continue
-        saw_items = True
         p, ts = row.get("payload") or {}, row.get("timestamp")
         kind = p.get("type")
         if kind == "message" and p.get("role") in ("user", "assistant"):
@@ -8463,7 +8988,7 @@ def turns_from_codex(raw, scrub=str):
             elif isinstance(out, list):
                 out = "\n".join(x.get("text") or "" for x in out if isinstance(x, dict))
             pending[p["call_id"]]["output"] = _clip_ends(out, 2000)
-    if not saw_items:          # older rollouts: the event stream has the messages
+    if not turns:          # older rollouts: the event stream has the messages
         for row in rows:
             p = row.get("payload") or {}
             if row.get("type") == "event_msg" and p.get("type") in ("user_message", "agent_message"):
@@ -8539,7 +9064,8 @@ def turns_from_gemini(raw, scrub=str):
         if m.get("type") not in ("user", "gemini"):
             continue
         text = _gemini_text(m.get("content")).strip()
-        if m["type"] == "user" and text.startswith(("/", "?", "<session_context>", "<hook_context>")):
+        if m["type"] == "user" and (text.startswith(("?", "<session_context>", "<hook_context>"))
+                                    or re.match(r"^/[^/\s]*(?:\s|$)", text)):
             continue
         tools = []
         for tc in m.get("toolCalls") or []:
@@ -8769,7 +9295,7 @@ def converted_turns(meta, raw, who):
     return prepare_turns(read_turns(fmt, raw), CONVERTED_NOTE % (who, agent_name(AGENT_OF_FORMAT.get(fmt, "claude"))))
 
 
-def install_for_agent(target, root, meta, raw, who):
+def install_for_agent(target, root, meta, raw, who, undo=None):
     """Put a handed-over conversation where `target` (codex or gemini) looks for sessions, converting it if it came
     from another tool. Returns (session id, file written, command that resumes it)."""
     s, src = meta["session"], meta.get("src") or {}
@@ -8787,6 +9313,8 @@ def install_for_agent(target, root, meta, raw, who):
         else:
             text = codex_session_text(converted_turns(meta, raw, who), sid, dest)
         same = sorted((codex_home() / "sessions").rglob("rollout-*%s.jsonl" % sid)) if (codex_home() / "sessions").is_dir() else []
+        if len(same) > 1:
+            die("multiple Codex rollouts for session %s. Move the extra copies out of the sessions folder." % sid)
         path = same[0] if same else codex_session_path(sid)
         cmd = "cd %s && codex resume %s" % (shell_quote(dest), sid)
     elif target == "gemini":
@@ -8801,10 +9329,15 @@ def install_for_agent(target, root, meta, raw, who):
     else:
         raise BatonError("baton can't write %s sessions" % agent_name(target))
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists() and path.read_text(encoding="utf-8", errors="replace") != text:
+    if path.exists() and path.read_bytes() != text.encode("utf-8"):
         bk = BATON_HOME / "backups" / project_key(root) / "replaced"
         bk.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(str(path), str(bk / ("%s-%s" % (snap_stamp(), path.name))))
+        backup = bk / ("%s-%s" % (snap_stamp(), path.name))
+        shutil.copy2(str(path), str(backup))
+        if undo is not None:
+            undo["transcript"] = {"path": str(path), "existed": True, "backup": str(backup),
+                                  "digest": "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest(), "side": {}}
+            save_undo(root, undo)
     write_lf(path, text)
     return sid, path, cmd
 
@@ -9540,6 +10073,8 @@ def mcp_call(name, a, client):
         return "cwd %s isn't a folder on this machine." % cwd, True
     agent = agent_key(a.get("agent") or client.get("agent") or "any")
     if name == "baton_handoff":
+        if not isinstance(a.get("preview", True), bool):
+            return "preview must be true or false.", True
         fd, tmp = tempfile.mkstemp(prefix="baton-brief-", suffix=".md")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(mcp_brief(a))
@@ -9560,7 +10095,8 @@ def mcp_call(name, a, client):
     if name == "baton_pickup":
         argv = ["pull"] + (["--from", a["from"]] if a.get("from") else [])
         if a.get("preview"):
-            return mcp_run(argv + ["--preview", "--cwd", cwd], cwd)[0], False
+            text, rc = mcp_run(argv + ["--preview", "--cwd", cwd], cwd)
+            return text, rc != 0
         text, rc = mcp_run(argv + ["--into", agent if agent in AGENTS else "any", "--no-launch", "--briefing", "--cwd", cwd], cwd)
         if rc == 0:
             root = find_git_root(Path(cwd))
@@ -9602,6 +10138,8 @@ def mcp_handle(msg, client):
     elif method in ("resources/list", "resources/templates/list", "prompts/list"):
         result = {{"resources/list": "resources", "prompts/list": "prompts"}.get(method, "resourceTemplates"): []}
     elif method == "tools/call":
+        if not isinstance(params, dict):
+            return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "expected an object for params"}}
         name = params.get("name")
         if name not in [t["name"] for t in MCP_TOOLS]:
             return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "unknown tool: %s" % name}}
@@ -9717,32 +10255,45 @@ def agent_installed(agent, cfg_file):
     return cfg_file.parent.is_dir() or bool(cli and shutil.which(cli))
 
 
-TOML_BLOCK_RX = re.compile(r"(?ms)^\[mcp_servers\.baton\]\n.*?(?=^\[|\Z)")
+TOML_BLOCK_RX = re.compile(r"(?ms)^\[mcp_servers\.baton\][ \t]*(?:#[^\n]*)?(?:\n|\Z).*?(?=^\[|^[ \t]+\[{1,2}[ \t]*[A-Za-z0-9_\"\'-]|\Z)")
 
 
-def write_mcp_config(path, kind, agent, exe, remove=False):
+def write_mcp_config(path, kind, agent, exe, remove=False, uninstall=False):
     """Add (or remove) baton's MCP server in one tool's config, keeping everything else and a backup."""
     # These tools start the server without a shell: on Windows that needs a real .exe, so a script goes via Python
     cmd, argv = ((sys.executable, [exe, "mcp"]) if ON_WINDOWS and not str(exe).lower().endswith(".exe")
                  else (exe, ["mcp"]))
     old = path.read_text(encoding="utf-8") if path.exists() else ""
     if kind == "toml":
-        new = TOML_BLOCK_RX.sub("", old).rstrip("\n")
+        block = "[mcp_servers.baton]\ncommand = %s\nargs = %s\n" % (json.dumps(cmd), json.dumps(argv))
+        if uninstall:
+            match = TOML_BLOCK_RX.search(old)
+            lines = match.group().splitlines() if match else []
+            if [line for line in lines if line.strip() and not line.lstrip().startswith("#")] != block.splitlines():
+                return False
+
+        def keep_comments(match):
+            return "".join(line for line in match.group().splitlines(True) if line.lstrip().startswith("#"))
+
+        new = TOML_BLOCK_RX.sub(keep_comments, old).rstrip("\n")
         if not remove:
-            new += ("\n\n" if new else "") + "[mcp_servers.baton]\ncommand = %s\nargs = %s\n" % (
-                json.dumps(cmd), json.dumps(argv))
+            new += ("\n\n" if new else "") + block
         new = new + "\n" if new and not new.endswith("\n") else new
     else:
         try:
             data = json.loads(old) if old.strip() else {}
         except ValueError:
             raise BatonError("%s isn't valid JSON, so baton left it alone" % path)
+        if not isinstance(data, dict) or not isinstance(data.get("mcpServers", {}), dict):
+            raise BatonError("%s must contain a JSON object with mcpServers as an object, so baton left it alone" % path)
         servers = data.setdefault("mcpServers", {})
+        entry = {"command": cmd, "args": argv}
+        if agent == "copilot":
+            entry.update({"type": "local", "tools": ["*"]})
+        if uninstall and servers.get("baton") != entry:
+            return False
         servers.pop("baton", None)
         if not remove:
-            entry = {"command": cmd, "args": argv}
-            if agent == "copilot":
-                entry.update({"type": "local", "tools": ["*"]})
             servers["baton"] = entry
         elif not servers:
             data.pop("mcpServers")
@@ -10071,18 +10622,32 @@ def main(argv=None):
             os.chmod(str(BATON_HOME), 0o700)
         except OSError:
             pass
+    previous = None
+    if args.fn in (cmd_push, cmd_pull, cmd_undo) and threading.current_thread() is threading.main_thread():
+        import signal
+        previous = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:
         return args.fn(args) or 0
     except BatonError as e:
         say("baton: %s" % e, err=True)
         return 1
-    except FileNotFoundError as e:      # not a BatonError: code that carries on after one would blame something else
-        if e.filename not in ("git", None) or has_git():      # Windows doesn't say which program
-            raise
-        say("baton: %s" % NO_GIT, err=True)
+    except OSError as e:
+        if isinstance(e, FileNotFoundError) and e.filename in ("git", None) and not has_git():
+            say("baton: %s" % NO_GIT, err=True)
+            return 1
+        if not e.filename and e.errno not in (errno.ENOSPC, errno.EACCES, errno.EPERM, errno.EROFS):
+            raise                           # not about a file (a broken pipe, the network): don't guess
+        reason = e.strerror or str(e)
+        if e.filename:
+            reason += " (%s)" % e.filename
+        hint = "Free up disk space" if e.errno == errno.ENOSPC else "Check the path and permissions"
+        say("baton: %s. %s and retry `baton %s` with the same options." % (reason, hint, args.cmd), err=True)
         return 1
     except KeyboardInterrupt:
         return 130
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == "__main__":

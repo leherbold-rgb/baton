@@ -1,7 +1,99 @@
 # Changelog
 
-## Unreleased
+## 0.13.1
 
+Pull and undo keep your own work in many more cases, conversations keep their order when they move between tools, and
+redaction and encryption close several gaps.
+
+- **`baton pull` and `baton undo` stop during an unfinished merge, rebase, cherry-pick or revert**, so your conflict resolutions are kept, even with `--force`.
+- **A push whose code is refused no longer sends the conversation on its own.**
+- **Undo brings back your own changes even if another worktree of the repo stashes something at the same moment.**
+- **Two key upgrades at once can't lose the old key**, so handoffs already sent to you still open.
+- **Stopping push, pull or undo with SIGTERM cleans up** the temporary copies of the handoff.
+- **Your Git hooks no longer run during a handoff**, so a failing hook can't stop one halfway.
+- **Undo restores a file name whose capital letters changed** on macOS and Windows.
+- **Pull warns when only Git LFS pointers arrived** and names the files to ask for.
+- **Push warns when a teammate's last handoff used a key they haven't published**, because that computer may not be able to read your reply.
+- **`baton lend --pause` says when cloud runs may still start** because the pause hasn't reached the remote.
+- **With two Claude Code conversations under one ID, push picks the one from this repo** or asks which. Pull no longer overwrites one of two Codex conversations with the same ID.
+- **Conversations saved with a UTF-8 byte-order mark keep their first message.**
+- **`baton uninstall` also removes the MCP servers and skills it added to other tools**, and restores your status line after an upgrade from 0.13.0 if a backup has it.
+- **Connecting Codex keeps your comments** above the next table in its config.
+- **Suggested commands keep your options:** the sender, the tool, `--no-code` and Windows quoting. After you trust a new machine, baton reminds you to send again.
+- **A slow fetch or push says which one timed out.**
+- **Redaction keeps `%DB_PASSWORD%` placeholders in URLs.**
+- **Damaged lending history no longer resets usage limits.** Baton stops and names the file to check.
+- **A `keep_backups` in config.json that isn't a whole number now says so** instead of crashing.
+- **Re-exporting a package leaves hard-linked backups alone:** it stops and asks for an empty folder.
+- **Cloud runs stop when you lend a teammate zero 5-hour or weekly usage.**
+- **`baton wake` and `push` won't use a saved cloud token if its owner's announced list leaves you out.** To cut a token off, regenerate it.
+- **`baton wake` stops if it can't fetch your teammate's latest rules**, so it won't miss a new pause.
+- **Windows snapshots made without the Git index** keep edits to tracked files in subfolders even when their names match an exclusion for untracked files.
+- **Session backups made on Windows** preserve subfolders for subagent conversations when restored on macOS or Linux.
+- **Uninstall leaves Claude settings untouched** when there are no baton hooks or status line to remove.
+- **`baton try` cleans up its sandbox** when stopped with SIGTERM.
+- **A missing or public remote, and a branch with your own commits, now say what to do next.**
+- **The public-repo check looks at where you push**, when a remote fetches from one GitHub repo and pushes to another.
+- **`baton verify --yes` shows a new teammate's command first,** once you've been shown someone else's here.
+- **Pull no longer looks into another repository** when their code puts a link where a submodule was.
+- **Undo stops while a pull is still running in the same folder**, so your uncommitted changes can be restored once it finishes.
+- **Push and undo work in repos with very long folder names.**
+- **Push suggests the closest teammate when you mistype `--to`,** and warns even when encryption is off or `age` is missing.
+- **Redaction no longer damages nested JSON with `true` or `null`, `Optional[str]` annotations or `%(password)s` placeholders.**
+- **Setup and handoffs work when your Git identity is set only in the repo.**
+- **Connecting or removing baton keeps an indented table after its Codex config block.**
+- **With git older than 2.41, a sparse checkout refuses a pull whose uncommitted changes add files,** because it can't tell whether they would be checked out.
+- **Pull tells you when a handoff is already here** and skips the extra stash if your code and conversation still match. Add `--force` to pull it again.
+- **An empty pull tells you to ask your teammate to run `baton push`.**
+- **Pull shows where it saved the subagent files** alongside the saved conversation path.
+- **Ctrl-C at “Send it?” confirms that nothing was sent.**
+- **Teammates on Windows now see their own install line:** pipx, then setup and pull.
+- **Push stops if `age` is missing and you name a teammate whose key you trust**, instead of sending in the open.
+- **A push to everyone stops when a teammate's key changes**, even if another teammate can still read the handoff.
+- **`baton keys trust` refuses a key ending for a teammate** instead of ignoring it.
+- **Keys in tool logs are hidden even next to invalid UTF-8.** So are passwords like `StrongPass123!` in environment dumps and letters-only passwords in database URLs.
+- **Conversion between tools no longer drops messages** that contain Unicode line separators, Gemini requests starting with a path, or Codex turns behind unknown records.
+- **The MCP server sends only on `preview: false`**, survives bad parameters and reports a failed preview as an error.
+- **New files matching your exclusions stay out even when Git sees a rename.**
+- **Pull and undo keep the right branch when a tag has the same name.**
+- **`baton inbox pick` rejects zero and negative numbers.**
+- **Pull stops before a sparse checkout can silently drop incoming edits.**
+- **Push warns about untracked nested repositories and leaves them out**, and handles thousands of excluded files.
+- **`baton export -o` leaves existing files alone**, and `baton uninstall` restores your whole status line.
+- **A human relay step waits for the person**, and an agent step wakes its registered cloud routine without `--wake`.
+- **`baton watch` survives a full disk** without repeating runs, and picks up messages left behind by an interrupted run.
+- **Chat shows live replies while you send**, and sends lines like `--help`.
+- **Connect leaves broken agent settings alone**, and setup lists only tools that connected.
+- **`baton update` says when the install failed.**
+- **On a Mac without the Command Line Tools, the installer stops early** and names the command to run.
+- **The command reference shows the arguments commands need,** for cloud runs, package export, wake notes and lending limits.
+- **A damaged list of trusted keys no longer makes baton accept a changed key.** Push stops instead of encrypting to it, and says how to check the keys again.
+- **Two first runs at the same time now use the same encryption key.** A run during a key upgrade waits for the new key.
+- **`baton ask` messages sent back to back during a run now run oldest first**, not only the last one. A handoff sent between them still replaces the earlier ones.
+- **`baton undo` restores a Codex or Gemini conversation replaced by a pull.** It also saves any turns you added since the pull.
+- **Push warns about local submodule changes and continues the handoff.** Uncommitted submodule pointer moves are left out of the snapshot.
+- **Pull shows the Git command to update submodules whose checkouts differ from the restored commit.** Pull and undo leave their working directories alone.
+- **Baton shows a progress message when preparing a conversation file of 10 MiB or more.**
+- **`baton verify --yes` shows the command again if it can't read the previous record.** Run it again to approve the command.
+- **An unpublished `baton lend --pause` stays in force here even if another computer's clock runs ahead.**
+- **On Linux, setup leaves hooks for programs named `Baton` alone.**
+- **The watcher uses the tighter of your local and published lending limits for each teammate.**
+- **Package export stops before writing if a package file is a symbolic link.**
+- **`baton repo create` checks your GitHub login before changing your project.**
+- **Baton tells you when it runs out of space or can't access a folder.** A failed write keeps your previous
+  undo record intact, and push warns if it can't read any entries in a JSONL conversation.
+- **When a computer can't open a conversation, the suggested retry keeps your `--into` choice.** If a resend
+  reaches only you, baton tells you which teammates need another copy.
+- **Baton reminds you to check with your teammate before trusting a new machine.** The instructions for trusting
+  your own computers also say to use the latest baton on each.
+- **`baton gate` stops a cloud run if the request is empty or unreadable.**
+- **`baton setup` says when it couldn't check whether your cloud agent is still taking handoffs** after a failed fetch.
+- **`baton pull` and `baton undo` back up ignored files, folders and conversation files before replacing them.** Both leave symlink targets alone. Undo also checks for staged edits.
+- **An empty `baton inbox` tells you where to start.** If you're outside a repo and baton knows no projects yet,
+  it suggests running `baton inbox` once inside the shared repo.
+- **A briefing keeps what the AI said between commands** when shortening a long turn already moved between tools.
+- **`baton undo` names only stashes from this worktree.** After an interrupted pull it points you to the previous
+  conversation backup, and when you continue an imported conversation it saves the subagent files before removing them.
 - **A conversation picked up in another tool now reads in the order it happened.** Moving between Claude Code, Codex and
   Gemini CLI used to put everything the AI said in a turn first, then all its commands and their output below. Now each
   command sits where it was run, in both directions, and in `baton view` and the briefing too. A conversation
