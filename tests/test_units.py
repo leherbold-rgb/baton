@@ -670,6 +670,8 @@ class InboxAndUndo(unittest.TestCase):
         self.assertIn("Case", os.listdir(root))
         self.assertEqual((root / "Case").read_bytes(), b"same")
 
+    # A real Git LFS set up on this machine would answer instead of the stand-in below.
+    @mock.patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
     def test_pull_warns_when_only_an_lfs_pointer_arrives(self):
         root = self.init_repo()
         (root / ".gitattributes").write_text("*.bin filter=lfs\n")
@@ -1141,7 +1143,8 @@ class InboxAndUndo(unittest.TestCase):
         (side / "folder").symlink_to(self.root, target_is_directory=True)
         self.undo(path=str(chat), existed=False, digest=baton.file_digest(chat), side={})
         for name in ("missing", "folder"):
-            self.assertTrue(any(p.is_symlink() for p in (baton.BATON_HOME / "backups").rglob(name)))
+            # rglob(name) skips broken links on Python 3.8
+            self.assertTrue(any(p.name == name and p.is_symlink() for p in (baton.BATON_HOME / "backups").rglob("*")))
 
     def test_import_and_undo_leave_a_linked_conversation_target_alone(self):
         outside = self.root / "outside"
