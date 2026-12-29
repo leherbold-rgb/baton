@@ -1467,6 +1467,8 @@ def remote_host(url):
     m = re.match(r"^[a-z][a-z0-9+.\-]*://(?:[^/@]*@)?([^/:]+)", url or "", re.I)
     if m:
         return None if url.lower().startswith("file://") else m.group(1).lower()
+    if ON_WINDOWS and re.match(r"^[a-z]:", url or "", re.I):
+        return None         # a drive letter, as git reads it there, even while that drive isn't connected
     m = re.match(r"^(?:[^/@:]+@)?([^/:]+):(?!/)", url or "")       # scp-like: git@host:org/repo
     return m.group(1).lower() if m and not os.path.exists(url) else None
 

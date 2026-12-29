@@ -469,6 +469,10 @@ class Security(unittest.TestCase):
         self.assertEqual(baton.remote_host("ssh://git@gitlab.com/a/b"), "gitlab.com")
         self.assertIsNone(baton.remote_host("/srv/git/repo.git"))
         self.assertIsNone(baton.remote_host("file:///srv/git/repo.git"))
+        for windows in (True, False):       # a drive that isn't connected is still a folder there; elsewhere x: is a host
+            with mock.patch.object(baton, "ON_WINDOWS", windows):
+                self.assertEqual(baton.remote_host("X:\\git\\repo.git"), None if windows else "x")
+                self.assertEqual(baton.remote_host("git@github-work:org/repo.git"), "github-work")
 
     def test_scrub_hides_credentials(self):
         msg = "fatal: unable to access 'https://x-access-token:ghs_abcdefghijklmnopqrstuvwxyz0123456789@github.com/a/b/'"
@@ -679,7 +683,7 @@ class InboxAndUndo(unittest.TestCase):
         baton.git("commit", "-qm", "base", cwd=root)
         pointer = ("version https://git-lfs.github.com/spec/v1\n"
                    "oid sha256:d4e4877bac978b7952f0d544fc52ebff5411d351d129f1f056fa43f11da9af2b\nsize 8\n")
-        (root.parent / "pointer").write_text(pointer)
+        (root.parent / "pointer").write_bytes(pointer.encode())     # write_text would end lines with CRLF on Windows
         baton.git("config", "filter.lfs.clean", "cat >/dev/null && cat ../pointer", cwd=root)
         file = root / "data.bin"
         file.write_text("payload\n")
@@ -750,10 +754,12 @@ class InboxAndUndo(unittest.TestCase):
     def test_many_excluded_files(self):
         root = self.init_repo()
         baton.git("commit", "--allow-empty", "-qm", "base", cwd=root)
-        for i in range(11000):
-            (root / (str(i) + "x" * 195 + ".pem")).touch()
+        # More names than fit on one command line: 32 KB on Windows (where a path stops at 260 characters), up to 2 MB elsewhere
+        count, pad = (1000, 100) if os.name == "nt" else (11000, 195)
+        for i in range(count):
+            (root / (str(i) + "x" * pad + ".pem")).touch()
         code = baton.snapshot_code(root, dict(baton.load_config(), exclude_untracked=["*.pem"]))
-        self.assertEqual(len(code["skipped"]), 11000)
+        self.assertEqual(len(code["skipped"]), count)
         self.assertEqual(code["head"], code["wip"])
 
     @unittest.skipIf(os.name == "nt", "needs symlinks")
@@ -815,7 +821,7 @@ class InboxAndUndo(unittest.TestCase):
         baton.git("config", "submodule.recurse", "true", cwd=root)
         (root / "mine").write_text("mine")
         notes = baton.restore_code(root, code, "leo", False)
-        self.assertIn("git submodule update --init -- 'my lib'", " ".join(notes))
+        self.assertIn("git submodule update --init -- " + baton.shell_quote("my lib"), " ".join(notes))
         self.assertEqual(baton.position(root)[1], code["head"])
         self.assertEqual((lib / "new").read_text(), "private")
         self.assertEqual((root / "incoming").read_text(), "other work")
@@ -1382,7 +1388,7 @@ class AnyAgent(unittest.TestCase):
             for name in ("a", "b"):
                 path = Path(d) / "sessions" / name / ("rollout-1-%s.jsonl" % self.SID)
                 path.parent.mkdir(parents=True)
-                path.write_text(baton.codex_session_text(self.TURNS, self.SID, str(path.parent)))
+                path.write_text(baton.codex_session_text(self.TURNS, self.SID, str(path.parent)), encoding="utf-8")
             meta = {"session": {"id": self.SID, "format": "codex-rollout-jsonl"}}
             with self.assertRaisesRegex(baton.BatonError, "multiple"):
                 baton.install_for_agent("codex", Path(d), meta, baton.codex_session_text([], self.SID, d), "bob")
@@ -1396,7 +1402,7 @@ class AnyAgent(unittest.TestCase):
                 repo.mkdir()
                 path = baton.projects_dir() / baton.encode_project(repo) / (self.SID + ".jsonl")
                 path.parent.mkdir(parents=True)
-                path.write_text(baton.claude_session_text(self.TURNS, self.SID, str(repo)))
+                path.write_text(baton.claude_session_text(self.TURNS, self.SID, str(repo)), encoding="utf-8")
                 os.utime(path, (100 + i, 100 + i))
                 paths.append(path)
             self.assertEqual(baton.find_transcript(root / "here", self.SID), paths[0])
@@ -3566,7 +3572,7 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.git(self.d, "init", "-q", "--bare", str(self.remote))
         seed = self.d / "seed"
         self.git(self.d, "init", "-q", str(seed))
-        (seed / "a.txt").write_text("one\n")
+        (seed / "a.txt").write_bytes(b"one\n")
         self.git(seed, "add", "-A")
         self.git(seed, "commit", "-qm", "init")
         self.git(seed, "push", "-q", str(self.remote), "HEAD:refs/heads/main")

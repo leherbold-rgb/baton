@@ -29,6 +29,7 @@ redaction and encryption close several gaps.
 - **Cloud runs stop when you lend a teammate zero 5-hour or weekly usage.**
 - **`baton wake` and `push` won't use a saved cloud token if its owner's announced list leaves you out.** To cut a token off, regenerate it.
 - **`baton wake` stops if it can't fetch your teammate's latest rules**, so it won't miss a new pause.
+- **On Windows, a shared repo on a drive that isn't connected** is no longer mistaken for a server that baton can't confirm is private.
 - **Windows snapshots made without the Git index** keep edits to tracked files in subfolders even when their names match an exclusion for untracked files.
 - **Session backups made on Windows** preserve subfolders for subagent conversations when restored on macOS or Linux.
 - **Uninstall leaves Claude settings untouched** when there are no baton hooks or status line to remove.
