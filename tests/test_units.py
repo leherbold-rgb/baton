@@ -4738,6 +4738,23 @@ class SetupPublishesYourKey(unittest.TestCase):
             self.baton(desk, "pull", "--mine", "--force", *into, ok=False, BATON_CRASH_AT="pull:after-import")
             self.assertIn(baton.NOT_IN_THE_OPEN, self.baton(desk, "push", *push, "--yes", ok=False))
 
+    def test_undo_back_to_an_encrypted_conversation_keeps_it_private(self):
+        """A later copy in the open used to make baton forget that the one undo brings back came encrypted."""
+        laptop, desk = self.clone("laptop"), self.clone("desk")
+        for app in (laptop, desk):
+            self.baton(app, "setup", "--name", "sam")
+        self.work(laptop)
+        self.approve_machine(laptop, desk)
+        push = ("push", "--session", self.SID, "--yes")
+        for into, back in (((), ("--session", self.SID)), (("--into", "codex", "--no-launch"), ("--agent", "codex"))):
+            shutil.rmtree(str(desk.parent / ".baton" / "state"), ignore_errors=True)
+            self.baton(laptop, *push)
+            self.baton(desk, "pull", "--mine", "--force", *into)
+            self.baton(laptop, *push, BATON_ENCRYPT="off")
+            self.baton(desk, "pull", "--mine", "--force", *into)
+            self.baton(desk, "undo")
+            self.assertIn(baton.NOT_IN_THE_OPEN, self.baton(desk, "push", *back, "--yes", ok=False))
+
     def test_a_handoff_counts_as_encrypted_unless_its_plainly_not(self):
         for found, meta, want in ((False, {}, True), (False, {"encrypted": {"to": []}}, True),     # git couldn't say
                                   (True, {"encrypted": {"to": []}}, True), (True, {}, False)):

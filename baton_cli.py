@@ -3983,7 +3983,7 @@ def apply_pull(args, cfg, root, store, ref, meta, who, brief, code, preview, bac
                                    "side_all": side_files(imported)})
         st = load_state(sid)
         st.update({"pulled_ts": meta.get("created_ts"), "pulled_from": who, "held_by": None,
-                   "came_encrypted": sealed})
+                   "came_encrypted": sealed or bool(st.get("came_encrypted"))})     # undo can bring back the encrypted one
         save_state(sid, st)
         pend = BATON_HOME / "pending"
         pend.mkdir(parents=True, exist_ok=True)
@@ -4080,7 +4080,7 @@ def hand_to_other_agent(root, store, ref, meta, who, brief, notes, target, launc
             crash_point("pull:after-import")
             st = load_state(native[0])      # so handing it back isn't mistaken for a clash with the sender
             st.update({"pulled_ts": meta.get("created_ts"), "pulled_from": who, "held_by": None,
-                       "came_encrypted": sealed})
+                       "came_encrypted": sealed or bool(st.get("came_encrypted"))})     # undo can bring back the encrypted one
             save_state(native[0], st)
             src =agent_name(AGENT_OF_FORMAT.get(session_format(meta), "claude"))
             tick("conversation", "%s session %s%s" % (agent_name(target), short(native[0]),

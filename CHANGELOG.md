@@ -8,6 +8,7 @@ redaction and encryption close several gaps.
 - **`baton pull` and `baton undo` stop during an unfinished merge, rebase, cherry-pick or revert**, so your conflict resolutions are kept, even with `--force`.
 - **A push whose code is refused no longer sends the conversation on its own.**
 - **Undo brings back your own changes even if another worktree of the repo stashes something at the same moment.**
+- **A conversation that once came to you encrypted stays private**, even if a later copy arrived unencrypted and you undo that pull.
 - **Two key upgrades at once can't lose the old key**, so handoffs already sent to you still open.
 - **Stopping push, pull or undo with SIGTERM cleans up** the temporary copies of the handoff.
 - **Your Git hooks no longer run during a handoff**, so a failing hook can't stop one halfway.
