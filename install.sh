@@ -13,7 +13,7 @@ REF="${BATON_REF:-main}"   # a release tag (e.g. v0.5.0) pins the version; cloud
 APP="${BATON_APP:-$HOME/.baton/app}"
 BIN="${BATON_BIN_DIR:-$HOME/.local/bin}"
 
-need() { command -v "$1" >/dev/null 2>&1 || { echo "baton needs $1 - install it with: $2" >&2; exit 1; }; }
+need() { "$1" --version >/dev/null 2>&1 || { echo "baton needs $1 - install it with: $2" >&2; exit 1; }; }
 if [ "$(uname)" = Darwin ]; then hint="xcode-select --install"; else hint="your package manager (apt install git python3)"; fi
 need git "$hint"
 need python3 "$hint"

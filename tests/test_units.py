@@ -5,16 +5,19 @@ import importlib.machinery
 import json
 import importlib.util
 import io
+import ntpath
 import os
+import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
@@ -28,6 +31,95 @@ SANDBOX = tempfile.TemporaryDirectory()
 baton.HOME = Path(SANDBOX.name).resolve()
 baton.BATON_HOME, baton.CLAUDE_HOME = Path(SANDBOX.name) / ".baton", Path(SANDBOX.name) / ".claude"
 os.environ["BATON_DRY_SERVICE"] = "1"
+
+
+class DamagedSettings(unittest.TestCase):
+    def test_bad_ledger_cannot_reset_a_daily_limit(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(baton, "BATON_HOME", Path(tmp)):
+            f = baton.ledger_file()
+            f.parent.mkdir()
+            full = json.dumps({"bob": {"runs": {str(baton.dt.date.today()): 3}}})
+            f.write_text(full)
+            self.assertIn("already had", baton.lend_refusal(baton.DEFAULTS, "bob"))
+            for raw in (full[:-1], "", "\ufeff" + full, "[]", '{"bob":{"five_hour":{"used":"bad"}}}'):
+                with self.subTest(raw=raw), self.assertRaisesRegex(baton.BatonError, "lend-ledger.json"):
+                    f.write_text(raw, encoding="utf-8")
+                    baton.lend_refusal(baton.DEFAULTS, "bob")
+
+    def test_bad_backup_count(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(baton, "BATON_HOME", Path(tmp)):
+            (Path(tmp) / "config.json").write_text('{"keep_backups":"bad"}')
+            with self.assertRaisesRegex(baton.BatonError, "config.json.*keep_backups"):
+                baton.load_config()
+
+
+class Install(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "needs /bin/bash")
+    def test_mac_stand_ins(self):
+        for missing in ("git", "python3"):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp) / "home"
+                home.mkdir()
+                for name in ("uname", "git", "python3"):
+                    path = Path(tmp) / name
+                    body = "echo Darwin" if name == "uname" else "exit 0"
+                    if name == missing:
+                        body = "echo unavailable >&2; exit 1"
+                    path.write_text(f"#!/bin/sh\n{body}\n")
+                    path.chmod(0o755)
+                out = subprocess.run(["/bin/bash", HERE.parent / "install.sh"],
+                                     env={"HOME": str(home), "PATH": tmp}, capture_output=True, text=True)
+                self.assertEqual(out.returncode, 1)
+                self.assertEqual(out.stderr, f"baton needs {missing} - install it with: xcode-select --install\n")
+                self.assertEqual(list(home.iterdir()), [])
+
+
+class DocumentedCommands(unittest.TestCase):
+    def test_send_without_a_conversation(self):
+        readme = (HERE.parent / "README.md").read_text(encoding="utf-8")
+        self.assertIn("baton push --preview --note", readme)
+        self.assertRegex(readme, r"`baton push [^`]*--note [^`]*--relay ")
+
+    def test_reference_commands_and_choices(self):
+        reference = (HERE.parent / "docs/REFERENCE.md").read_text(encoding="utf-8")
+        table = reference.split("### All commands")[1].split("## ")[0]
+        self.assertIn("`baton verify", table)
+        for command, flag in (("try", "--agent"), ("pull", "--into")):
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out, self.assertRaises(SystemExit):
+                baton.main([command, "--help"])
+            choices = re.search(flag + r" \{([^}]+)", out.getvalue()).group(1)
+            row = next(line for line in table.splitlines() if "baton " + command in line and flag in line)
+            for choice in choices.split(","):
+                self.assertIn(choice, row)
+
+    def test_commands_and_flags(self):
+        with mock.patch.object(argparse.ArgumentParser, "parse_args", autospec=True, side_effect=SystemExit) as parse:
+            with self.assertRaises(SystemExit):
+                baton.main([])
+        parser = parse.call_args[0][0]
+        commands = next(a.choices for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+        flags = set(parser._option_string_actions)
+        for command in commands.values():
+            flags.update(command._option_string_actions)
+        for path in ("README.md", "docs/REFERENCE.md"):
+            doc = (HERE.parent / path).read_text(encoding="utf-8")
+            examples = re.findall(r"`baton ([^`\n]+)`", doc)
+            for block in doc.split("```")[1::2]:
+                examples.extend(re.findall(r"^ *(?:uvx --from baton-handover )?baton ([^#\n]+)", block, re.M))
+            for example in examples:
+                name = example.split()[0]
+                with self.subTest(path=path, example=example):
+                    self.assertIn(name, commands)
+                    options = commands[name]._option_string_actions
+                    for flag in re.findall(r"--[\w-]+", example):
+                        self.assertIn(flag, options)
+                        if options[flag].nargs is None:
+                            self.assertRegex(example, flag + r" +[^\s\]-]")
+                    for action in commands[name]._actions:
+                        if action.required and action.option_strings:
+                            self.assertIn(action.option_strings[0], example)
+            external = {"--id", "--permission-mode", "--strict"}
+            self.assertFalse(set(re.findall(r"--[a-z][\w-]*", doc)) - flags - external)
 
 
 class Redact(unittest.TestCase):
@@ -47,6 +139,42 @@ class Redact(unittest.TestCase):
             self.assertEqual(n, 1, s)
             self.assertNotIn(s, out)
             self.assertIn(baton.REDACTED, out)
+
+    def test_tool_log_with_invalid_utf8(self):
+        with tempfile.TemporaryDirectory() as d:
+            session = Path(d) / "chat.jsonl"
+            session.write_text('{}\n')
+            extra = session.with_suffix("")
+            extra.mkdir()
+            (extra / "log.txt").write_bytes(b"log \xff ghp_abcdefghijklmnopqrstuvwxyz0123456789\n")
+            _, files, _ = baton.bundle_session(session, dict(baton.DEFAULTS))
+            self.assertEqual(files["log.txt"], b"log \xff " + baton.REDACTED.encode() + b"\n")
+
+    def test_environment_password_starting_with_str(self):
+        text = "USER=bob\nDB_PASSWORD=StrongPass123!"
+        self.assertEqual(baton.redact(text)[0], "USER=bob\nDB_PASSWORD=" + baton.REDACTED)
+
+    def test_url_password_without_digits(self):
+        text = "postgres://bob:hunterfox@db/app"
+        self.assertEqual(baton.redact(text)[0], "postgres://bob:" + baton.REDACTED + "@db/app")
+
+    def test_nested_json_without_a_password(self):
+        text = '{"rows":' + '[' * 8 + '{"password":[false]}' + ']' * 8 + '}'
+        self.assertEqual(baton.redact(text), (text, 0))
+        self.assertEqual(baton.redact(text, jsonl=True), (text, 0))
+
+    def test_password_type_annotation(self):
+        text = "+def login(password: typing.Optional[str] = None):"
+        self.assertEqual(baton.redact(text), (text, 0))
+
+    def test_batch_variable_in_a_url_is_kept(self):
+        text = "postgres://bob:%DB_PASSWORD%@localhost/app"
+        self.assertEqual(baton.redact(text, dict(baton.DEFAULTS))[0], text)
+        self.assertNotIn("hunter22", baton.redact("postgres://bob:%hunter22@localhost/app", dict(baton.DEFAULTS))[0])
+
+    def test_named_url_placeholder(self):
+        text = "postgres://user:%(password)s@localhost/db"
+        self.assertEqual(baton.redact(text), (text, 0))
 
     def test_leaves_normal_text(self):
         text = "commit 3394bf3, branch sk-feature, path /Users/leo/sk-ant"
@@ -174,6 +302,15 @@ class Cloud(unittest.TestCase):
 class Visibility(unittest.TestCase):
     URL = "https://github.com/someone/app.git"
 
+    def test_the_push_address_is_the_one_checked(self):
+        done = subprocess.CompletedProcess([], 0, stdout="git@github.com:team/public.git\n", stderr="")
+        with mock.patch.object(baton, "remote_url", return_value="https://github.com/team/private.git"), \
+             mock.patch.object(baton, "_run_git", return_value=done), \
+             mock.patch.object(baton, "real_host", return_value="github.com"), \
+             mock.patch.object(baton, "gh_repo", return_value=("PRIVATE", None)) as ask:
+            baton.check_visibility(Path("."), dict(baton.DEFAULTS))
+        self.assertEqual(ask.call_args[0][2], "https://github.com/team/public")
+
     def run_check(self, vis, cfg_extra=None, env=None):
         cfg = dict(baton.DEFAULTS, **(cfg_extra or {}))
         with mock.patch.object(baton, "remote_url", return_value=self.URL), \
@@ -187,8 +324,10 @@ class Visibility(unittest.TestCase):
         self.run_check("PRIVATE")
 
     def test_public_refused(self):
-        with self.assertRaises(baton.BatonError):
+        with self.assertRaises(baton.BatonError) as err:
             self.run_check("PUBLIC")
+        self.assertIn("is public", str(err.exception))
+        self.assertIn("allow_public", str(err.exception))
 
     def test_unknown_refused(self):
         with self.assertRaises(baton.BatonError):
@@ -330,6 +469,10 @@ class Security(unittest.TestCase):
         self.assertEqual(baton.remote_host("ssh://git@gitlab.com/a/b"), "gitlab.com")
         self.assertIsNone(baton.remote_host("/srv/git/repo.git"))
         self.assertIsNone(baton.remote_host("file:///srv/git/repo.git"))
+        for windows in (True, False):       # a drive that isn't connected is still a folder there; elsewhere x: is a host
+            with mock.patch.object(baton, "ON_WINDOWS", windows):
+                self.assertEqual(baton.remote_host("X:\\git\\repo.git"), None if windows else "x")
+                self.assertEqual(baton.remote_host("git@github-work:org/repo.git"), "github-work")
 
     def test_scrub_hides_credentials(self):
         msg = "fatal: unable to access 'https://x-access-token:ghs_abcdefghijklmnopqrstuvwxyz0123456789@github.com/a/b/'"
@@ -345,7 +488,799 @@ class Security(unittest.TestCase):
         self.assertNotIn("u:p@", text)
 
 
+@unittest.skipIf(os.name == "nt", "needs POSIX signals")
+class InterruptedCommands(unittest.TestCase):
+    def test_sigterm_removes_temporary_handoff_files(self):
+        script = """
+import os, signal, sys
+import baton_cli as baton
+
+def stop(store, *args, **kwargs):
+    os.kill(os.getpid(), signal.SIGTERM)
+
+baton.sgit = stop
+baton.cmd_push = lambda args: baton.write_bundle_commit(None, None, {"session.jsonl": b"private"}, "test")
+sys.exit(baton.main(["push"]))
+"""
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as scratch:
+            env = dict(baton.try_env(home), TMPDIR=scratch)
+            result = subprocess.run([sys.executable, "-c", script], cwd=str(HERE.parent), env=env)
+            self.assertEqual(list(Path(scratch).iterdir()), [])
+            self.assertEqual(result.returncode, 143)
+
+
+class InboxAndUndo(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / "app"
+        self.root.mkdir()
+        for name, value in (("BATON_HOME", self.root.parent / ".baton"),
+                            ("load_config", lambda: {"name": "dana", "remote": "origin", "exclude_untracked": []}),
+                            ("repo_root", lambda cwd: self.root)):
+            patch = mock.patch.object(baton, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_encrypted_retry_without_code(self):
+        baton.git("init", "-q", cwd=self.root)
+        meta = {"from": "leo", "created_ts": 1, "reason": "push", "session": {"id": "chat"}, "encrypted": {"to": ["dana"]}}
+        with mock.patch.object(baton, "fetch_handoffs", return_value=(None, {"leo": ("ref", meta)})), \
+                mock.patch.object(baton, "sgit", return_value="sha"), mock.patch.object(baton, "session_text", return_value=None), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            baton.main(["pull", "--from", "leo", "--no-code", "--no-launch"])
+        self.assertIn("baton pull --from leo --no-code", out.getvalue())
+
+    def test_long_repo_name_leaves_room_for_backup_and_undo(self):
+        root = self.root / ("x" * 250)
+        root.mkdir()
+        baton.save_local(baton.project_key(root), "123", {}, 1)
+        baton.save_undo(root, {"who": "leo"})
+
+    def test_snapshot_skips_a_rename_to_an_excluded_file(self):
+        root = self.root
+        baton.git("init", "-q", cwd=root)
+        (root / "sample").write_text("setting=value\n" * 20)
+        baton.git("add", "sample", cwd=root)
+        baton.git("-c", "user.name=test", "-c", "user.email=t@example.org", "commit", "-qm", "start", cwd=root)
+        (root / "sample").rename(root / "private.key")
+        with (root / "private.key").open("a") as f:
+            f.write("private data")
+        code = baton.snapshot_code(root, dict(baton.load_config(), exclude_untracked=["*.key"]))
+        self.assertFalse(baton.git_ok("cat-file", "-e", code["wip"] + ":private.key", cwd=root))
+        self.assertEqual(code["skipped"], ["private.key"])
+
+    def test_pull_keeps_branch_name_when_a_tag_matches(self):
+        root = self.root
+        baton.git("init", "-q", cwd=root)
+        baton.git("checkout", "-qb", "release", cwd=root)
+        baton.git("-c", "user.name=test", "-c", "user.email=t@example.org", "commit", "--allow-empty", "-qm", "start", cwd=root)
+        baton.git("tag", "release", cwd=root)
+        code = baton.snapshot_code(root, baton.load_config())
+        baton.git("checkout", "--detach", "-q", cwd=root)
+        baton.restore_code(root, code, "cory", False)
+        self.assertEqual(baton.git("symbolic-ref", "HEAD", cwd=root), "refs/heads/release")
+        self.assertEqual(baton.position(root)[0], "release")
+
+    def test_inbox_pick_rejects_zero_and_negative_numbers(self):
+        last = baton.BATON_HOME / "state" / "inbox-last.json"
+        last.parent.mkdir(parents=True)
+        last.write_text(json.dumps([dict(repo=str(self.root), who=who, status="waiting for you")
+                                    for who in ("leo", "cory")]))
+        for n in ("0", "-1"):
+            with self.subTest(n=n), mock.patch("os.chdir"), mock.patch.object(baton, "main") as main:
+                with self.assertRaises(baton.BatonError):
+                    baton.cmd_inbox(argparse.Namespace(action="pick", n=n, force=False))
+                main.assert_not_called()
+
+    def test_chat_shows_live_output_during_send(self):
+        def send(args):
+            kwargs = thread.call_args.kwargs["kwargs"]
+            baton.follow_loop(self.root, {}, "bob", 3, once=True, **kwargs)
+            return 0
+
+        live = dict(started=1, lines=["answer"], status="running")
+        with mock.patch.object(baton.threading, "Thread") as thread, \
+                mock.patch.object(baton, "fetch_live", return_value=live), \
+                mock.patch.object(baton, "cmd_push", send), \
+                mock.patch("sys.stdin", io.StringIO("next\n")), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            baton.main(["chat", "bob"])
+            self.assertIn("answer", out.getvalue().splitlines())
+
+    def test_inbox_pick_rejects_nonpositive_numbers(self):
+        row = dict(repo=str(Path.cwd()), who="bob", status="waiting for you")
+        baton.seen_file().parent.mkdir(parents=True)
+        baton.seen_file().with_name("inbox-last.json").write_text(json.dumps([row, row]))
+        with mock.patch.object(baton, "main") as pull:
+            for n in ("0", "-1"):
+                with self.assertRaises(baton.BatonError):
+                    baton.cmd_inbox(argparse.Namespace(action="pick", n=n, force=False))
+            pull.assert_not_called()
+
+    def test_chat_sends_option_like_messages_and_keeps_reading(self):
+        with mock.patch.object(baton, "follow_loop"), \
+                mock.patch.object(baton, "cmd_push", return_value=0) as push, \
+                mock.patch("sys.stdin", io.StringIO("--help\nnext\n")), \
+                mock.patch("sys.stdout", new_callable=io.StringIO):
+            baton.main(["chat", "bob", "--once"])
+            self.assertEqual([c.args[0].note for c in push.call_args_list], ["--help", "next"])
+
+    def test_empty_inbox_points_to_the_shared_repo_only_before_discovery(self):
+        for inside, known in ((False, False), (True, False), (False, True)):
+            with mock.patch.object(baton, "find_git_root", return_value=self.root if inside else None), \
+                    mock.patch.object(baton, "repos_with_sessions", return_value=[self.root] if known else []), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                baton.cmd_inbox(argparse.Namespace(action=None))
+                self.assertEqual("inside the shared repo" in out.getvalue(), not (inside or known))
+
+    def test_undo_only_names_stashes_from_this_worktree(self):
+        root, other = self.root, self.root.parent / "other"
+        baton.git("init", "-q", cwd=root)
+        baton.git("config", "user.email", "t@example.org", cwd=root)
+        baton.git("config", "user.name", "test", cwd=root)
+        baton.git("commit", "--allow-empty", "-qm", "start", cwd=root)
+        head = baton.git("rev-parse", "HEAD", cwd=root)
+        baton.git("worktree", "add", "--detach", str(other), cwd=root)
+        for tree in (root, other):
+            (tree / "notes").write_text(tree.name)
+            baton.restore_code(tree, dict(head=head, wip=head), "cory", False)
+        self.assertEqual([name for _, name, _, _ in baton.auto_stashes(root)], ["stash@{1}"])
+        self.assertEqual([name for _, name, _, _ in baton.auto_stashes(other)], ["stash@{0}"])
+
+    def test_undo_still_names_a_stash_an_older_baton_made(self):
+        root, other = self.root, self.root.parent / "other"
+        baton.git("init", "-q", cwd=root)
+        baton.git("config", "user.email", "t@example.org", cwd=root)
+        baton.git("config", "user.name", "test", cwd=root)
+        baton.git("commit", "--allow-empty", "-qm", "start", cwd=root)
+        (root / "notes").write_text("mine")
+        baton.git("stash", "push", "-u", "-q", "-m", "baton: auto-stash before taking over from cory (1)", cwd=root)
+        self.assertEqual([name for _, name, _, _ in baton.auto_stashes(root)], ["stash@{0}"])
+        baton.git("worktree", "add", "--detach", str(other), cwd=root)
+        self.assertEqual(baton.auto_stashes(root), [])      # it could be from either, so don't guess
+        sha = baton.git("rev-parse", "stash@{0}", cwd=root)
+        self.assertEqual(baton.stash_name(root, sha), "stash@{0}")
+
+    def undo(self, **transcript):
+        baton.save_undo(self.root, dict(who="cory", old=dict(head="", branch=""), transcript=transcript))
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out, mock.patch.object(baton, "git", return_value=""):
+            baton.cmd_undo(None)
+            return out.getvalue()
+
+    def init_repo(self):
+        root = self.root
+        baton.git("init", "-q", cwd=root)
+        baton.git("config", "user.email", "t@example.org", cwd=root)
+        baton.git("config", "user.name", "test", cwd=root)
+        return root
+
+    def test_undo_restores_case_only_rename(self):
+        root = self.init_repo()
+        (root / "Case").write_bytes(b"same")
+        if not (root / "case").exists():
+            self.skipTest("needs a case-insensitive filesystem")
+        baton.git("add", ".", cwd=root)
+        baton.git("commit", "-qm", "base", cwd=root)
+        branch, head = baton.position(root)
+        baton.git("mv", "Case", "case", cwd=root)
+        code = baton.snapshot_code(root, baton.load_config())
+        baton.git("reset", "--hard", cwd=root)
+        baton.restore_code(root, code, "leo", False)
+        self.assertIn("case", os.listdir(root))
+        baton.save_undo(root, dict(who="leo", old=dict(head=head, branch=branch), code=code))
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            baton.cmd_undo(argparse.Namespace(force=False))
+        self.assertIn("Case", os.listdir(root))
+        self.assertEqual((root / "Case").read_bytes(), b"same")
+
+    # A real Git LFS set up on this machine would answer instead of the stand-in below.
+    @mock.patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
+    def test_pull_warns_when_only_an_lfs_pointer_arrives(self):
+        root = self.init_repo()
+        (root / ".gitattributes").write_text("*.bin filter=lfs\n")
+        baton.git("add", ".", cwd=root)
+        baton.git("commit", "-qm", "base", cwd=root)
+        pointer = ("version https://git-lfs.github.com/spec/v1\n"
+                   "oid sha256:d4e4877bac978b7952f0d544fc52ebff5411d351d129f1f056fa43f11da9af2b\nsize 8\n")
+        (root.parent / "pointer").write_bytes(pointer.encode())     # write_text would end lines with CRLF on Windows
+        baton.git("config", "filter.lfs.clean", "cat >/dev/null && cat ../pointer", cwd=root)
+        file = root / "data.bin"
+        file.write_text("payload\n")
+        code = baton.snapshot_code(root, baton.load_config())
+        file.unlink()
+        baton.git("config", "--unset", "filter.lfs.clean", cwd=root)
+        notes = baton.restore_code(root, code, "leo", False)
+        self.assertEqual(file.read_text(), pointer)
+        self.assertIn("Git LFS", " ".join(notes))
+        self.assertIn(file.name, " ".join(notes))
+
+    def test_sparse_pull_stops_before_losing_edits_outside_checkout(self):
+        root = self.init_repo()
+        (root / "lib").mkdir()
+        file = root / "lib/file"
+        file.write_text("base")
+        baton.git("add", ".", cwd=root)
+        baton.git("commit", "-qm", "base", cwd=root)
+        file.write_text("incoming")
+        code = baton.snapshot_code(root, baton.load_config())
+        baton.git("reset", "--hard", cwd=root)
+        baton.git("sparse-checkout", "set", "src", cwd=root)
+        (root / "mine").write_text("local")
+        with self.assertRaisesRegex(baton.BatonError, "sparse-checkout"):
+            baton.restore_code(root, code, "leo", False)
+        self.assertEqual((root / "mine").read_text(), "local")
+
+    def test_sparse_check_with_git_older_than_2_41(self):
+        root = self.init_repo()
+        for name in ("src/a", "lib/b"):
+            (root / name).parent.mkdir(exist_ok=True)
+            (root / name).write_text("base")
+        baton.git("add", ".", cwd=root)
+        baton.git("commit", "-qm", "base", cwd=root)
+        baton.git("sparse-checkout", "set", "src", cwd=root)
+        real = baton._run_git
+
+        def old_git(args, *rest):
+            if args[:2] == ["sparse-checkout", "check-rules"]:
+                return subprocess.CompletedProcess(args, 129, b"", b"unknown subcommand")
+            return real(args, *rest)
+
+        with mock.patch.object(baton, "_run_git", old_git):
+            self.assertFalse(baton.outside_sparse(root, b"src/a\0"))
+            self.assertTrue(baton.outside_sparse(root, b"lib/b\0"))
+            self.assertTrue(baton.outside_sparse(root, b"src/new\0"))
+
+    def test_indented_table_after_batons_block_is_kept(self):
+        config = self.init_repo() / "config.toml"
+        config.write_text('[mcp_servers.baton] # local\ncommand = "x"\n  [mcp_servers.other]\n  command = "y"\n')
+        baton.write_mcp_config(config, "toml", "codex", "baton", remove=True)
+        self.assertEqual(config.read_text(), '  [mcp_servers.other]\n  command = "y"\n')
+        for header in ("[ profiles.work ]", "[[ x ]]", "  [ profiles.work ]"):
+            config.write_text('[mcp_servers.baton]\ncommand = "x"\n%s\nkeep = 1\n' % header)
+            baton.write_mcp_config(config, "toml", "codex", "baton", remove=True)
+            self.assertEqual(config.read_text(), "%s\nkeep = 1\n" % header)
+
+    def test_nested_clone_is_left_out_with_warning(self):
+        root = self.init_repo()
+        baton.git("commit", "--allow-empty", "-qm", "base", cwd=root)
+        baton.git("clone", "-q", ".", "inner", cwd=root)
+        (root / "inner/work").write_text("private")
+        with mock.patch.object(baton, "say") as say:
+            code = baton.snapshot_code(root, baton.load_config())
+        self.assertEqual(code["head"], code["wip"])
+        self.assertIn("inner", str(say.call_args_list))
+
+    def test_many_excluded_files(self):
+        root = self.init_repo()
+        baton.git("commit", "--allow-empty", "-qm", "base", cwd=root)
+        # More names than fit on one command line: 32 KB on Windows (where a path stops at 260 characters), up to 2 MB elsewhere
+        count, pad = (1000, 100) if os.name == "nt" else (11000, 195)
+        for i in range(count):
+            (root / (str(i) + "x" * pad + ".pem")).touch()
+        code = baton.snapshot_code(root, dict(baton.load_config(), exclude_untracked=["*.pem"]))
+        self.assertEqual(len(code["skipped"]), count)
+        self.assertEqual(code["head"], code["wip"])
+
+    @unittest.skipIf(os.name == "nt", "needs symlinks")
+    def test_pull_does_not_look_inside_a_linked_submodule(self):
+        root = self.init_repo()
+        other = self.init_repo()
+        baton.git("commit", "--allow-empty", "-qm", "elsewhere", cwd=other)
+        baton.git("commit", "--allow-empty", "-qm", "base", cwd=root)
+        baton.git("update-index", "--add", "--cacheinfo", "160000,%s,lib" % ("1" * 40), cwd=root)
+        baton.git("commit", "-qm", "submodule", cwd=root)
+        head = baton.git("rev-parse", "HEAD", cwd=root)
+        baton.git("update-index", "--force-remove", "lib", cwd=root)
+        (root / "lib").symlink_to(other)
+        baton.git("add", "lib", cwd=root)
+        baton.git("commit", "-qm", "their link", cwd=root)
+        wip = baton.git("rev-parse", "HEAD", cwd=root)
+        baton.git("reset", "-q", "--hard", head, cwd=root)
+        seen = []
+        real = baton._run_git
+        with mock.patch.object(baton, "_run_git", side_effect=lambda a, cwd, *r: seen.append(Path(cwd)) or real(a, cwd, *r)):
+            baton.restore_code(root, {"branch": None, "head": head, "wip": wip}, "leo", False)
+        self.assertNotIn(root / "lib", seen)
+
+    def test_submodule_handoff_and_undo(self):
+        root = self.init_repo()
+        lib = root / "my lib"
+        baton.git("init", "-q", lib.name, cwd=root)
+
+        def commit(msg):
+            baton.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-qm", msg, cwd=lib)
+
+        def snapshot(warn):
+            with mock.patch.object(baton, "say") as say:
+                code = baton.snapshot_code(root, {"name": "leo"})
+            self.assertEqual(str(say.call_args_list).count(lib.name), int(warn))
+            self.assertEqual(code["head"], code["wip"])
+            return code
+
+        commit("one")
+        baton.git("submodule", "add", "-q", "./origin", lib.name, cwd=root)
+        baton.git("commit", "-qm", "base", cwd=root)
+        branch, head = baton.position(root)
+        snapshot(False)
+        (lib / "new").write_text("work")
+        snapshot(True)
+        baton.git("add", "new", cwd=lib)
+        commit("two")
+        snapshot(True)
+        baton.git("add", lib.name, cwd=root)
+        snapshot(True)
+        baton.git("commit", "-qm", "move pointer", cwd=root)
+        snapshot(False)
+        (root / "incoming").write_text("other work")
+        code = baton.snapshot_code(root, baton.load_config())
+        (root / "incoming").unlink()
+        baton.git("reset", "-q", "--hard", head, cwd=root)
+        baton.git("checkout", "-q", "HEAD^", cwd=lib)
+        (lib / "new").write_text("private")
+        baton.git("config", "submodule.recurse", "true", cwd=root)
+        (root / "mine").write_text("mine")
+        notes = baton.restore_code(root, code, "leo", False)
+        self.assertIn("git submodule update --init -- " + baton.shell_quote("my lib"), " ".join(notes))
+        self.assertEqual(baton.position(root)[1], code["head"])
+        self.assertEqual((lib / "new").read_text(), "private")
+        self.assertEqual((root / "incoming").read_text(), "other work")
+        baton.save_undo(root, dict(who="leo", old=dict(head=head, branch=branch), code=code,
+                                   stash=baton.git("rev-parse", "refs/stash", cwd=root)))
+        (root / "edit").write_text("later")
+        with self.assertRaisesRegex(baton.BatonError, "--force"):
+            baton.cmd_undo(argparse.Namespace(force=False))
+        (root / "edit").unlink()
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            baton.cmd_undo(argparse.Namespace(force=False))
+        self.assertEqual(baton.position(root), (branch, head))
+        self.assertEqual((root / "mine").read_text(), "mine")
+        self.assertEqual((lib / "new").read_text(), "private")
+
+        with mock.patch.object(baton, "ON_WINDOWS", True):
+            notes = baton.restore_code(root, code, "leo", False)
+        self.assertIn('git submodule update --init -- "my lib"', " ".join(notes))
+
+    def test_undo_during_pull_leaves_the_stash_for_the_finished_pull(self):
+        root = self.init_repo()
+        a = root / "a"
+        a.write_text("one")
+        baton.git("add", "a", cwd=root)
+        baton.git("commit", "-qm", "start", cwd=root)
+        branch, head = baton.position(root)
+        meta = {"code": dict(branch=branch, head=head, wip=head)}
+        pull = argparse.Namespace(cwd=None, frm="cory", info=False, cloud=True, no_code=False, force=False)
+        a.write_text("mine")
+        restore = baton.restore_code
+
+        def restore_then_undo(*args):
+            notes = restore(*args)
+            with self.assertRaisesRegex(baton.BatonError, "in progress"):
+                baton.cmd_undo(pull)
+            return notes
+
+        with mock.patch.object(baton, "fetch_handoffs", return_value=(None, {"cory": ("ref", meta)})), \
+                mock.patch.object(baton, "sgit", return_value=head), \
+                mock.patch.object(baton, "restore_code", restore_then_undo), \
+                mock.patch.object(baton, "print_cloud_context"), mock.patch("sys.stdout", new_callable=io.StringIO):
+            baton.cmd_pull(pull)
+            self.assertEqual(a.read_text(), "one")
+            baton.cmd_undo(pull)
+            self.assertEqual(a.read_text(), "mine")
+
+    def test_undo_only_restores_its_own_stash_for_same_second_pulls(self):
+        root = self.init_repo()
+        a = root / "a"
+        a.write_text("one")
+        baton.git("add", "a", cwd=root)
+        baton.git("commit", "-qm", "start", cwd=root)
+        branch, head = baton.position(root)
+        meta = {"code": dict(branch=branch, head=head, wip=head)}
+        pull = argparse.Namespace(cwd=None, frm="cory", info=False, cloud=True, no_code=False, force=False)
+        dates = dict(GIT_AUTHOR_DATE="2026-01-01T00:00:00Z", GIT_COMMITTER_DATE="2026-01-01T00:00:00Z")
+        with mock.patch.dict(os.environ, dates), mock.patch.object(baton.time, "time", return_value=1767225600), \
+                mock.patch.object(baton, "fetch_handoffs", return_value=(None, {"cory": ("ref", meta)})), \
+                mock.patch.object(baton, "sgit", return_value=head), \
+                mock.patch.object(baton, "print_cloud_context"), mock.patch("sys.stdout", new_callable=io.StringIO):
+            for dirty_first in (True, False):
+                with self.subTest(dirty_first=dirty_first):
+                    if dirty_first:
+                        a.write_text("mine")
+                    baton.cmd_pull(pull)
+                    first = baton.load_undo(root)["stash"]
+                    a.write_text("manual")
+                    baton.git("stash", "push", "-qm", "manual", cwd=root)
+                    manual = baton.git("rev-parse", "refs/stash", cwd=root)
+                    if not dirty_first:
+                        a.write_text("mine")
+                    baton.cmd_pull(pull)
+                    second = baton.load_undo(root)["stash"]
+                    self.assertIsNone(second if dirty_first else first)
+                    self.assertEqual(first if dirty_first else second, baton.auto_stashes(root)[0][0])
+                    baton.cmd_undo(pull)
+                    self.assertEqual(a.read_text(), "one" if dirty_first else "mine")
+                    if not dirty_first:
+                        baton.git("restore", "a", cwd=root)
+                    baton.cmd_undo(pull)
+                    self.assertEqual(a.read_text(), "mine" if dirty_first else "one")
+                    self.assertEqual(baton.git("stash", "list", "--format=%H", cwd=root), manual)
+                    baton.git("stash", "drop", "-q", cwd=root)
+                    baton.git("restore", "a", cwd=root)
+
+    def pulled_with_stash(self):
+        root = self.init_repo()
+        (root / "a").write_text("one")
+        baton.git("add", "a", cwd=root)
+        baton.git("commit", "-qm", "start", cwd=root)
+        branch, head = baton.position(root)
+        (root / "logs").mkdir()
+        (root / "logs/report.txt").write_text("mine")
+        code = dict(head=head, wip=head)
+        baton.restore_code(root, code, "cory", False)
+        baton.save_undo(root, dict(who="cory", old=dict(head=head, branch=branch), code=code,
+                                   stash=baton.git("rev-parse", "refs/stash", cwd=root)))
+
+    def test_undo_takes_its_own_stash_when_another_worktree_stashes_meanwhile(self):
+        self.pulled_with_stash()
+        root, sha, find = self.root, baton.git("rev-parse", "refs/stash", cwd=self.root), baton.stash_name
+        there = root.parent / "there"
+        baton.git("worktree", "add", "-q", "--detach", str(there), cwd=root)
+
+        def then_they_stash(*args):
+            name = find(*args)
+            if not (there / "done").exists():
+                (there / "a").write_text("theirs")
+                baton.git("stash", "push", "-qm", "theirs", cwd=there)
+                (there / "done").write_text("")
+            return name
+
+        with mock.patch.object(baton, "stash_name", side_effect=then_they_stash):
+            self.assertTrue(baton.unstash(root, sha, []))
+        self.assertEqual((root / "logs/report.txt").read_text(), "mine")
+        self.assertEqual((root / "a").read_text(), "one")
+        left = baton.git("stash", "list", cwd=root).splitlines()
+        self.assertEqual(len(left), 1)
+        self.assertIn("theirs", left[0])
+
+    def check_staged_resolution(self, operation):
+        self.pulled_with_stash()
+        root = self.root
+
+        def git(*args):
+            return baton.git(*args, cwd=root)
+
+        branch, head = baton.position(root)
+        git("checkout", "-qb", "other")
+        for name in ("other", branch or head):
+            git("checkout", "-q", name)
+            (root / "a").write_text(name)
+            git("commit", "-qam", name)
+        with self.assertRaises(baton.BatonError):
+            git(operation, "other")
+        (root / "a").write_text("resolved")
+        git("add", "a")
+        with self.subTest(command="pull"), self.assertRaisesRegex(baton.BatonError, operation):
+            baton.restore_code(root, dict(head=head, wip=head), "cory", True)
+        with self.subTest(command="undo"), self.assertRaisesRegex(baton.BatonError, operation):
+            baton.cmd_undo(argparse.Namespace(force=True))
+        self.assertEqual(git("show", ":a"), "resolved")
+        git(operation, "--abort")
+
+    def test_pull_and_undo_keep_a_merge_in_progress(self):
+        self.check_staged_resolution("merge")
+
+    def test_pull_and_undo_keep_a_cherry_pick_in_progress(self):
+        self.check_staged_resolution("cherry-pick")
+
+    def test_pull_and_undo_keep_a_rebase_in_progress(self):
+        self.check_staged_resolution("rebase")
+
+    def test_every_unfinished_git_operation_is_named(self):
+        root = self.init_repo()
+        for marker, name in (("REVERT_HEAD", "revert"), ("sequencer/todo", "cherry-pick or revert"),
+                             ("rebase-apply/applying", "am")):
+            with self.subTest(marker=marker):
+                path = root / ".git" / marker
+                path.parent.mkdir(exist_ok=True)
+                path.write_text("")
+                with self.assertRaisesRegex(baton.BatonError, "git %s is in progress" % name):
+                    baton.check_git_operation(root)
+                path.unlink()
+                baton.check_git_operation(root)
+
+    def test_a_cherry_pick_of_several_commits_is_still_unfinished_after_a_commit(self):
+        root = self.init_repo()
+
+        def git(*args):
+            return baton.git(*args, cwd=root)
+
+        def commit(name, text):
+            (root / name).write_text(text)
+            git("add", ".")
+            git("commit", "-qm", text)
+
+        commit("a", "base")
+        main = baton.position(root)[0]
+        git("checkout", "-qb", "other")
+        commit("a", "one")
+        commit("a", "two")
+        git("checkout", "-q", main)
+        commit("a", "mine")
+        with self.assertRaises(baton.BatonError):
+            git("cherry-pick", "other~1", "other")
+        (root / "a").write_text("resolved")
+        git("add", "a")
+        git("commit", "-qm", "resolved")
+        head = baton.position(root)[1]
+        with self.assertRaisesRegex(baton.BatonError, "cherry-pick"):
+            baton.restore_code(root, dict(head=head, wip=head), "cory", True)
+
+    def test_undo_refuses_an_edit_only_in_the_index(self):
+        self.pulled_with_stash()
+        (self.root / "a").write_text("staged")
+        baton.git("add", "a", cwd=self.root)
+        (self.root / "a").write_text("one")
+        with self.assertRaisesRegex(baton.BatonError, "--force"), mock.patch("sys.stdout", new_callable=io.StringIO):
+            baton.cmd_undo(argparse.Namespace(force=False))
+        self.assertEqual(baton.git("show", ":a", cwd=self.root), "staged")
+
+    def test_undo_isnt_refused_after_only_staging_what_was_pulled(self):
+        root = self.init_repo()
+        (root / "a").write_text("one")
+        baton.git("add", "a", cwd=root)
+        baton.git("commit", "-qm", "start", cwd=root)
+        branch, head = baton.position(root)
+        (root / "a").write_text("theirs")
+        baton.git("add", "a", cwd=root)
+        wip = baton.git("commit-tree", baton.git("write-tree", cwd=root), "-p", head, "-m", "wip", cwd=root)
+        baton.save_undo(root, dict(who="cory", old=dict(head=head, branch=branch), code=dict(head=head, wip=wip)))
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            baton.cmd_undo(argparse.Namespace(force=False))
+        self.assertEqual((root / "a").read_text(), "one")
+
+    def test_undo_refuses_a_staged_deletion_that_looks_like_a_rename(self):
+        root = self.init_repo()
+        (root / "a").write_text("x\n")
+        baton.git("add", "a", cwd=root)
+        baton.git("commit", "-qm", "start", cwd=root)
+        branch, head = baton.position(root)
+        (root / "a").write_text("y\n")
+        (root / "b").write_text("x\n")
+        baton.git("add", "a", "b", cwd=root)
+        wip = baton.git("commit-tree", baton.git("write-tree", cwd=root), "-p", head, "-m", "wip", cwd=root)
+        baton.git("reset", "-q", cwd=root)
+        baton.git("add", "b", cwd=root)
+        baton.git("rm", "-q", "--cached", "a", cwd=root)
+        baton.save_undo(root, dict(who="cory", old=dict(head=head, branch=branch), code=dict(head=head, wip=wip)))
+        with self.assertRaisesRegex(baton.BatonError, "--force"), mock.patch("sys.stdout", new_callable=io.StringIO):
+            baton.cmd_undo(argparse.Namespace(force=False))
+
+    def test_forced_undo_saves_edits_and_new_files_before_removing_them(self):
+        self.pulled_with_stash()
+        (self.root / "a").write_text("staged")
+        baton.git("add", "a", cwd=self.root)
+        (self.root / "a").write_text("edit")
+        (self.root / "draft").write_text("new")
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            baton.cmd_undo(argparse.Namespace(force=True))
+        for name, text in (("a", "staged"), ("a", "edit"), ("draft", "new")):
+            self.assertIn(text, [p.read_text() for p in (baton.BATON_HOME / "backups").rglob(name)])
+
+    def test_undo_leaves_a_stashed_files_symlink_target_alone(self):
+        self.pulled_with_stash()
+        (self.root / ".git/info/exclude").write_text("logs\n")
+        outside = self.root.parent / "report.txt"
+        outside.write_text("outside")
+        (self.root / "logs").symlink_to(self.root.parent, target_is_directory=True)
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            baton.cmd_undo(argparse.Namespace(force=False))
+        self.assertEqual(outside.read_text(), "outside")
+        self.assertEqual((self.root / "logs/report.txt").read_text(), "mine")
+        self.assertTrue(any(p.is_symlink() for p in (baton.BATON_HOME / "backups").rglob("logs")))
+
+    def test_missing_stash_advice_mentions_conflicts(self):
+        self.pulled_with_stash()
+        baton.git("stash", "drop", cwd=self.root)
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            baton.cmd_undo(argparse.Namespace(force=False))
+        self.assertRegex(out.getvalue(), "stash apply.*conflict")
+
+    def test_ignored_files_and_folders_survive_pull_and_undo(self):
+        root = self.init_repo()
+        (root / ".gitignore").write_text("data/\nlogs\n")
+        baton.git("add", ".gitignore", cwd=root)
+        baton.git("commit", "-qm", "empty", cwd=root)
+        old = baton.git("rev-parse", "HEAD", cwd=root)
+        baton.git("rm", "-q", ".gitignore", cwd=root)
+        for name in ("data", "logs/report"):
+            path = root / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("shared")
+        baton.git("add", "-f", "data", "logs", cwd=root)
+        baton.git("commit", "-qm", "shared", cwd=root)
+        head = baton.git("rev-parse", "HEAD", cwd=root)
+        baton.git("checkout", "-q", "--detach", old, cwd=root)
+        for action in ("pull", "undo"):
+            (root / "data").mkdir()
+            (root / "data/private.db").write_text(action)
+            (root / "logs").write_text(action)
+            if action == "pull":
+                baton.restore_code(root, dict(head=head, wip=head), "cory", False)
+            else:
+                baton.save_undo(root, dict(who="cory", old=dict(head=head, branch=""), code=dict(head=old, wip=old)))
+                with mock.patch("sys.stdout", new_callable=io.StringIO):
+                    baton.cmd_undo(argparse.Namespace(force=False))
+            for name in ("private.db", "logs"):
+                with self.subTest(action=action, name=name):
+                    self.assertIn(action, [p.read_text() for p in (baton.BATON_HOME / "backups").rglob(name)])
+            self.assertEqual((root / "data").read_text(), "shared")
+            self.assertEqual((root / "logs/report").read_text(), "shared")
+            if action == "pull":
+                baton.restore_code(root, dict(head=old, wip=old), "cory", False)
+
+    def test_undo_saves_an_ignored_file_before_reset_restores_a_folder(self):
+        root = self.init_repo()
+        logs = root / "logs"
+        logs.mkdir()
+        (logs / "report").write_text("shared")
+        baton.git("add", "logs", cwd=root)
+        baton.git("commit", "-qm", "shared", cwd=root)
+        branch, head = baton.position(root)
+        baton.git("rm", "-qr", "logs", cwd=root)
+        (root / ".gitignore").write_text("logs\n")
+        baton.git("add", ".gitignore", cwd=root)
+        baton.git("commit", "-qm", "private logs", cwd=root)
+        wip = baton.git("rev-parse", "HEAD", cwd=root)
+        baton.git("reset", "-q", "--mixed", head, cwd=root)
+        logs.write_text("private")
+        baton.save_undo(root, dict(who="cory", old=dict(head=head, branch=branch),
+                                   code=dict(head=head, wip=wip, branch=branch)))
+        with mock.patch("sys.stdout", new_callable=io.StringIO):
+            baton.cmd_undo(argparse.Namespace(force=False))
+        self.assertEqual((logs / "report").read_text(), "shared")
+        self.assertEqual([p.read_text() for p in (baton.BATON_HOME / "backups").rglob("logs")], ["private"])
+
+    def test_undo_saves_links_beside_a_conversation(self):
+        chat = self.root / "chat.jsonl"
+        chat.write_text("imported")
+        side = chat.with_suffix("")
+        side.mkdir()
+        (side / "missing").symlink_to("gone")
+        (side / "folder").symlink_to(self.root, target_is_directory=True)
+        self.undo(path=str(chat), existed=False, digest=baton.file_digest(chat), side={})
+        for name in ("missing", "folder"):
+            # rglob(name) skips broken links on Python 3.8
+            self.assertTrue(any(p.name == name and p.is_symlink() for p in (baton.BATON_HOME / "backups").rglob("*")))
+
+    def test_import_and_undo_leave_a_linked_conversation_target_alone(self):
+        outside = self.root / "outside"
+        outside.write_text("private")
+        chat = self.root / baton.encode_project(self.root) / "chat.jsonl"
+        chat.parent.mkdir()
+        chat.symlink_to(outside)
+        with mock.patch.object(baton, "projects_dir", return_value=self.root):
+            baton.install_transcript("theirs", {}, self.root, str, "chat", "key")
+        self.assertEqual(outside.read_text(), "private")
+        saved = next((baton.BATON_HOME / "backups").rglob("*-chat.jsonl"))
+        self.assertTrue(saved.is_symlink())
+        self.undo(path=str(chat), existed=True, digest=baton.file_digest(chat), backup=str(saved))
+        self.assertTrue(chat.is_symlink())
+        self.assertEqual(outside.read_text(), "private")
+
+    def test_import_saves_replaced_side_files(self):
+        with mock.patch.object(baton, "projects_dir", return_value=self.root):
+            for text in ("mine", "theirs"):
+                baton.install_transcript(text, {"agent": text.encode()}, self.root, str, "chat", "key")
+        self.assertEqual([p.read_text() for p in (baton.BATON_HOME / "backups").rglob("agent")], ["mine"])
+
+    def test_undo_after_a_crash_names_the_previous_copy(self):
+        chat = self.root / "chat.jsonl"
+        chat.write_text("imported")
+        backup = baton.BATON_HOME / "backups" / baton.project_key(self.root) / "replaced" / "1-chat.jsonl"
+        backup.parent.mkdir(parents=True)
+        backup.write_text("previous")
+        self.assertIn(str(backup), self.undo(path=str(chat), existed=True))
+        self.assertEqual(chat.read_text(), "imported")
+
+    def test_undo_saves_unchanged_subagents_with_a_continued_conversation(self):
+        chat = self.root / "chat.jsonl"
+        chat.write_text("imported")
+        agent = chat.with_suffix("") / "subagents" / "agent.jsonl"
+        agent.parent.mkdir(parents=True)
+        agent.write_text("work")
+        digest = baton.file_digest(chat)
+        chat.write_text("continued")
+        out = self.undo(path=str(chat), existed=False, digest=digest, side=baton.side_files(chat))
+        saved = next((baton.BATON_HOME / "backups").rglob("agent.jsonl"))
+        self.assertEqual(saved.read_text(), "work")
+        self.assertIn(str(saved.parent.parent), out)
+
+
+class OrdinaryMistakes(unittest.TestCase):
+    def test_missing_remote(self):
+        cfg = dict(baton.DEFAULTS, remote="team")
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(baton, "remote_url", return_value=""), \
+                mock.patch.object(baton, "find_git_root", return_value=Path(d)):
+            root = Path(d)
+            for fn, args in ((baton.check_visibility, (root, cfg)), (baton.store_remote, (root, root, cfg)),
+                             (baton.fetch_code, (root, cfg)), (baton.confirm_private, (cfg, True))):
+                with self.subTest(fn=fn):
+                    with self.assertRaises(baton.BatonError) as err:
+                        fn(*args)
+                    self.assertIn("git remote add team <private-repo-url>", str(err.exception))
+
+    def test_first_pull(self):
+        with self.assertRaises(baton.BatonError) as err:
+            baton.pick_handoff({}, {"name": "eli"}, None)
+        self.assertIn("nothing to pull", str(err.exception))
+        self.assertIn("baton push", str(err.exception))
+
+    def test_diverged_branch(self):
+        with mock.patch.object(baton, "git_ok", side_effect=[True, True, False]), \
+                mock.patch.object(baton, "git", return_value="local"), self.assertRaises(baton.BatonError) as err:
+            baton.restore_code(Path("."), dict(head="base", wip="snapshot", branch="main"), "leo", False)
+        self.assertIn("has commits leo doesn't have", str(err.exception))
+        self.assertIn("--force", str(err.exception))
+        self.assertIn("backup branch", str(err.exception))
+
+    def test_logged_out_before_repo_init(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(baton, "find_git_root", return_value=None), \
+                mock.patch.object(shutil, "which", return_value="gh"), mock.patch.object(baton, "gh_login", return_value=None), \
+                mock.patch.object(baton, "git", side_effect=AssertionError("changed the project before login")), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.assertEqual(baton.main(["repo", "create", "--path", d]), 1)
+            self.assertIn("gh auth login", err.getvalue())
+            self.assertIn("same options", err.getvalue())
+            self.assertEqual(list(Path(d).iterdir()), [])
+
+    def test_storage_errors(self):
+        for argv in (["push"], ["pull"], ["push", "--preview", "--to", "eli"],
+                     ["pull", "--preview", "--from", "eli", "--into", "codex"]):
+            for error, hint in ((OSError(28, "No space left on device"), "space"),
+                                (NotADirectoryError(20, "Not a directory", "home/stores"), "home/stores")):
+                with self.subTest(argv=argv, error=error), mock.patch.object(baton, "load_config", side_effect=error), \
+                        mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                    self.assertEqual(baton.main(argv), 1)
+                    self.assertIn(hint, err.getvalue())
+                    self.assertIn("baton " + argv[0], err.getvalue())
+                    self.assertIn("same options", err.getvalue())
+
+    def test_full_disk_preserves_previous_undo(self):
+        def fail(path, *args, **kwargs):
+            path.write_bytes(b"{")
+            raise OSError(28, "No space left on device")
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(baton, "BATON_HOME", Path(d)):
+            root = Path(d)
+            baton.save_undo(root, {"who": "leo"})
+            with mock.patch.object(Path, "write_text", fail), self.assertRaises(OSError):
+                baton.save_undo(root, {"who": "eli"})
+            self.assertEqual(baton.load_undo(root), {"who": "leo"})
+
+    def test_unreadable_conversation(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "broken.jsonl"
+            f.write_text("broken\n")
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                baton.bundle_session(f, dict(baton.DEFAULTS))     # warns: the code must still go
+            self.assertIn("--session", err.getvalue())
+            self.assertIn("--agent", err.getvalue())
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                baton.bundle_session(f, dict(baton.DEFAULTS), agent="codex")
+            self.assertIn("--agent codex", err.getvalue())
+
+
 class DataSafety(unittest.TestCase):
+    def test_large_conversation_reports_progress(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "session.jsonl"
+            path.write_text('{}\n')
+            with mock.patch.object(Path, "stat", return_value=argparse.Namespace(st_size=50000000)), \
+                    mock.patch.object(baton, "read_session_raw", return_value='{}\n'), \
+                    mock.patch.object(Path, "is_dir", return_value=False), mock.patch.object(baton, "say") as say:
+                baton.bundle_session(path, {"redact": False})
+            self.assertIn("conversation", str(say.call_args))
+
     def test_encode_project_long_paths_match_claude(self):
         short = "/Users/sam/code/app"
         self.assertEqual(baton.encode_project(short), "-Users-sam-code-app")
@@ -448,10 +1383,55 @@ class DataSafety(unittest.TestCase):
 
 
 class AnyAgent(unittest.TestCase):
+    def test_codex_pull_leaves_duplicate_rollouts_alone(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(baton, "codex_home", return_value=Path(d)):
+            for name in ("a", "b"):
+                path = Path(d) / "sessions" / name / ("rollout-1-%s.jsonl" % self.SID)
+                path.parent.mkdir(parents=True)
+                path.write_text(baton.codex_session_text(self.TURNS, self.SID, str(path.parent)), encoding="utf-8")
+            meta = {"session": {"id": self.SID, "format": "codex-rollout-jsonl"}}
+            with self.assertRaisesRegex(baton.BatonError, "multiple"):
+                baton.install_for_agent("codex", Path(d), meta, baton.codex_session_text([], self.SID, d), "bob")
+
+    def test_claude_session_id_prefers_current_repo(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(baton, "CLAUDE_HOME", Path(d)):
+            root = Path(d).resolve()
+            paths = []
+            for i, name in enumerate(("here", "elsewhere")):
+                repo = root / name
+                repo.mkdir()
+                path = baton.projects_dir() / baton.encode_project(repo) / (self.SID + ".jsonl")
+                path.parent.mkdir(parents=True)
+                path.write_text(baton.claude_session_text(self.TURNS, self.SID, str(repo)), encoding="utf-8")
+                os.utime(path, (100 + i, 100 + i))
+                paths.append(path)
+            self.assertEqual(baton.find_transcript(root / "here", self.SID), paths[0])
+
+    def test_session_with_utf8_bom_keeps_first_record(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "session.jsonl"
+            for fmt, write in self.WRITERS.items():
+                with self.subTest(fmt=fmt):
+                    raw = write(self.TURNS)
+                    path.write_bytes(raw.encode("utf-8-sig"))
+                    bundled, _, _ = baton.bundle_session(path, dict(baton.DEFAULTS))
+                    self.assertEqual(bundled, raw)
+                    if fmt == "codex-rollout-jsonl":
+                        self.assertEqual(baton.codex_meta(path)["id"], self.SID)
+                    if fmt == "claude-code-jsonl":
+                        self.assertEqual(baton.first_cwd(path), "/w")
+                        self.assertEqual(baton.transcript_info(path)["user"], 2)
+
     TURNS = [{"role": "user", "text": "add a retry", "tools": [], "ts": None},
              {"role": "assistant", "text": "Done.", "tools": [{"name": "shell", "input": "pytest -q", "output": "2 passed"}], "ts": None},
              {"role": "user", "text": "now a test", "tools": [], "ts": None},
              {"role": "assistant", "text": "Added test_app.py", "tools": [], "ts": None}]
+
+    def test_readme_terminal_send_names_the_conversation_tool(self):
+        readme = (HERE.parent / "README.md").read_text(encoding="utf-8")
+        send = readme.split("## Send work")[1].split("## Receive work")[0]
+        for agent in ("codex", "gemini"):
+            self.assertIn("--agent " + agent, send)
 
     def test_agent_names_from_clients_and_flags(self):
         for name, key in (("Claude Code", "claude"), ("claude-code", "claude"), ("codex-mcp-client", "codex"),
@@ -472,6 +1452,171 @@ class AnyAgent(unittest.TestCase):
         self.round_trip(lambda t: baton.claude_session_text(t, sid, "/w"), "claude-code-jsonl")
         self.round_trip(lambda t: baton.codex_session_text(t, sid, "/w"), "codex-rollout-jsonl")
         self.round_trip(lambda t: baton.gemini_session_text(t, sid, "/w"), "gemini-chat-jsonl")
+
+    # one turn, in the order it happened: said, ran (returned), said, ran (returned), said
+    STEPS = [("say", "I'll read the uploader."), ("run", "cat upload.py", "def upload(): pass"),
+             ("say", "It never retries."), ("run", "pytest -q", "2 passed"), ("say", "Retries work now.")]
+    NEXT = [("say", "Checking the docs too."), ("run", "grep -n retry README.md", "no such line"), ("say", "Docs updated.")]
+    SID = "33333333-cccc-4ddd-8eee-000000000003"
+    WRITERS = {"claude-code-jsonl": lambda t: baton.claude_session_text(t, AnyAgent.SID, "/w"),
+               "codex-rollout-jsonl": lambda t: baton.codex_session_text(t, AnyAgent.SID, "/w"),
+               "gemini-chat-jsonl": lambda t: baton.gemini_session_text(t, AnyAgent.SID, "/w")}
+
+    @staticmethod
+    def session(fmt, prompt, steps, one_row=False):
+        """A user prompt and one AI turn, as the tool itself writes them down."""
+        rows = []
+        if fmt == "claude-code-jsonl":
+            rows, blocks, results = [{"type": "user", "message": {"role": "user", "content": prompt}}], [], []
+            for i, s in enumerate(steps):
+                block = {"type": "text", "text": s[1]} if s[0] == "say" else \
+                    {"type": "tool_use", "id": "%s%d" % (prompt, i), "name": "Bash", "input": {"command": s[1]}}
+                result = [] if s[0] == "say" else [{"type": "tool_result", "tool_use_id": "%s%d" % (prompt, i), "content": s[2]}]
+                blocks.append(block)
+                results += result
+                if not one_row:
+                    rows.append({"type": "assistant", "message": {"role": "assistant", "content": [block]}})
+                    rows += [{"type": "user", "message": {"role": "user", "content": result}}] if result else []
+            if one_row:
+                rows += [{"type": "assistant", "message": {"role": "assistant", "content": blocks}},
+                         {"type": "user", "message": {"role": "user", "content": results}}]
+        elif fmt == "codex-rollout-jsonl":
+            items = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": prompt}]}]
+            for i, s in enumerate(steps):
+                if s[0] == "say":
+                    items.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": s[1]}]})
+                else:
+                    items += [{"type": "function_call", "name": "shell", "call_id": "%s%d" % (prompt, i),
+                               "arguments": baton.json.dumps({"command": ["bash", "-lc", s[1]]})},
+                              {"type": "function_call_output", "call_id": "%s%d" % (prompt, i), "output": s[2]}]
+            rows = [{"type": "response_item", "payload": p} for p in items]
+        else:
+            rows = [{"id": prompt, "type": "user", "content": prompt}]
+            for i, s in enumerate(steps):
+                if s[0] == "say":
+                    rows.append({"id": "%s%d" % (prompt, i), "type": "gemini", "content": s[1]})
+                else:           # Gemini CLI records a call on the message that made it
+                    rows[-1].setdefault("toolCalls", []).append(
+                        {"name": "run_shell_command", "args": {"command": s[1]}, "resultDisplay": s[2]})
+        return "\n".join(baton.json.dumps(r) for r in rows) + "\n"
+
+    def assertOrder(self, text, steps, results=True):
+        want = [x for s in steps for x in (s[1:] if results else s[1:2])]
+        for w in want:
+            self.assertEqual(text.count(w), 1, "%r in:\n%s" % (w, text))
+        self.assertEqual(sorted(want, key=text.index), want, text)
+
+    def test_what_was_said_and_run_stays_in_order_in_every_direction(self):
+        for src in self.WRITERS:
+            for one_row in (False, True) if src == "claude-code-jsonl" else (False,):
+                raw = self.session(src, "add a retry", self.STEPS, one_row)
+                for dst, write in self.WRITERS.items():
+                    with self.subTest(src=src, dst=dst, one_row=one_row):
+                        there = write(baton.prepare_turns(baton.read_turns(src, raw), "NOTE"))
+                        got = baton.read_turns(dst, there)
+                        self.assertEqual([t["role"] for t in got], ["user", "assistant"])
+                        self.assertEqual(got[0]["text"], "NOTE\n\nadd a retry")
+                        self.assertOrder(got[1]["text"], self.STEPS)
+                        # they carry on in their own tool, then hand it back
+                        there += self.session(dst, "and the docs", self.NEXT)
+                        back = baton.read_turns(src, self.WRITERS[src](baton.prepare_turns(baton.read_turns(dst, there), "BACK")))
+                        self.assertEqual([t["role"] for t in back], ["user", "assistant"] * 2)
+                        self.assertOrder(back[1]["text"], self.STEPS)
+                        self.assertOrder(back[3]["text"], self.NEXT)
+
+    def test_codex_history_shows_the_same_order_as_the_conversation(self):
+        raw = self.session("claude-code-jsonl", "add a retry", self.STEPS)
+        text = baton.codex_session_text(baton.read_turns("claude-code-jsonl", raw), self.SID, "/w")
+        shown = [r["payload"]["message"] for r in map(baton.json.loads, text.splitlines())
+                 if r["payload"].get("type") == "agent_message"]
+        self.assertOrder("\n".join(shown), self.STEPS)
+
+    def test_briefing_and_viewer_keep_the_order(self):
+        for fmt in self.WRITERS:
+            raw = self.session(fmt, "add a retry", self.STEPS)
+            with self.subTest(fmt=fmt):
+                self.assertOrder(baton.conversation_digest(raw, fmt=fmt)[0], self.STEPS, results=False)
+                with mock.patch.object(baton, "session_text", return_value=raw):
+                    page = baton.view_html(Path("."), None, None, {"session": {"format": fmt}}, "leo", "")
+                self.assertOrder(page, self.STEPS)
+
+    def test_a_converted_turn_keeps_its_conclusion_between_commands(self):
+        calls = [("run", "check", "output " * 80)] * 10
+        raw = self.session("claude-code-jsonl", "go", calls + [("say", "Found the cause.")] + calls)
+        converted = baton.codex_session_text(baton.read_turns("claude-code-jsonl", raw), self.SID, "/w")
+        digest, _ = baton.conversation_digest(converted, fmt="codex-rollout-jsonl")
+        self.assertIn("Found the cause.", digest)
+        self.assertIn("output ", converted)
+
+    def test_a_long_run_of_commands_never_pushes_out_what_was_said(self):
+        steps = [("say", "Starting.")] + [("run", "step-%03d %s" % (i, "x" * 100), "ok") for i in range(60)] + \
+                [("say", "Halfway.")] + [("run", "late-%03d %s" % (i, "x" * 100), "ok") for i in range(60)] + [("say", "All of it works.")]
+        for fmt in self.WRITERS:
+            digest, _ = baton.conversation_digest(self.session(fmt, "go", steps), fmt=fmt)
+            with self.subTest(fmt=fmt):
+                self.assertOrder(digest, [("say", "Starting."), ("run", "step-000"), ("say", "Halfway."), ("say", "All of it works.")], False)
+                self.assertIn("more tool call", digest)
+                self.assertLess(len(digest), 2500 + 200)
+        long = self.session("claude-code-jsonl", "go", [("say", "y" * 9000), ("run", "pytest -q", "ok")])
+        self.assertLess(len(baton.conversation_digest(long)[0]), 2500 + 200)
+        # What was said stays whole at every length up to the limit, note about left-out calls included
+        calls = [("run", "cmd-%03d %s" % (i, "x" * 60), "ok") for i in range(60)]
+        for n in range(0, 2460, 7):
+            said = "s" * n + " the middle finding"
+            digest, _ = baton.conversation_digest(self.session("claude-code-jsonl", "go", [("say", said)] + calls))
+            with self.subTest(length=len(said)):
+                self.assertIn(said, digest)
+
+    def test_every_piece_is_still_shortened_and_redacted(self):
+        key = "sk-ant-api03-" + "a1B2" * 12
+        steps = [("say", "first %s" % key), ("run", "deploy --token %s" % key, "START-ONE %s %s END-ONE" % (key, "o" * 5000)),
+                 ("say", "second %s" % key), ("run", "check --token %s" % key, "START-TWO %s %s END-TWO" % (key, "o" * 5000)),
+                 ("say", "third %s" % key)]
+        for src in self.WRITERS:
+            raw = baton.redact(self.session(src, "go", steps), {}, jsonl=True)[0]
+            for dst, write in self.WRITERS.items():
+                with self.subTest(src=src, dst=dst):
+                    text = write(baton.prepare_turns(baton.read_turns(src, raw), "NOTE"))
+                    self.assertNotIn(key, text)
+                    said = baton.read_turns(dst, text)[1]["text"]
+                    self.assertOrder(said, [("say", "first "), ("run", "deploy --token"), ("say", "START-ONE"), ("say", "second "),
+                                            ("run", "check --token"), ("say", "START-TWO"), ("say", "third ")], False)
+                    self.assertEqual(said.count("[truncated]"), 2)
+                    self.assertLess(len(said), 2 * 700 + 800)
+            turn = baton.read_turns(src, self.session(src, "go", [("say", "x")] + steps[1:2]), baton.redactor({}))[1]
+            call = next(l for l in baton.turn_text(turn).splitlines() if "deploy --token" in l)
+            self.assertNotIn(key, call)
+
+    def test_a_converted_turn_keeps_its_last_words_in_a_briefing_and_an_automatic_brief(self):
+        steps = [("say", "Starting.")] + [("run", "step-%d" % i, "o" * 900) for i in range(9)] + [("say", "All of it works.")]
+        for src in self.WRITERS:
+            turns = baton.prepare_turns(baton.read_turns(src, self.session(src, "go", steps)), "NOTE")
+            for dst, write in self.WRITERS.items():
+                with self.subTest(src=src, dst=dst):
+                    raw = write(turns)
+                    for text in (baton.conversation_digest(raw, fmt=dst)[0], baton.auto_brief(baton.read_turns(dst, raw))):
+                        self.assertOrder(text, [("say", "Starting."), ("say", "All of it works.")])
+                        self.assertIn("[truncated]", text)
+                        self.assertLess(len(text), 2500 + 200)
+
+    def test_unknown_codex_item_keeps_event_history(self):
+        rows = [{"type": "event_msg", "payload": {"type": "user_message", "message": "fix it"}},
+                {"type": "response_item", "payload": {"type": "future_item"}},
+                {"type": "event_msg", "payload": {"type": "agent_message", "message": "done"}}]
+        turns = baton.turns_from_codex("\n".join(baton.json.dumps(r) for r in rows))
+        self.assertEqual([t["text"] for t in turns], ["fix it", "done"])
+
+    def test_unicode_separators_stay_in_messages(self):
+        text = "Added\u2028the retry 🚀\u2029Tests passed"
+        for fmt, write in self.WRITERS.items():
+            with self.subTest(fmt=fmt):
+                turns = baton.read_turns(fmt, write([dict(self.TURNS[1], text=text, tools=[])]))
+                self.assertEqual([t["text"] for t in turns], [text])
+
+    def test_gemini_keeps_a_request_starting_with_a_path(self):
+        prompt = "/work/app.py needs fixing"
+        raw = self.session("gemini-chat-jsonl", "/help", []) + self.session("gemini-chat-jsonl", prompt, [])
+        self.assertEqual([t["text"] for t in baton.turns_from_gemini(raw)], [prompt])
 
     def test_gemini_rewind_set_and_legacy_json(self):
         raw = "\n".join(baton.json.dumps(r) for r in (
@@ -519,6 +1664,65 @@ class AnyAgent(unittest.TestCase):
         self.assertEqual(baton.mcp_handle({"jsonrpc": "2.0", "id": 4, "method": "resources/list"}, client)["result"], {"resources": []})
         brief = baton.mcp_brief({"goal": "G", "next_steps": "1. N", "gotchas": ""})
         self.assertEqual(brief, "## Goal\n\nG\n\n## Next steps\n\n1. N\n")
+
+    def test_mcp_invalid_preview_never_sends(self):
+        with mock.patch.object(baton, "mcp_run", return_value=("sent", 0)) as run:
+            for preview in (None, 0, ""):
+                args = {"cwd": str(HERE), "goal": "ship", "next_steps": "test", "preview": preview}
+                self.assertTrue(baton.mcp_call("baton_handoff", args, {})[1])
+            run.assert_not_called()
+
+    def test_mcp_bad_call_params_leave_server_running(self):
+        requests = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":["baton_inbox"]}\n' \
+                   '{"jsonrpc":"2.0","id":2,"method":"ping"}\n'
+        with mock.patch("sys.stdin", io.StringIO(requests)), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            baton.cmd_mcp(None)
+        error, pong = map(json.loads, out.getvalue().splitlines())
+        self.assertEqual(error["error"]["code"], -32602)
+        self.assertEqual(pong["result"], {})
+
+    def test_mcp_pickup_preview_outside_repo_is_error(self):
+        with tempfile.TemporaryDirectory() as cwd:
+            text, failed = baton.mcp_call("baton_pickup", {"cwd": cwd, "preview": True}, {})
+            self.assertTrue(failed, text)
+
+    def test_connect_keeps_comment_above_next_codex_table(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "config.toml"
+            mine = '# local tools\n[mcp_servers.mine]\ncommand = "mine"\n'
+            path.write_text('[mcp_servers.baton]\ncommand = "old"\n\n' + mine)
+            baton.write_mcp_config(path, "toml", "codex", "/bin/baton")
+            self.assertIn(mine, path.read_text())
+
+    def test_connect_updates_commented_codex_table(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "config.toml"
+            path.write_text('[mcp_servers.baton] # local\ncommand = "old"\n')
+            baton.write_mcp_config(path, "toml", "codex", "/bin/baton")
+            self.assertEqual(path.read_text().count("[mcp_servers.baton]"), 1)
+            self.assertNotIn('"old"', path.read_text())
+
+    def test_connect_rejects_invalid_server_map(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "settings.json"
+            for old in ('{"mcpServers": null}', '[]'):
+                path.write_text(old)
+                with self.assertRaises(baton.BatonError):
+                    baton.write_mcp_config(path, "json", "gemini", "/bin/baton")
+                self.assertEqual(path.read_text(), old)
+
+    def test_setup_skips_failed_agent_for_pickups(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            (home / ".gemini").mkdir()
+            (home / ".gemini" / "settings.json").write_text("{")
+            (home / ".cursor").mkdir()
+            env = dict(baton.try_env(home), PATH=str(Path(shutil.which("git")).parent))
+            out = subprocess.check_output([sys.executable, str(HERE.parent / "baton"), "setup",
+                                           "--name", "sam", "--continue", "off"], cwd=d, env=env, text=True)
+            self.assertIn("couldn't connect Gemini CLI", out)
+            self.assertNotIn("✓ connected Gemini CLI", out)
+            self.assertEqual(json.loads((home / ".baton" / "config.json").read_text())["agent"], "cursor")
 
     def test_mcp_config_is_merged_and_removed_cleanly(self):
         with tempfile.TemporaryDirectory() as d:
@@ -710,6 +1914,35 @@ class UnknownRecipient(unittest.TestCase):
         self.assertIn(baton.UNKNOWN_RECIPIENT, why)
         self.assertIn("`--to b`", why)
 
+    def test_typo_suggests_the_closest_teammate_and_still_requires_confirmation(self):
+        why = self.plan({"ada": [], "alice": [self.PQ2]}, "alce")[1]
+        self.assertIn("Did you mean alice?", why)
+        self.assertIn("`--to alice`", why)
+        with mock.patch.object(baton, "tty", return_value=True), mock.patch.object(baton, "say"), \
+                mock.patch.object(baton, "confirm", return_value=True) as confirm:
+            for kw in ({"yes": True}, {"auto": True}):
+                self.assertFalse(baton.unknown_recipient_ok(why, "alce", self.args(**kw)))
+            self.assertTrue(baton.unknown_recipient_ok(why, "alce", self.args()))
+            confirm.assert_called_once()
+
+    def test_plaintext_typo_warns_once_without_changing_the_send_decision(self):
+        for mode, age in (("off", "/bin/age"), ("auto", None)):
+            with self.subTest(mode=mode), mock.patch.object(baton.shutil, "which", return_value=age), \
+                    mock.patch.object(baton, "fetch_sessions", return_value=(None, {"alice": None})) as fetch, \
+                    mock.patch.object(baton, "sgit", return_value=""), mock.patch.object(baton, "say") as say:
+                cfg = {"name": "leo", "encrypt": mode}
+                keys, why, _ = baton.plan_encryption(None, cfg, "alce")
+                self.assertIsNone(keys)
+                self.assertTrue(baton.unknown_recipient_ok(why, "alce", self.args(yes=True)))
+                say.assert_called_once()
+                self.assertIn("Did you mean alice?", say.call_args[0][0])
+                say.reset_mock()
+                for to in ("alice", "Alice", "@ALICE", "@alice"):
+                    baton.plan_encryption(None, cfg, to)
+                fetch.return_value = (None, {"leo": None})
+                baton.plan_encryption(None, cfg, "alce")
+                say.assert_not_called()
+
     def test_unknown_name_is_refused_without_a_person_to_ask(self):
         why = self.plan({"b": [self.PQ2]}, "bob")[1]
         for kw in ({"auto": True}, {"yes": True}, {"preview": True}):
@@ -817,20 +2050,25 @@ class PostQuantumUpgrade(unittest.TestCase):
                 self.skipTest("this age can't make post-quantum keys")
             (home / "age-key.txt").write_text(PostQuantumKeys.classic_identity() + "\n")
             with mock.patch.object(baton, "BATON_HOME", home), \
+                    mock.patch.object(baton.time, "strftime", return_value="20260101-000000"), \
                     mock.patch.object(baton, "repo_root", return_value=None), mock.patch.object(baton, "say") as said:
                 old = baton.my_age_key()
                 self.assertFalse(baton.is_pq_key(old))
+                earlier = home / "age-key-retired-20260101-000000.txt"      # another upgrade in the same second
+                earlier.write_text(PostQuantumKeys.classic_identity() + "\n")
+                kept = earlier.read_text()
                 sent_before = baton.age_encrypt(b"old handoff", [old])
                 self.assertEqual(baton.keys_upgrade({"name": "leo"}), 0)
                 self.assertIn("other computer", said.call_args[0][0])
                 new = baton.my_age_key()
                 self.assertTrue(baton.is_pq_key(new))
-                self.assertEqual(len(list(home.glob("age-key-retired-*.txt"))), 1)
+                self.assertEqual(len(list(home.glob("age-key-retired-*.txt"))), 2)
+                self.assertEqual(earlier.read_text(), kept)
                 self.assertEqual(baton.age_decrypt(sent_before), b"old handoff")
                 self.assertEqual(baton.age_decrypt(baton.age_encrypt(b"new handoff", [new])), b"new handoff")
                 self.assertEqual(baton.keys_upgrade({"name": "leo"}), 0)     # already post-quantum: no-op
                 self.assertEqual(baton.my_age_key(), new)
-                self.assertEqual(len(list(home.glob("age-key-retired-*.txt"))), 1)
+                self.assertEqual(len(list(home.glob("age-key-retired-*.txt"))), 2)
 
     def test_a_received_handoff_keeps_only_a_real_pq_flag(self):
         for sent, kept in ((True, True), ("yes", False), (None, False)):
@@ -979,6 +2217,14 @@ class PickupLinks(unittest.TestCase):
         line = baton.join_line(cfg, "/tmp/my repo.git")
         self.assertIn("--partner leo --pickup '/tmp/my repo.git'", line)
         self.assertIn(baton.INSTALL_URL, line)
+
+    def test_windows_join_instructions(self):
+        self.assertEqual(baton.windows_join_line({"name": "leo"}),
+                         "Windows: pipx install baton-handover, then in your clone of the repo: baton setup --partner leo, then baton pull --from leo")
+
+    def test_windows_join_uses_the_sender(self):
+        card = baton.pickup_card({"name": "sam"}, {"from": "eli", "created_at": "now"}, "", None)
+        self.assertIn("baton setup --partner eli", card)
 
     def test_pickup_link_prefers_the_github_branch(self):
         cfg = {"name": "leo", "remote": "origin"}
@@ -1160,6 +2406,7 @@ class Hardening(unittest.TestCase):
         keys, info, said = self.own_plan(dict(both, tablet=self.K3), {"desktop": self.K2})
         self.assertEqual((keys, info), ([self.K1, self.K2], ["leo"]))
         self.assertIn("tablet", said)
+        self.assertIn("resend", said)
 
     def test_one_machine_so_far_says_what_to_do(self):
         keys, why, _ = self.own_plan({"laptop": self.K1})
@@ -1219,6 +2466,27 @@ class Hardening(unittest.TestCase):
                 mock.patch.object(baton, "say") as say:
             keys, info, _ = baton.plan_encryption(None, {"name": "leo", "encrypt": mode}, to, **kw)
         return keys, info, " ".join(c[0][0] for c in say.call_args_list)
+
+    def test_reply_warns_when_the_last_handoff_used_an_unpublished_key(self):
+        policy = {"ts": 1, "machines": {"desk": {"age": self.K2}}}
+        metas = {"sam": ("ref", {"created_ts": 2, "age": self.K3})}
+        with mock.patch.object(baton, "my_age_key", return_value=self.K1), \
+                mock.patch.object(baton.shutil, "which", return_value="/bin/age"), \
+                mock.patch.object(baton, "fetch_sessions", return_value=(None, metas)), \
+                mock.patch.object(baton, "read_policy", side_effect=lambda store, who: policy if who == "sam" else None), \
+                mock.patch.object(baton, "say") as say:
+            keys, _, _ = baton.plan_encryption(None, {"name": "leo"}, "sam")
+        self.assertEqual(keys, [self.K1, self.K2])
+        said = " ".join(c[0][0] for c in say.call_args_list)
+        self.assertIn("sam's last handoff used a different key", said)
+        self.assertIn("baton setup", said)
+        self.assertIn("baton keys trust sam", said)
+
+    def test_new_machine_needs_a_resend(self):
+        with mock.patch.object(baton, "teammate_keys", return_value=([self.K2], ["desk"], None)):
+            _, _, said = self.plan_with({"eli": self.K2}, to="eli")
+        self.assertIn("baton keys trust eli", said)
+        self.assertIn("resend", said.split("baton keys trust eli")[1])
 
     def test_a_teammate_who_only_ran_setup_counts(self):
         keys, info, said = self.plan_with({"eli": self.K2})
@@ -1556,6 +2824,18 @@ class NativeChannels(unittest.TestCase):
 
 
 class SafeDefaults(unittest.TestCase):
+    def test_markdown_export_leaves_existing_notes_alone(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(baton, "load_config", return_value={}), \
+                mock.patch.object(baton, "fetch_handoffs", return_value=(None, {"cory": ("ref", {})})), \
+                mock.patch.object(baton, "pick_handoff", return_value="cory"), mock.patch.object(baton, "setup_hints"), \
+                mock.patch.object(baton, "briefing_markdown", return_value="handoff"):
+            notes = Path(d) / "notes.md"
+            notes.write_text("my notes")
+            args = argparse.Namespace(check=None, mine=False, frm="cory", package=None, output=str(notes))
+            with self.assertRaises(FileExistsError):
+                baton.cmd_export(args)
+            self.assertEqual(notes.read_text(), "my notes")
+
     def test_setup_knows_its_own_windows_commands(self):
         for cmd in ("C:/Users/leo/.local/bin/baton.exe statusline", '"C:/Users/Leo H/bin/baton.exe" hook stop',
                     "C:\\Users\\leo\\bin\\baton.exe push", "/usr/local/bin/baton statusline"):
@@ -1618,6 +2898,102 @@ class SafeDefaults(unittest.TestCase):
         save.assert_not_called()
         self.assertIn("WSL", str(e.exception))
 
+    def test_yes_after_a_damaged_record(self):
+        with tempfile.TemporaryDirectory() as d:
+            now = {"cmd": "pytest -q"}
+            args = argparse.Namespace(cwd=d, frm="leo", yes=False)
+            ran = []
+            with mock.patch.object(baton, "BATON_HOME", Path(d)), mock.patch.object(baton, "repo_root", lambda p: Path(d)), \
+                    mock.patch.object(baton, "load_config", lambda: {"name": "eli", "partner": "leo"}), \
+                    mock.patch.object(baton, "fetch_handoffs", lambda r, c: (None, {"leo": ("ref", {"checks": {"test": dict(now)}})})), \
+                    mock.patch.object(baton, "pick_handoff", lambda h, c, f: "leo"), \
+                    mock.patch.object(baton, "session_dest", lambda r, m: Path(d)), mock.patch.object(baton, "say"), \
+                    mock.patch.object(baton, "tty", return_value=False), mock.patch.dict(os.environ), \
+                    mock.patch.object(baton, "offer_proof", side_effect=lambda *a: ran.append(a[3]["checks"]["test"]["cmd"])):
+                os.environ.pop("CLAUDE_CODE_REMOTE", None)
+                self.assertEqual(baton.cmd_verify(args), 0)
+                now["cmd"], args.yes = "sh tests/other.sh", True
+                next((Path(d) / "state").glob("verify-shown-*.json")).write_text("{")
+                with mock.patch.object(baton, "say") as said:
+                    self.assertEqual(baton.cmd_verify(args), 1)
+                    self.assertIn("couldn't tell", str(said.call_args_list))
+                    self.assertIn(now["cmd"], str(said.call_args_list))
+                self.assertEqual(ran, [])
+                self.assertEqual(baton.cmd_verify(args), 0)
+                self.assertEqual(ran, [now["cmd"]])
+
+    def test_hook_name_case(self):
+        for platform in ("linux", "darwin", "win32"):
+            with mock.patch.object(sys, "platform", platform):
+                self.assertEqual(baton.is_ours("/opt/tools/Baton push"), platform != "linux")
+                self.assertTrue(baton.is_ours("/opt/tools/baton.exe push"))
+
+    def test_offline_pause_survives_a_fast_resume(self):
+        cfg = dict(baton.DEFAULTS, name="eli")
+        args = argparse.Namespace(who=None, ceiling=None, pause=True, resume=False)
+        fast = {"paused": False, "paused_at": time.time() + 3600}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(baton, "BATON_HOME", Path(d)), \
+                mock.patch.object(baton, "policy_repos", return_value=[Path(d)]), \
+                mock.patch.object(baton, "store_for"), mock.patch.object(baton, "read_policy", return_value=fast), \
+                mock.patch.object(baton, "publish_policy", return_value=False), mock.patch.object(baton, "say"):
+            baton.save_config(cfg)
+            baton.cmd_lend(args)
+            self.assertTrue(baton.pause_now(baton.load_config(), fast)[0])
+            args.pause, args.resume = False, True
+            baton.cmd_lend(args)
+            self.assertFalse(baton.pause_now(baton.load_config(), fast)[0])
+
+    def test_publishing_an_offline_pause_makes_later_resumes_count(self):
+        cfg = dict(baton.DEFAULTS, name="eli", lend_paused=True, lend_paused_at=10, lend_pause_pending=["."])
+        fast = {"paused": False, "paused_at": 3600}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(baton, "BATON_HOME", Path(d)), \
+                mock.patch.object(baton, "private_enough", return_value=True), mock.patch.object(baton, "store_for"), \
+                mock.patch.object(baton, "fetch_sessions", return_value=(None, {})), \
+                mock.patch.object(baton, "read_policy", return_value=fast), mock.patch.object(baton, "my_age_key", return_value=None), \
+                mock.patch.object(baton, "write_bundle_commit") as write, mock.patch.object(baton, "store_remote"), \
+                mock.patch.object(baton, "sgit"), mock.patch.object(baton, "say"):
+            baton.save_config(cfg)
+            self.assertTrue(baton.publish_policy(Path("."), cfg))
+            sent = json.loads(write.call_args[0][2]["policy.json"])
+            self.assertTrue(sent["paused"])
+            self.assertGreater(sent["paused_at"], fast["paused_at"])
+            self.assertFalse(baton.pause_now(baton.load_config(), dict(fast, paused_at=3700))[0])
+
+    def test_unpublished_pause_holds_only_where_it_has_not_arrived(self):
+        cfg = dict(baton.DEFAULTS, name="eli", lend_paused=True, lend_paused_at=10, lend_pause_pending=["/tmp/b"])
+        resumed = {"paused": False, "paused_at": 20}
+        self.assertFalse(baton.pause_now(cfg, resumed, Path("/tmp/a"))[0])
+        self.assertTrue(baton.pause_now(cfg, resumed, Path("/tmp/b"))[0])
+        self.assertTrue(baton.pause_now(dict(cfg, lend_pause_pending=["*"]), resumed, Path("/tmp/a"))[0])
+
+    def test_published_caps_only_tighten_runs(self):
+        cfg = dict(baton.DEFAULTS, name="eli", lend={"leo": {"five_hour": 2}})
+        pol = {"default": {"seven_day": 4}, "lend": {"leo": {"five_hour": 8, "runs_per_day": 0}}}
+        with mock.patch.object(baton, "store_for"), mock.patch.object(baton, "read_policy", return_value=pol):
+            mine = baton.run_config(Path("."), cfg)
+            self.assertEqual(baton.UsageMeter(mine, "leo").caps, dict(five_hour=2, seven_day=4, runs_per_day=0))
+            self.assertTrue(baton.lend_refusal(mine, "leo"))
+            pol.update(default=[], lend={"leo": {"five_hour": False, "seven_day": "0", "runs_per_day": -1}})
+            self.assertEqual(baton.lend_caps(baton.run_config(Path("."), cfg), "leo"), baton.lend_caps(cfg, "leo"))
+
+    def test_export_refuses_swapped_links(self):
+        with mock.patch.object(baton, "briefing_markdown", return_value="talk"), \
+                mock.patch.object(baton, "sgit", return_value="c" * 40), mock.patch.object(baton, "setup_hints", return_value=[]), \
+                mock.patch.object(baton, "load_config", return_value={"remote": "origin"}), \
+                mock.patch.object(baton, "remote_url", return_value=None):
+            for name in ("handoff.json", "conversation.md"):
+                with self.subTest(name=name), tempfile.TemporaryDirectory() as d:
+                    out = Path(d) / "package"
+                    baton.write_package(Path(d), "store", "ref", {}, "leo", "one", out)
+                    target = Path(d) / name
+                    (out / name).rename(target)
+                    (out / name).symlink_to(target)
+                    before = target.read_bytes()
+                    with self.assertRaisesRegex(baton.BatonError, "empty folder"):
+                        baton.write_package(Path(d), "store", "ref", {}, "leo", "two", out)
+                    self.assertEqual(target.read_bytes(), before)
+                    self.assertEqual((out / "brief.md").read_bytes(), b"one\n")
+
     def test_yes_runs_only_the_command_you_were_shown(self):
         with tempfile.TemporaryDirectory() as d:
             now = {"cmd": "pytest -q"}
@@ -1637,6 +3013,30 @@ class SafeDefaults(unittest.TestCase):
                 self.assertEqual(ran, [])
                 self.assertEqual(baton.cmd_verify(args), 0)     # now it's the one shown
                 self.assertEqual(ran, ["sh tests/other.sh"])
+
+    def test_yes_shows_a_new_senders_command_before_running_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            sender, ran = ["leo"], []
+            args = argparse.Namespace(cwd=d, frm=None, yes=False)
+            handoffs = {n: ("ref", {"checks": {"test": {"cmd": "pytest %s" % n}}}) for n in ("leo", "bob")}
+            with mock.patch.object(baton, "BATON_HOME", Path(d)), mock.patch.object(baton, "repo_root", lambda p: Path(d)), \
+                    mock.patch.object(baton, "load_config", lambda: {"name": "eli"}), \
+                    mock.patch.object(baton, "fetch_handoffs", lambda r, c: (None, handoffs)), \
+                    mock.patch.object(baton, "pick_handoff", lambda h, c, f: sender[0]), \
+                    mock.patch.object(baton, "session_dest", lambda r, m: Path(d)), mock.patch.object(baton, "say"), \
+                    mock.patch.object(baton, "tty", return_value=False), mock.patch.dict(os.environ), \
+                    mock.patch.object(baton, "offer_proof", side_effect=lambda *a: ran.append(a[2])):
+                os.environ.pop("CLAUDE_CODE_REMOTE", None)
+                os.environ.pop("BATON_NIGHT", None)
+                self.assertEqual(baton.cmd_verify(args), 0)
+                args.frm = "leo"
+                with mock.patch.object(baton, "say") as say:
+                    self.assertEqual(baton.cmd_verify(args), 0)
+                self.assertIn("baton verify --yes --from leo --cwd " + baton.shell_quote(d), say.call_args[0][0])
+                args.frm = None
+                sender[0], args.yes = "bob", True
+                self.assertEqual((baton.cmd_verify(args), ran), (1, []))     # never shown bob's: show it first
+                self.assertEqual((baton.cmd_verify(args), ran), (0, ["bob"]))
 
     def test_yes_knows_a_command_shown_at_a_terminal_or_after_a_pull(self):
         for at_terminal in (True, False):
@@ -1824,6 +3224,50 @@ class YourOwnSkills(unittest.TestCase):
     def saved(self):
         return [f.read_text(encoding="utf-8") for f in (self.home / ".baton" / "backups").glob("skills/*")]
 
+    def test_upgrade_restores_status_line_from_matching_backup(self):
+        settings = self.home / ".claude" / "settings.json"
+        line = {"type": "command", "command": "my-status", "padding": 4}
+        self.put(settings, json.dumps({"statusLine": line}))
+        self.run_baton("install")
+        config = self.home / ".baton" / "config.json"
+        cfg = json.loads(config.read_text())
+        del cfg["previous_statusline"]
+        self.put(config, json.dumps(cfg))
+        self.run_baton("install")
+        self.run_baton("uninstall")
+        self.assertEqual(json.loads(settings.read_text())["statusLine"], line)
+
+    def test_uninstall_removes_connected_servers_and_skills(self):
+        codex = self.home / ".codex" / "config.toml"
+        gemini = self.home / ".gemini" / "settings.json"
+        mine = '[mcp_servers.mine]\ncommand = "mine"\n'
+        servers = {"mcpServers": {"mine": {"command": "mine"}}}
+        self.put(codex, mine)
+        self.put(gemini, json.dumps(servers))
+        self.run_baton("connect", "codex", "gemini")
+        self.assertTrue(all(f.exists() for f in self.agents[:2]))
+        self.put(codex, codex.read_text() + "# my notes\n")
+        self.run_baton("uninstall")
+        self.assertEqual(codex.read_text(), mine + "\n# my notes\n")
+        self.assertEqual(json.loads(gemini.read_text()), servers)
+        self.assertFalse(any(f.exists() for f in self.agents[:2]))
+
+    def test_uninstall_leaves_unrelated_settings_alone(self):
+        settings = self.home / ".claude" / "settings.json"
+        mine = '{"theme":"dark","hooks":{"Stop":[]}}'
+        self.put(settings, mine)
+        self.run_baton("uninstall")
+        self.assertEqual(settings.read_text(), mine)
+        self.assertEqual(list(settings.parent.glob("settings.json.baton-backup-*")), [])
+
+    def test_uninstall_restores_my_status_line_padding(self):
+        settings = self.home / ".claude" / "settings.json"
+        line = {"type": "command", "command": "my-status", "padding": 3}
+        self.put(settings, json.dumps({"statusLine": line}))
+        self.run_baton("setup", "--name", "leo", "--continue", "off")
+        self.run_baton("uninstall")
+        self.assertEqual(json.loads(settings.read_text())["statusLine"], line)
+
     def test_your_own_handoff_skill_survives_setup_install_and_uninstall(self):
         mine = self.MINE % "handoff"
         self.put(self.claude["handoff"], mine)
@@ -1959,10 +3403,20 @@ Hand this session off with baton. Extra instructions from the user: $ARGUMENTS
         self.assertEqual(sorted(x.splitlines()[-1] for x in self.saved()),
                          sorted("Mine: %s %s" % (a, t) for a in ("connect", "--remove") for t in (".agents", ".gemini", ".cursor")))
 
+    def test_update_reports_a_failed_install(self):
+        app = self.home / "app"
+        (app / ".git").mkdir(parents=True)
+        done = subprocess.CompletedProcess([], 1, b"", b"cannot write settings.json")
+        with mock.patch.object(baton, "SELF", app / "baton"), \
+                mock.patch.object(baton, "git", side_effect=["aaa", "", "bbb"]), \
+                mock.patch.object(baton.subprocess, "run", return_value=done):
+            with self.assertRaisesRegex(baton.BatonError, "cannot write settings.json"):
+                baton.cmd_update(argparse.Namespace())
+
     def test_update_passes_on_what_happened_to_a_skill(self):
         app = self.home / "app"
         (app / ".git").mkdir(parents=True)
-        done = mock.Mock(stdout="baton ▸ installed\nbaton ▸ updated /x/SKILL.md; your earlier copy is /y\n".encode("utf-8"))
+        done = mock.Mock(returncode=0, stdout="baton ▸ installed\nbaton ▸ updated /x/SKILL.md; your earlier copy is /y\n".encode("utf-8"))
         said = []
         with mock.patch.object(baton, "SELF", app / "baton"), mock.patch.object(baton, "say", lambda m="", **k: said.append(m)), \
                 mock.patch.object(baton, "git", side_effect=["aaa", "", "bbb"]), \
@@ -1973,6 +3427,34 @@ Hand this session off with baton. Extra instructions from the user: $ARGUMENTS
 
 class Windows(unittest.TestCase):
     """What native Windows needs, checked on every OS (the windows-latest CI job runs the real thing)."""
+
+    def test_index_free_snapshot_keeps_nested_edits(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            baton.git("init", "-q", cwd=root)
+            (root / "src").mkdir()
+            f = root / "src/file"
+            f.write_bytes(b"base")
+            baton.git("add", ".", cwd=root)
+            baton.git("commit", "-qm", "base", cwd=root, env=baton.git_env(root))
+            head = baton.git("rev-parse", "HEAD", cwd=root)
+            f.write_bytes(b"edited")
+            with mock.patch.object(os.path, "relpath", ntpath.relpath), mock.patch.object(os, "sep", "\\"):
+                cfg = dict(baton.load_config(), exclude_untracked=["*file"])
+                code = baton.snapshot_without_index(root, cfg, head, "main")
+            self.assertEqual(code["changed"], ["src/file"])
+
+    def test_nested_session_files_keep_their_folders(self):
+        with tempfile.TemporaryDirectory() as d:
+            transcript = Path(d) / "s.jsonl"
+            transcript.write_bytes(b'{"a":1}\n')
+            folder = transcript.with_suffix("") / "subagents"
+            folder.mkdir(parents=True)
+            (folder / "agent.jsonl").write_bytes(b"{}\n")
+            with mock.patch.object(Path, "relative_to", return_value=PureWindowsPath("subagents/agent.jsonl")):
+                raw, extras, _ = baton.bundle_session(transcript, {"redact": False})
+            files = baton.local_files(raw, extras, None)
+            self.assertEqual(baton.read_tar(files["session-extra.tar.gz"]), {"subagents/agent.jsonl": b"{}\n"})
 
     def test_hook_commands_are_git_bash_words(self):
         with mock.patch.object(baton, "ON_WINDOWS", True):
@@ -2090,13 +3572,13 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.git(self.d, "init", "-q", "--bare", str(self.remote))
         seed = self.d / "seed"
         self.git(self.d, "init", "-q", str(seed))
-        (seed / "a.txt").write_text("one\n")
+        (seed / "a.txt").write_bytes(b"one\n")
         self.git(seed, "add", "-A")
         self.git(seed, "commit", "-qm", "init")
         self.git(seed, "push", "-q", str(self.remote), "HEAD:refs/heads/main")
 
     def git(self, cwd, *args):
-        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull)
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")    # as baton runs
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t"] + list(args), cwd=str(cwd), env=env,
                               check=True, capture_output=True, text=True, encoding="utf-8").stdout
 
@@ -2132,6 +3614,20 @@ class SetupPublishesYourKey(unittest.TestCase):
 
     def has_session(self, app):
         return bool(list((app.parent / ".claude" / "projects").glob("*/%s.jsonl" % self.SID)))
+
+    def test_setup_uses_repo_git_name(self):
+        app = self.clone("cory")
+        self.git(app, "config", "user.name", "Cory Smith")
+        out = self.baton(app, "setup", "--partner", "dana", USER="someone")
+        self.assertIn("set up as 'cory'", out)
+
+    def test_setup_publishes_key_with_repo_only_identity(self):
+        app = self.clone("cory")
+        self.git(app, "config", "user.name", "Cory Smith")
+        self.git(app, "config", "user.email", "cory@example.org")
+        out = self.baton(app, "setup", "--name", "cory", "--partner", "dana",
+                         GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="user.useConfigOnly", GIT_CONFIG_VALUE_0="true")
+        self.assertIn("your encryption key is on app", out)
 
     def test_two_people_who_answer_not_now_get_an_encrypted_first_handoff(self):
         cory, dana = self.clone("cory"), self.clone("dana")
@@ -2421,6 +3917,7 @@ class SetupPublishesYourKey(unittest.TestCase):
         self.baton(desk, "setup", "--name", "dana", "--partner", "cory", "--continue", "off")
         out = self.baton(cory, *push, BATON_ENCRYPT="required")
         self.assertIn("dana has a new machine", out)
+        self.assertIn("check with dana first", out)
         self.assertNotIn("CHANGED", out)
         self.baton(laptop, "pull", "--from", "cory")
         self.assertTrue(self.has_session(laptop))
@@ -2529,6 +4026,7 @@ class SetupPublishesYourKey(unittest.TestCase):
         first, second = [self.baton(app, "setup", "--name", "sam") for app in (laptop, desk)]
         self.assertNotIn("keys trust", first)
         self.assertIn("baton keys trust sam", second)       # setup on the second machine says how
+        self.assertIn("latest baton", next(line for line in second.splitlines() if "keys trust sam" in line))
         self.work(laptop)
         push = ("push", "--session", self.SID)
         self.assertIn("NOT encrypted", self.baton(laptop, *push, "--preview"))
@@ -2585,6 +4083,8 @@ class SetupPublishesYourKey(unittest.TestCase):
         for into in ((), ("--into", "codex", "--no-launch")):
             out = self.baton(third, "pull", "--mine", "--force", *into)
             self.assertNotIn("not you", out)
+            if into:
+                self.assertIn("`baton pull --mine --into codex`", out)
             for step in ("not for this computer", "baton keys trust sam", "baton push", "baton pull --mine"):
                 self.assertIn(step, out)
             self.assertNotIn("run `baton setup` here", out)             # its key is already on the repo
@@ -2705,8 +4205,9 @@ class SetupPublishesYourKey(unittest.TestCase):
         cory, dana = self.clone("cory"), self.clone("dana")
         self.baton(dana, "setup", "--name", "dana", "--partner", "cory")
         out = self.baton(cory, "setup", "--name", "cory", "--partner", "dana").rstrip().splitlines()
-        self.assertIn("| bash -s -- --partner cory", out[-1])
-        self.assertIn("restart Claude Code", out[-3])
+        self.assertIn("| bash -s -- --partner cory", out[-2])
+        self.assertEqual(out[-1].strip(), baton.windows_join_line({"name": "cory"}))
+        self.assertIn("restart Claude Code", out[-4])
         self.work(cory)
         (cory / ".env").write_text("KEY=1\n")
         note = ("push", "--session", self.SID, "--note", "token ghp_" + "a1B2" * 9)
@@ -2721,8 +4222,428 @@ class SetupPublishesYourKey(unittest.TestCase):
         out = self.baton(dana, "pull", "--no-launch", "--no-verify")
         self.assertIn("your uncommitted changes were stashed (git stash list)", out)
         self.assertLess(out.index("hand back"), out.index("claude --resume"))
-        self.assertIn("with your own uncommitted changes", self.baton(dana, "undo"))
+        self.assertIn("with the uncommitted changes you had before it", self.baton(dana, "undo"))
         self.assertEqual((dana / "a.txt").read_text(), "mine\n")
+
+    PULL = ("pull", "--from", "cory", "--no-launch", "--no-verify")
+
+    def handed_to_dana(self, branch="main"):
+        """Cory hands off wip.txt; dana has an edit and a new file of her own, not committed."""
+        cory, dana = self.clone("cory"), self.clone("dana")
+        for app, name, partner in ((cory, "cory", "dana"), (dana, "dana", "cory")):
+            self.baton(app, "setup", "--name", name, "--partner", partner, "--continue", "off")
+        if branch != "main":
+            self.git(cory, "checkout", "-qb", branch)
+            (cory / "b.txt").write_text("b\n")
+            self.git(cory, "add", "b.txt")
+            self.git(cory, "commit", "-qm", "b")
+        self.work(cory)
+        self.baton(cory, "push", "--session", self.SID, "--yes")
+        (dana / "a.txt").write_text("mine\n")
+        (dana / "notes.txt").write_text("my notes\n")
+        return cory, dana
+
+    def assert_dana_is_back(self, dana):
+        self.assertEqual(self.git(dana, "branch", "--show-current").strip(), "main")
+        self.assertEqual(self.git(dana, "log", "--format=%s").split(), ["init"])
+        self.assertEqual((dana / "a.txt").read_text(), "mine\n")
+        self.assertEqual((dana / "notes.txt").read_text(), "my notes\n")
+        self.assertFalse((dana / "wip.txt").exists())
+        self.assertEqual(self.git(dana, "stash", "list"), "")
+
+    def run_advice(self, cwd, out, rx):
+        """Run the git command a screen gives you."""
+        self.git(cwd, *baton.re.search(r"`git (%s[^`]*)`" % rx, out).group(1).split())
+
+    def test_pulling_twice_can_still_be_undone_back_to_your_own_work(self):
+        for branch in ("main", "feature"):
+            with self.subTest(branch=branch):
+                cory, dana = self.handed_to_dana(branch)
+                self.baton(dana, *self.PULL)
+                self.baton(dana, *self.PULL, "--force")
+                self.baton(dana, *self.PULL, "--into", "codex")
+                for _ in range(2):
+                    out = self.baton(dana, "undo")
+                    self.assertIn("back on " + branch, out)
+                    self.assertIn("`baton undo` again", out)
+                    self.assertIn("stash@{", out)
+                    self.assertEqual((dana / "wip.txt").read_text(), "wip\n")
+                out = self.baton(dana, "undo")
+                self.assertIn("with the uncommitted changes you had before it", out)
+                self.assertNotIn("again", out)
+                self.assert_dana_is_back(dana)
+                self.assertFalse(self.has_session(dana))
+                self.assertIn("nothing to undo", self.baton(dana, "undo", ok=False))
+                for app in (cory, dana):
+                    baton.rmtree(app.parent)
+
+    def test_two_pulls_in_the_same_second_make_two_stashes(self):
+        """The same changes, message and second would give git the same commit, so the second stash wasn't recorded."""
+        app = self.clone("dana")
+        head, shas = self.git(app, "rev-parse", "HEAD").strip(), []
+        same = {"GIT_%s_%s" % (who, what): v for who in ("AUTHOR", "COMMITTER")
+                for what, v in (("DATE", "2026-01-01T00:00:00Z"), ("NAME", "t"), ("EMAIL", "t@t"))}
+        with mock.patch.dict(os.environ, same), mock.patch.object(baton, "now_stamp", return_value="20260101-000000"):
+            for _ in range(2):
+                (app / "a.txt").write_text("mine\n")
+                baton.restore_code(app, {"head": head, "wip": head, "branch": "main"}, "cory", False)
+                shas.append(self.git(app, "rev-parse", "refs/stash").strip())
+        self.assertNotEqual(*shas)
+        self.assertEqual(len(self.git(app, "stash", "list").splitlines()), 2)
+
+    def test_what_you_did_between_two_pulls_survives_undoing_both(self):
+        _, dana = self.handed_to_dana()
+        self.baton(dana, *self.PULL)
+        (dana / "wip.txt").write_text("wip\nand mine\n")
+        (dana / ".env").write_text("KEY=1\n")
+        chat = next((dana.parent / ".claude" / "projects").glob("*/%s.jsonl" % self.SID))
+        with chat.open("a") as f:
+            f.write(json.dumps({"type": "user", "uuid": "dana-1", "message": {"role": "user", "content": "dana's turn"}}) + "\n")
+        self.baton(dana, *self.PULL)
+        self.assertNotIn("dana's turn", chat.read_text())
+        self.baton(dana, "undo")
+        self.assertEqual((dana / "wip.txt").read_text(), "wip\nand mine\n")
+        self.assertEqual((dana / ".env").read_text(), "KEY=1\n")
+        self.assertIn("dana's turn", chat.read_text())
+        self.assertIn("you've changed files since the pull", self.baton(dana, "undo", ok=False))
+        (dana / "wip.txt").write_text("wip\n")
+        out = self.baton(dana, "undo", ok=False)                        # never pushed or compared, but still yours
+        self.assertIn("you've changed files since the pull", out)
+        self.assertIn("`baton undo --force`", out)
+        advised = baton.re.search(r"run `git (stash[^`]*)`", out).group(1).split()  # what it says to do, word for word
+        self.git(dana, *advised)
+        out = self.baton(dana, "undo", "--force")
+        self.assertEqual((dana / "a.txt").read_text(), "mine\n")
+        self.assertIn("KEY=1", self.git(dana, "show", "stash@{0}^3:.env"))
+        self.assertFalse(chat.exists())
+        self.assertIn("dana's turn", Path(baton.re.search(r"saved at (\S+\.jsonl)", out).group(1)).read_text())
+
+    def test_undo_keeps_what_you_committed_since_the_pull(self):
+        for branch in ("main", "feature"):
+            with self.subTest(branch=branch):
+                cory, dana = self.handed_to_dana(branch)
+                self.baton(dana, *self.PULL)
+                self.git(dana, "add", "-A")
+                self.git(dana, "commit", "-qm", "their work, committed as it came")
+                out = self.baton(dana, "undo")
+                self.assert_dana_is_back(dana)
+                kept = baton.re.search(r"baton-backup/\S+", out).group(0)
+                self.assertIn("committed as it came", self.git(dana, "log", "-1", "--format=%s", kept))
+                for app in (cory, dana):
+                    baton.rmtree(app.parent)
+
+    def test_a_second_pull_after_you_moved_on_says_where_your_first_changes_are(self):
+        _, dana = self.handed_to_dana()
+        self.baton(dana, *self.PULL)
+        self.git(dana, "add", "-A")
+        self.git(dana, "commit", "-qm", "kept their work")
+        self.baton(dana, *self.PULL, "--force")
+        out = self.baton(dana, "undo")
+        self.assertIn("kept their work", self.git(dana, "log", "-1", "--format=%s"))
+        self.assertNotIn("`baton undo` again", out)
+        self.run_advice(dana, out, "stash pop")
+        self.assertEqual((dana / "a.txt").read_text(), "mine\n")
+
+    def test_a_second_pull_that_stops_leaves_the_first_one_undoable(self):
+        _, dana = self.handed_to_dana("feature")
+        self.baton(dana, *self.PULL)
+        self.git(dana, "checkout", "-q", "--detach")
+        self.git(dana, "worktree", "add", "-q", str(self.d / "elsewhere"), "feature")
+        self.assertIn("another worktree", self.baton(dana, *self.PULL, ok=False))
+        self.git(dana, "worktree", "remove", "--force", str(self.d / "elsewhere"))
+        self.assertEqual((dana / "wip.txt").read_text(), "wip\n")
+        self.baton(dana, "undo")
+        self.assert_dana_is_back(dana)
+
+    def test_a_pull_that_stops_first_time_leaves_nothing_to_undo(self):
+        _, dana = self.handed_to_dana()
+        self.git(dana, "commit", "-qam", "mine alone")
+        self.assertIn("commits cory doesn't have", self.baton(dana, *self.PULL, ok=False))
+        self.assertIn("nothing to undo", self.baton(dana, "undo", ok=False))
+        self.assertEqual((dana / "notes.txt").read_text(), "my notes\n")
+
+    def test_pulling_again_after_a_crash_can_still_be_undone(self):
+        for pt in ("pull:after-stash", "pull:after-checkout", "pull:after-import"):
+            with self.subTest(pt=pt):
+                cory, dana = self.handed_to_dana()
+                self.baton(dana, *self.PULL, ok=False, BATON_CRASH_AT=pt)
+                self.baton(dana, *self.PULL, "--force")
+                self.assertIn("`baton undo` again", self.baton(dana, "undo"))
+                self.assertNotIn("again", self.baton(dana, "undo"))
+                self.assert_dana_is_back(dana)
+                for app in (cory, dana):
+                    baton.rmtree(app.parent)
+
+    def test_undo_doesnt_say_your_changes_are_back_when_their_stash_is_gone(self):
+        _, dana = self.handed_to_dana()
+        self.baton(dana, *self.PULL)
+        self.git(dana, "stash", "drop", "-q")
+        out = self.baton(dana, "undo")
+        self.assertNotIn("with the uncommitted changes", out)
+        self.assertIn("not back", out)
+        self.assertEqual((dana / "a.txt").read_text(), "one\n")
+        self.run_advice(dana, out, "stash apply")
+        self.assertEqual((dana / "a.txt").read_text(), "mine\n")
+        self.assertEqual((dana / "notes.txt").read_text(), "my notes\n")
+
+    def test_undo_says_where_your_changes_are_if_git_cant_put_them_back(self):
+        _, dana = self.handed_to_dana()
+        self.baton(dana, *self.PULL)
+        with (dana / ".git" / "info" / "exclude").open("a") as f:
+            f.write("notes.txt\n")
+        (dana / "notes.txt").write_text("in the way\n")
+        out = self.baton(dana, "undo")
+        self.assert_dana_is_back(dana)
+        saved = Path(baton.re.search(r"saved in (\S+)", out).group(1))
+        self.assertEqual((saved / "notes.txt").read_text(), "in the way\n")
+
+    def on_main(self, name, text):
+        """A commit everyone's main starts from, or (None) one that removes the file."""
+        seed = self.d / "seed"
+        (seed / name).unlink() if text is None else (seed / name).write_text(text)
+        self.git(seed, "add", "-A")
+        self.git(seed, "commit", "-qm", "main: " + name)
+        self.git(seed, "push", "-q", str(self.remote), "HEAD:refs/heads/main")
+
+    def moved_main(self, line):
+        """dana staged line 10 and pulled a feature branch; then main got a change to `line`."""
+        lines = ["l%d\n" % n for n in range(1, 21)]
+        self.on_main("f.txt", "".join(lines))
+        _, dana = self.handed_to_dana("feature")
+        (dana / "f.txt").write_text("".join(lines[:9] + ["staged\n"] + lines[10:]))
+        self.git(dana, "add", "f.txt")
+        mine = "".join(lines[:9] + ["mine\n"] + lines[10:])
+        (dana / "f.txt").write_text(mine)
+        self.baton(dana, *self.PULL)
+        self.on_main("f.txt", "".join(lines[:line - 1] + ["upstream\n"] + lines[line:]))
+        self.git(dana, "fetch", "-q", "origin", "main:main")
+        return dana, mine.replace("l%d\n" % line, "upstream\n")
+
+    def test_undo_finishes_when_git_cant_restage_your_changes(self):
+        dana, want = self.moved_main(8)
+        out = self.baton(dana, "undo")
+        self.assertEqual((dana / "f.txt").read_text(), want)
+        self.assertEqual((dana / "notes.txt").read_text(), "my notes\n")
+        self.assertIn("isn't staged anymore", out)
+        kept = baton.re.search(r"baton-backup/staged\S+", out).group(0)
+        self.assertIn("staged\n", self.git(dana, "show", kept + ":f.txt"))
+        self.assertEqual(self.git(dana, "stash", "list"), "")
+        self.assertFalse(self.has_session(dana))
+        self.assertIn("nothing to undo", self.baton(dana, "undo", ok=False))
+
+    def test_undo_finishes_when_your_changes_conflict_and_keeps_their_stash(self):
+        dana, _ = self.moved_main(10)
+        out = self.baton(dana, "undo", ok=False)
+        self.assertIn("conflict in f.txt", out)
+        self.assertNotIn("stash pop", out)
+        self.assertNotIn("stash is gone", out)
+        self.assertFalse(self.has_session(dana))
+        self.assertIn("mine\n", self.git(dana, "show", "stash@{0}:f.txt"))
+        self.run_advice(dana, out, "stash drop")
+        self.assertIn("nothing to undo", self.baton(dana, "undo", ok=False))
+
+    def test_a_leftover_stash_isnt_advised_with_index_when_that_cant_work(self):
+        lines = ["l%d\n" % n for n in range(1, 21)]
+        self.on_main("f.txt", "".join(lines))
+        _, dana = self.handed_to_dana()
+        (dana / "f.txt").write_text("".join(lines[:9] + ["mine\n"] + lines[10:]))
+        self.git(dana, "add", "f.txt")
+        self.baton(dana, *self.PULL)
+        (dana / "f.txt").write_text("".join(lines[:7] + ["later\n"] + lines[8:]))
+        self.git(dana, "add", "-A")
+        self.git(dana, "commit", "-qm", "kept their work")
+        self.baton(dana, *self.PULL, "--force")
+        out = self.baton(dana, "undo")
+        self.run_advice(dana, out, "stash (?:pop|apply)")
+        self.assertIn("later\nl9\nmine\n", (dana / "f.txt").read_text())
+        self.assertEqual((dana / "notes.txt").read_text(), "my notes\n")
+
+    def test_undo_leaves_an_ignored_file_your_old_branch_no_longer_has(self):
+        self.on_main("conf.txt", "shared\n")
+        cory, dana = self.clone("cory"), self.clone("dana")
+        for app, name, partner in ((cory, "cory", "dana"), (dana, "dana", "cory")):
+            self.baton(app, "setup", "--name", name, "--partner", partner, "--continue", "off")
+        self.git(cory, "checkout", "-qb", "feature")
+        self.git(cory, "rm", "-q", "conf.txt")
+        (cory / ".gitignore").write_text("conf.txt\n")
+        self.git(cory, "add", "-A")
+        self.git(cory, "commit", "-qm", "own conf")
+        self.work(cory)
+        self.baton(cory, "push", "--session", self.SID, "--yes")
+        self.baton(dana, *self.PULL)
+        (dana / "conf.txt").write_text("dana's own\n")
+        self.on_main("conf.txt", None)
+        self.git(dana, "fetch", "-q", "origin", "main:main")
+        self.baton(dana, "undo")
+        self.assertEqual((dana / "conf.txt").read_text(), "dana's own\n")
+
+    def test_undo_moves_a_newer_file_out_of_the_way_of_your_stashed_one(self):
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                self.on_main(".gitignore", "*.tmp\n%s\n" % staged)
+                cory, dana = self.clone("cory"), self.clone("dana")
+                for app, name, partner in ((cory, "cory", "dana"), (dana, "dana", "cory")):
+                    self.baton(app, "setup", "--name", name, "--partner", partner, "--continue", "off")
+                (cory / ".gitignore").write_text("*.tmp\n*.log\n")
+                self.work(cory)
+                self.baton(cory, "push", "--session", self.SID, "--yes")
+                (dana / "a.txt").write_text("mine\n")
+                (dana / "run.log").write_text("before\n")
+                if staged:
+                    self.git(dana, "add", "run.log")
+                self.baton(dana, *self.PULL)
+                (dana / "run.log").write_text("after\n")
+                out = self.baton(dana, "undo")
+                self.assertEqual((dana / "run.log").read_text(), "before\n")
+                self.assertEqual((dana / "a.txt").read_text(), "mine\n")
+                self.assertEqual(self.git(dana, "stash", "list"), "")
+                saved = Path(baton.re.search(r"saved in (\S+)", out).group(1))
+                self.assertEqual((saved / "run.log").read_text(), "after\n")
+                for app in (cory, dana):
+                    baton.rmtree(app.parent)
+
+    def test_undo_keeps_files_added_next_to_the_imported_conversation(self):
+        for mine, record in ((False, "new"), (True, "new"), (True, "0.13.0")):
+            with self.subTest(mine=mine, record=record):
+                cory, dana = self.clone("cory"), self.clone("dana")
+                for app, name, partner in ((cory, "cory", "dana"), (dana, "dana", "cory")):
+                    self.baton(app, "setup", "--name", name, "--partner", partner, "--continue", "off")
+                self.work(cory)
+                theirs = next((cory.parent / ".claude" / "projects").glob("*/%s.jsonl" % self.SID)).with_suffix("")
+                (theirs / "subagents").mkdir(parents=True)
+                (theirs / "subagents" / "agent-1.jsonl").write_text('{"by": "cory"}\n')
+                self.baton(cory, "push", "--session", self.SID, "--yes")
+                self.baton(dana, *self.PULL)
+                side = next((dana.parent / ".claude" / "projects").glob("*/%s.jsonl" % self.SID)).with_suffix("")
+                self.assertTrue((side / "subagents" / "agent-1.jsonl").exists())
+                if mine:
+                    (side / "subagents" / "agent-2.jsonl").write_text('{"by": "dana"}\n')
+                if record != "new":             # it didn't note which files came with the pull
+                    f = next((dana.parent / ".baton" / "state").glob("last-pull-*.json"))
+                    u = json.loads(f.read_text(encoding="utf-8"))
+                    del u["transcript"]["side"]
+                    f.write_text(json.dumps(u), encoding="utf-8")
+                out = self.baton(dana, "undo")
+                self.assertEqual("which changed since the pull" in out, mine and record == "new", out)
+                self.assertFalse(side.exists())
+                saved = baton.re.search(r"saved in (\S+)", out)
+                self.assertEqual(bool(saved), mine, out)
+                if mine:
+                    self.assertIn("dana", (Path(saved.group(1)) / "subagents" / "agent-2.jsonl").read_text())
+                for app in (cory, dana):
+                    baton.rmtree(app.parent)
+
+    def test_undo_saves_an_ignored_file_your_old_branch_would_replace(self):
+        for branch in ("main", "feature"):
+            with self.subTest(branch=branch):
+                cory = self.clone("cory")
+                (cory / "conf.txt").write_text("shared, %s\n" % branch)
+                self.git(cory, "add", "conf.txt")
+                self.git(cory, "commit", "-qm", "conf")
+                self.git(cory, "push", "-q", "origin", "main")
+                dana = self.clone("dana")
+                for app, name, partner in ((cory, "cory", "dana"), (dana, "dana", "cory")):
+                    self.baton(app, "setup", "--name", name, "--partner", partner, "--continue", "off")
+                if branch != "main":
+                    self.git(cory, "checkout", "-qb", branch)
+                self.git(cory, "rm", "-q", "conf.txt")
+                (cory / ".gitignore").write_text("conf.txt\n")
+                self.git(cory, "add", "-A")
+                self.git(cory, "commit", "-qm", "everyone has their own conf")
+                self.work(cory)
+                self.baton(cory, "push", "--session", self.SID, "--yes")
+                self.baton(dana, *self.PULL)
+                (dana / "conf.txt").write_text("dana's own\n")
+                out = self.baton(dana, "undo")
+                self.assertEqual((dana / "conf.txt").read_text(), "shared, %s\n" % branch)
+                saved = Path(baton.re.search(r"saved in (\S+)", out).group(1))
+                self.assertEqual((saved / "conf.txt").read_text(), "dana's own\n")
+                for app in (cory, dana):
+                    baton.rmtree(app.parent)
+
+    def test_undo_leaves_files_only_their_uncommitted_gitignore_hid(self):
+        cory = self.clone("cory")
+        (cory / ".gitignore").write_text("*.tmp\n")
+        self.git(cory, "add", ".gitignore")
+        self.git(cory, "commit", "-qm", "ignore")
+        self.git(cory, "push", "-q", "origin", "main")
+        dana = self.clone("dana")
+        for app, name, partner in ((cory, "cory", "dana"), (dana, "dana", "cory")):
+            self.baton(app, "setup", "--name", name, "--partner", partner, "--continue", "off")
+        (cory / ".gitignore").write_text("*.tmp\nlocal/\n*.log\n")
+        self.work(cory)
+        (cory / "new").mkdir()
+        (cory / "new" / "theirs.txt").write_text("theirs\n")
+        self.baton(cory, "push", "--session", self.SID, "--yes")
+        self.baton(dana, *self.PULL)
+        (dana / "local").mkdir()
+        (dana / "local" / "db.txt").write_text("dana's data\n")
+        (dana / "new" / "run.log").write_text("dana's log\n")
+        self.baton(dana, "undo")
+        self.assertEqual((dana / "local" / "db.txt").read_text(), "dana's data\n")
+        self.assertEqual((dana / "new" / "run.log").read_text(), "dana's log\n")
+        self.assertEqual((dana / ".gitignore").read_text(), "*.tmp\n")
+        for gone in ("wip.txt", "new/theirs.txt"):
+            self.assertFalse((dana / gone).exists(), gone)
+
+    def test_undo_brings_back_what_you_had_staged(self):
+        _, dana = self.handed_to_dana()
+        (dana / "a.txt").write_text("staged\n")
+        self.git(dana, "add", "a.txt")
+        (dana / "a.txt").write_text("mine\n")
+        self.baton(dana, *self.PULL)
+        self.baton(dana, "undo")
+        self.assertEqual(self.git(dana, "show", ":a.txt"), "staged\n")
+        self.assert_dana_is_back(dana)
+
+    def test_undoing_a_crashed_pull_leaves_an_older_pulls_stash_alone(self):
+        _, dana = self.handed_to_dana()
+        self.baton(dana, *self.PULL)
+        self.git(dana, "add", "-A")
+        self.git(dana, "commit", "-qm", "kept their work")
+        self.baton(dana, *self.PULL, "--force", ok=False, BATON_CRASH_AT="pull:after-checkout")
+        out = self.baton(dana, "undo")
+        self.assertNotIn("with the uncommitted changes", out)
+        self.assertEqual((dana / "a.txt").read_text(), "one\n")
+        self.assertIn("kept their work", self.git(dana, "log", "-1", "--format=%s"))
+        self.run_advice(dana, out, "stash pop")
+        self.assertEqual((dana / "a.txt").read_text(), "mine\n")
+
+    def test_undo_leaves_your_own_branch_alone_when_the_pull_used_another_name(self):
+        _, dana = self.handed_to_dana("feature")
+        self.git(dana, "branch", "feature")
+        self.baton(dana, *self.PULL, "--branch-as", "review")
+        mine = self.git(dana, "commit-tree", "HEAD^{tree}", "-p", "feature", "-m", "dana's own commit").strip()
+        self.git(dana, "branch", "-f", "feature", mine)
+        out = self.baton(dana, "undo")
+        self.assertEqual(self.git(dana, "rev-parse", "feature").strip(), mine)
+        self.assertEqual(self.git(dana, "branch", "--list", "review", "baton-backup/*"), "", out)
+        self.git(dana, "branch", "-D", "feature")
+        self.assert_dana_is_back(dana)
+
+    def test_undoing_a_pull_without_code_doesnt_name_a_branch(self):
+        _, dana = self.handed_to_dana()
+        self.baton(dana, *self.PULL, "--no-code")
+        self.git(dana, "checkout", "-qb", "other")
+        out = self.baton(dana, "undo")
+        self.assertNotIn("back on", out)
+        self.assertFalse(self.has_session(dana))
+        self.assertEqual(self.git(dana, "branch", "--show-current").strip(), "other")
+        self.assertEqual((dana / "a.txt").read_text(), "mine\n")
+
+    def test_undoing_a_pull_that_brought_nothing_new_keeps_your_conversation(self):
+        """The copy an earlier pull replaced isn't this pull's to put back."""
+        cory, dana = self.handed_to_dana()
+        self.baton(dana, *self.PULL)
+        chat = next((dana.parent / ".claude" / "projects").glob("*/%s.jsonl" % self.SID))
+        theirs = chat.read_text()
+        chat.write_text(theirs + json.dumps({"type": "user", "uuid": "dana-1"}) + "\n")
+        self.baton(dana, *self.PULL)
+        self.baton(dana, *self.PULL, "--force")
+        self.baton(dana, "undo")
+        self.assertEqual(chat.read_text(), theirs)
+        self.baton(dana, "undo")
+        self.assertIn("dana-1", chat.read_text())
 
     def test_the_first_screens_say_only_what_is_true(self):
         cory = self.clone("cory")
@@ -2822,6 +4743,23 @@ class SetupPublishesYourKey(unittest.TestCase):
             shutil.rmtree(str(desk.parent / ".baton" / "state"), ignore_errors=True)
             self.baton(desk, "pull", "--mine", "--force", *into, ok=False, BATON_CRASH_AT="pull:after-import")
             self.assertIn(baton.NOT_IN_THE_OPEN, self.baton(desk, "push", *push, "--yes", ok=False))
+
+    def test_undo_back_to_an_encrypted_conversation_keeps_it_private(self):
+        """A later copy in the open used to make baton forget that the one undo brings back came encrypted."""
+        laptop, desk = self.clone("laptop"), self.clone("desk")
+        for app in (laptop, desk):
+            self.baton(app, "setup", "--name", "sam")
+        self.work(laptop)
+        self.approve_machine(laptop, desk)
+        push = ("push", "--session", self.SID, "--yes")
+        for into, back in (((), ("--session", self.SID)), (("--into", "codex", "--no-launch"), ("--agent", "codex"))):
+            shutil.rmtree(str(desk.parent / ".baton" / "state"), ignore_errors=True)
+            self.baton(laptop, *push)
+            self.baton(desk, "pull", "--mine", "--force", *into)
+            self.baton(laptop, *push, BATON_ENCRYPT="off")
+            self.baton(desk, "pull", "--mine", "--force", *into)
+            self.baton(desk, "undo")
+            self.assertIn(baton.NOT_IN_THE_OPEN, self.baton(desk, "push", *back, "--yes", ok=False))
 
     def test_a_handoff_counts_as_encrypted_unless_its_plainly_not(self):
         for found, meta, want in ((False, {}, True), (False, {"encrypted": {"to": []}}, True),     # git couldn't say
@@ -3079,6 +5017,47 @@ class SetupPublishesYourKey(unittest.TestCase):
         return self.baton(run, "gate", "--owner", "dana", CLAUDE_CODE_REMOTE="true", **extra)
 
     WAKE = ("push", "--no-session", "--wake", "--yes", "--note", "carry on")
+
+    def test_an_ask_needs_readable_text_before_a_cloud_run(self):
+        cory, dana, run = self.join("cory", "dana"), self.join("dana", "cory"), self.cloud_run("run")
+        self.baton(cory, "ask", "dana", "add tests")
+        ref = "refs/baton/cory-ask/session"
+        edit = self.clone("edit")
+        self.git(edit, "fetch", "origin", ref)
+        self.git(edit, "checkout", "-q", "FETCH_HEAD")
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                if missing:
+                    (edit / "HANDOFF.md").unlink()
+                else:
+                    (edit / "HANDOFF.md").write_text("   \n")
+                self.git(edit, "commit", "-qam", "empty ask")
+                self.git(edit, "push", "origin", "HEAD:" + ref)
+                out = self.gate(run)
+                self.assertNotIn("go cory", out)
+                self.assertIn("stop:", out)
+
+    def test_setup_cant_confirm_cloud_is_off_from_old_rules(self):
+        dana, desk = self.join("dana", "cory"), self.join("dana", "cory", home="desk")
+        self.baton(dana, "cloud", "announce", "--for", "cory")
+        self.remote.rename(self.d / "offline.git")
+        out = self.baton(desk, "setup")
+        self.assertIn("couldn't check", out)
+        self.assertNotIn("won't continue", out)
+
+    def test_resending_to_yourself_warns_about_the_other_recipients(self):
+        laptop, desk = self.clone("laptop"), self.clone("desk")
+        self.baton(laptop, "setup", "--name", "sam")
+        for who in ("eli", "eve"):
+            self.baton(self.clone(who), "setup", "--name", who)
+            self.baton(laptop, "keys", "trust", who)
+        self.work(laptop)
+        self.baton(laptop, "push", "--session", self.SID, "--yes")
+        self.baton(desk, "setup", "--name", "sam")
+        out = self.baton(desk, "pull", "--mine")
+        self.assertIn("`baton push --to sam`", out)
+        self.assertIn("for you only", out)
+        self.assertIn("send it again to eli and eve", out)
 
     def test_unannounce_stops_the_cloud_agent_until_announced_again(self):
         cory, dana, run = self.join("cory", "dana"), self.join("dana", "cory"), self.cloud_run("run")
@@ -3642,6 +5621,22 @@ class SetupPublishesYourKey(unittest.TestCase):
         line = next((x for x in out.splitlines() if "pytest -q -k initech" in x), "")
         self.assertIn("readable by anyone who can read the repo", line)
 
+    @unittest.skipIf(os.name == "nt", "baton watch needs macOS or Linux")
+    def test_wake_waits_for_a_human_relay_step(self):
+        cory, dana = self.join("cory", "dana"), self.join("dana", "cory")
+        self.baton(cory, *self.WAKE, "--relay", "human:dana:review it", "--relay", "agent:cory:ship it")
+        out = self.baton(dana, "watch", "--once", "--dry-run", "--repo", str(dana))
+        self.assertNotIn("would start your Claude", out)
+        self.assertFalse(self.sent_meta("cory")["continue"])
+
+    def test_an_agent_relay_step_wakes_the_registered_routine(self):
+        cory, dana = self.join("cory", "dana"), self.join("dana", "cory")
+        nowhere = {"BATON_ALLOW_ANY_FIRE_URL": "1"}
+        self.baton(cory, "cloud", "add", "dana", "--url", "http://127.0.0.1:1/fire", "--token-stdin", input="tok\n", **nowhere)
+        out = self.baton(cory, "push", "--no-session", "--yes", "--note", "go", "--relay", "agent:dana:test it", **nowhere)
+        self.assertEqual(self.sent_meta("cory")["route"], "cloud")
+        self.assertIn("couldn't reach the routine", out)
+
     def relay_to_dana(self):
         """cory's relay is at dana's step, eve is next, and dana (whose partner is cory) has picked it up."""
         cory, dana, eve = self.join("cory", "dana"), self.join("dana", "cory"), self.join("eve", "cory")
@@ -3996,6 +5991,112 @@ class SetupPublishesYourKey(unittest.TestCase):
                     self.assertNotIn(key, text)
 
 
+@unittest.skipUnless(shutil.which("age") and shutil.which("age-keygen"), "needs age")
+class ExportFiles(unittest.TestCase):
+    def setUp(self):
+        repo = SetupPublishesYourKey()
+        self.addCleanup(repo.doCleanups)
+        repo.setUp()
+        repo.path += os.pathsep + repo.git(repo.d, "--exec-path").strip()
+        self.app = repo.clone("cory")
+        self.baton = repo.baton
+        self.baton(self.app, "setup", "--name", "cory", "--partner", "dana")
+        repo.work(self.app)
+        self.baton(self.app, "push", "--session", repo.SID, "--note", "first", "--yes")
+        self.out = self.app / "résumé 日本"
+        self.export = ("export", "--mine", "--package", str(self.out))
+
+    def test_reexport_leaves_a_hard_linked_copy_alone(self):
+        self.baton(self.app, *self.export)
+        copy = self.app.parent / "saved.md"
+        os.link(self.out / "brief.md", copy)
+        saved = copy.read_bytes()
+        self.baton(self.app, "push", "--no-session", "--note", "second", "--yes")
+        message = self.baton(self.app, *self.export, ok=False)
+        self.assertEqual(copy.read_bytes(), saved)
+        self.assertIn("hard link", message)
+
+class GitSettings(unittest.TestCase):
+    SID = SetupPublishesYourKey.SID
+    git = SetupPublishesYourKey.git
+    baton = SetupPublishesYourKey.baton
+    clone = SetupPublishesYourKey.clone
+    join = SetupPublishesYourKey.join
+    work = SetupPublishesYourKey.work
+
+    def setUp(self):
+        SetupPublishesYourKey.setUp(self)
+        self.sender = self.join("cory", "dana")
+        self.receiver = self.join("dana", "cory")
+        self.work(self.sender)
+
+    def handoff(self):
+        self.baton(self.sender, "push", "--session", self.SID, "--note", "changes", "--yes")
+        self.baton(self.receiver, "pull", "--from", "cory")
+
+    def test_windows_line_endings_dont_rewrite_the_file(self):
+        """With core.autocrlf (the default in Git for Windows) an edit must not arrive as a change to every line."""
+        name = self.git(self.sender, "ls-files").split()[0]
+        lines = self.git(self.sender, "show", "HEAD:" + name).splitlines() + ["one more"]
+        self.git(self.sender, "config", "core.autocrlf", "true")
+        (self.sender / name).write_bytes("".join(x + "\r\n" for x in lines).encode())
+        self.handoff()
+        self.assertEqual((self.receiver / name).read_bytes(), "".join(x + "\n" for x in lines).encode())
+
+    def test_handoff_skips_project_hooks(self):
+        hooks = self.d / "hooks"
+        hooks.mkdir()
+        for name in ("post-index-change", "post-checkout"):
+            hook = hooks / name
+            hook.write_text("#!/bin/sh\necho ran > .git/hook-ran\nexit 1\n")
+            hook.chmod(0o755)
+        for app in (self.sender, self.receiver):
+            self.git(app, "config", "core.hooksPath", str(hooks))
+        self.handoff()
+        for app in (self.sender, self.receiver):
+            self.assertFalse((app / ".git" / "hook-ran").exists())
+
+
+class PullMessages(unittest.TestCase):
+    def test_empty_pull_suggests_push(self):
+        with self.assertRaisesRegex(baton.BatonError, r"nothing to pull.*\n.*baton push"):
+            baton.pick_handoff({}, {"name": "dana"}, None)
+
+    @unittest.skipUnless(shutil.which("age") and shutil.which("age-keygen"), "needs age")
+    def test_repeat_pull_keeps_the_original_stash(self):
+        repo = SetupPublishesYourKey()
+        self.addCleanup(repo.doCleanups)
+        repo.setUp()
+        repo.path += os.pathsep + repo.git(repo.d, "--exec-path").strip()
+        _, dana = repo.handed_to_dana()
+        repo.baton(dana, *repo.PULL)
+        before = repo.git(dana, "stash", "list")
+        out = repo.baton(dana, *repo.PULL)
+        self.assertIn("already here", out)
+        self.assertIn("--force", out)
+        self.assertEqual(repo.git(dana, "stash", "list"), before)
+        repo.baton(dana, "undo")
+        repo.assert_dana_is_back(dana)
+
+    def test_send_interrupt(self):
+        with mock.patch.object(baton, "tty", return_value=True), mock.patch("builtins.input", side_effect=KeyboardInterrupt), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err, self.assertRaises(SystemExit) as stop:
+            baton.confirm("  Send it?")
+        self.assertEqual(stop.exception.code, 130)
+        self.assertIn("nothing was sent", err.getvalue())
+
+    def test_saved_conversation_names_subagent_backup(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(baton, "BATON_HOME", Path(tmp)), \
+                mock.patch.object(baton, "projects_dir", return_value=Path(tmp) / "projects"):
+            notes = []
+            for name in ("before", "after"):
+                baton.install_transcript('{"uuid":"%s-turn"}' % name, {"subagents/a": name.encode()},
+                                         tmp, str, "chat", "app", notes)
+            saved = next(Path(tmp).glob("backups/app/conversation-files-*"))
+            self.assertEqual((saved / "chat/subagents/a").read_bytes(), b"before")
+            self.assertIn(str(saved), next(n for n in notes if "conversation" in n))
+
+
 class Try(unittest.TestCase):
     """`baton try`: the whole loop in a sandbox that never points at the user's own baton, git or AI setup."""
 
@@ -4049,6 +6150,21 @@ class Try(unittest.TestCase):
             self.assertEqual(list(home.iterdir()), [], "baton try wrote to the real home")
             self.assertEqual(list(tmp.iterdir()), [], "baton try left its sandbox behind")
             return p.stdout
+
+    @unittest.skipIf(os.name == "nt", "needs SIGTERM")
+    def test_terminated_try_removes_its_sandbox(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = dict(os.environ, HOME=d, TMPDIR=d, BATON_HOME=str(Path(d) / ".baton"))
+            with subprocess.Popen([sys.executable, "-u", str(HERE.parent / "baton"), "try", "--fast"],
+                                  env=env, stdout=subprocess.PIPE) as p:
+                for line in p.stdout:
+                    if b"2/5  " in line:
+                        p.terminate()
+                        break
+                else:
+                    self.fail("try never reached step 2")
+                p.communicate(timeout=30)
+            self.assertEqual(list(Path(d).glob("baton-try-*")), [])
 
     def test_whole_loop_without_age(self):
         if os.name == "nt":     # Git for Windows' cmd\ folder: git and nothing else baton looks for (no age)
@@ -4251,6 +6367,424 @@ class WhyRecord(unittest.TestCase):
     def test_a_slow_line_history_doesnt_stop_why(self):
         with mock.patch.object(baton, "_run_git", side_effect=baton.GitStuck("slow")):
             self.assertEqual(baton.line_history("/nowhere", "a.py", 1, "HEAD"), [])
+
+
+class KeyFiles(unittest.TestCase):
+    pq = "age1pq1" + "a" * 1000
+    classic = "age1" + "b" * 58
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for patch in (mock.patch.object(baton, "BATON_HOME", Path(tmp.name)),
+                      mock.patch.object(shutil, "which", return_value="age-keygen"),
+                      mock.patch.object(subprocess, "run", side_effect=self.keygen)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.old = False
+        self.next_pq = self.pq
+
+    def test_changed_key_with_damaged_pins(self):
+        self.assertEqual(baton.load_known_keys(), {})
+        f = baton.known_keys_file()
+        with mock.patch.object(baton, "published_keys", return_value={"desk": (self.pq, "desk")}):
+            for data in (b'{"sam":{"desk":"old"', b'[]', b'{"sam":42}', b'{"sam":{"desk":42}}'):
+                with self.subTest(data=data):
+                    f.write_bytes(data)
+                    with self.assertRaisesRegex(baton.BatonError, "known-keys.json"):
+                        baton.teammate_keys(None, {}, "sam")
+                    self.assertEqual(f.read_bytes(), data)
+            f.unlink()
+            self.assertEqual(baton.teammate_keys(None, {}, "sam")[0], [self.pq])
+
+    def keygen(self, args, **kwargs):
+        path = Path(args[-1])
+        if "-y" in args:
+            return subprocess.CompletedProcess(args, 0, path.read_text(), "")
+        if self.old and "-pq" in args:
+            return subprocess.CompletedProcess(args, 1, "", "flag provided but not defined: -pq")
+        if not self.started.is_set():
+            self.started.set()
+            self.release.wait(3)
+        try:
+            with path.open("x") as f:
+                if "-pq" in args:
+                    f.write(self.next_pq)
+                    self.next_pq = self.pq + baton.uuid.uuid4().hex
+                else:
+                    f.write(self.classic)
+        except FileExistsError:
+            return subprocess.CompletedProcess(args, 1, "", "file exists")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def test_first_runs(self):
+        keys = []
+        threads = [threading.Thread(target=lambda: keys.append(baton.my_age_key())) for _ in range(2)]
+        threads[0].start()
+        self.assertTrue(self.started.wait(2))
+        threads[1].start()
+        threads[1].join(.5)
+        self.release.set()
+        for t in threads:
+            t.join()
+        self.assertEqual(keys, [self.pq, self.pq])
+        self.assertEqual(baton.age_key_file().read_text(), self.pq)
+
+    def test_old_age(self):
+        self.old = True
+        self.release.set()
+        self.assertEqual(baton.my_age_key(), self.classic)
+
+    def test_timeout(self):
+        def timeout(args, **kwargs):
+            Path(args[-1]).write_text("partial")
+            raise subprocess.TimeoutExpired(args, 20)
+
+        subprocess.run.side_effect = timeout
+        with self.assertRaises(subprocess.TimeoutExpired):
+            baton.my_age_key()
+        self.assertFalse(list(baton.BATON_HOME.glob("age-key-*.tmp")))
+
+    def test_partial_key(self):
+        def partial(args, **kwargs):
+            if "-pq" in args:
+                Path(args[-1]).write_text("partial")
+                return subprocess.CompletedProcess(args, 1, "", "unsupported option")
+            return self.keygen(args, **kwargs)
+
+        self.release.set()
+        subprocess.run.side_effect = partial
+        self.assertEqual(baton.my_age_key(), self.classic)
+
+    def test_during_upgrade(self):
+        self.release.set()
+        baton.age_key_file().write_text(self.classic)
+        keys, replace = [], os.replace
+        reader = threading.Thread(target=lambda: keys.append(baton.my_age_key()))
+
+        def swap(src, dst):
+            replace(src, dst)
+            if Path(src) == baton.age_key_file():
+                reader.start()
+                reader.join(.5)
+
+        with mock.patch.object(os, "replace", swap), mock.patch.object(baton, "repo_root", return_value=None), \
+                mock.patch.object(baton, "say"):
+            baton.keys_upgrade({"name": "sam"})
+        reader.join()
+        self.assertEqual(keys, [baton.age_key_file().read_text()])
+        self.assertEqual(keys, [self.pq])
+
+
+@unittest.skipUnless(shutil.which("age") and shutil.which("age-keygen"), "needs age")
+class CloudLending(unittest.TestCase):
+    setUp = SetupPublishesYourKey.setUp
+    git = SetupPublishesYourKey.git
+    baton = SetupPublishesYourKey.baton
+    clone = SetupPublishesYourKey.clone
+    join = SetupPublishesYourKey.join
+    cloud_run = SetupPublishesYourKey.cloud_run
+    gate = SetupPublishesYourKey.gate
+    WAKE = SetupPublishesYourKey.WAKE
+    sent_meta = SetupPublishesYourKey.sent_meta
+
+    def test_zero_usage_stops_a_cloud_run(self):
+        cory, dana, run = self.join("cory", "dana"), self.join("dana", "cory"), self.cloud_run("run")
+        self.baton(dana, "lend", "cory", "--session", "0")
+        self.baton(cory, *self.WAKE)
+        self.assertIn("stop:", self.gate(run))
+
+    def test_a_registered_routine_respects_who_can_start_it(self):
+        cory, dana = self.join("cory", "dana"), self.join("dana", "cory")
+        self.baton(dana, "cloud", "announce", "--for", "eve")
+        nowhere = {"BATON_ALLOW_ANY_FIRE_URL": "1"}
+        self.baton(cory, "cloud", "add", "dana", "--url", "http://127.0.0.1:1/fire", "--token-stdin", input="tok\n", **nowhere)
+        out = self.baton(cory, *self.WAKE, "--relay", "agent:dana:test it", **nowhere)
+        self.assertEqual(self.sent_meta("cory")["route"], "local", out)
+        self.assertIn("hasn't allowed cory", self.baton(cory, "wake", "dana", **nowhere))
+
+    def test_wake_cant_use_old_rules_during_a_pause(self):
+        cory, dana = self.join("cory", "dana"), self.join("dana", "cory")
+        desk = self.join("dana", "cory", home="desk")
+        self.baton(dana, "lend", "--resume")
+        self.baton(cory, *self.WAKE)
+        nowhere = {"BATON_ALLOW_ANY_FIRE_URL": "1"}
+        self.baton(cory, "cloud", "add", "dana", "--url", "http://127.0.0.1:1/fire", "--token-stdin", input="tok\n", **nowhere)
+        self.baton(desk, "lend", "--pause")
+        self.remote.rename(self.d / "offline.git")
+        self.assertIn("didn't wake", self.baton(cory, "wake", "dana", **nowhere))
+
+
+@unittest.skipUnless(os.name != "nt" and shutil.which("age") and shutil.which("age-keygen"), "needs sh and age")
+class RemoteFailures(unittest.TestCase):
+    SID = SetupPublishesYourKey.SID
+    setUp = SetupPublishesYourKey.setUp
+    git = SetupPublishesYourKey.git
+    baton = SetupPublishesYourKey.baton
+    clone = SetupPublishesYourKey.clone
+    join = SetupPublishesYourKey.join
+    work = SetupPublishesYourKey.work
+
+    def test_rejected_code_leaves_no_session(self):
+        self.path += os.pathsep + self.git(self.d, "--exec-path").strip()
+        cory = self.join("cory", "dana")
+        self.join("dana", "cory")
+        self.work(cory)
+        hook = self.remote / "hooks" / "update"
+        hook.write_text('#!/bin/sh\n[ "$1" != refs/heads/baton/cory ]\n')
+        hook.chmod(0o755)
+        for atomic in ("true", "false"):        # some servers can't take all of a push or none of it
+            with self.subTest(atomic=atomic):
+                self.git(self.remote, "config", "receive.advertiseAtomic", atomic)
+                out = self.baton(cory, "push", "--session", self.SID, "--yes", ok=False)
+                self.assertIn("hook declined", out)
+                self.assertEqual(self.git(self.remote, "for-each-ref", "refs/baton/cory/session",
+                                          "refs/heads/baton/cory-session"), "")
+                self.assertNotIn("remote refused refs/baton", out)
+
+    def test_rejected_pause_doesnt_claim_cloud_runs_stopped(self):
+        self.path += os.pathsep + self.git(self.d, "--exec-path").strip()
+        cory = self.join("cory")
+        self.baton(cory, "lend", "--resume")
+        hook = self.remote / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        out = self.baton(cory, "lend", "--pause")
+        self.assertIn("couldn't share", out)
+        self.assertNotIn("no teammate runs at all", out)
+        self.assertIn("cloud runs may still start", out)
+
+    def test_slow_pull_names_the_remote_operation(self):
+        cory = self.join("cory")
+        wrapper = self.bin / "git"
+        wrapper.unlink()
+        wrapper.write_text('#!/bin/sh\nfor arg do if [ "$arg" = fetch ]; then exec /bin/sleep 3; fi; done\n'
+                           'exec "' + shutil.which("git") + '" "$@"\n')
+        wrapper.chmod(0o755)
+        out = self.baton(cory, "pull", ok=False, BATON_NET_TIMEOUT="1")
+        self.assertIn("git fetch timed out", out)
+
+
+@unittest.skipUnless(shutil.which("age") and shutil.which("age-keygen"), "needs age")
+class HandoffRecovery(unittest.TestCase):
+    SID = SetupPublishesYourKey.SID
+    setUp = SetupPublishesYourKey.setUp
+    git = SetupPublishesYourKey.git
+    baton = SetupPublishesYourKey.baton
+    clone = SetupPublishesYourKey.clone
+    join = SetupPublishesYourKey.join
+    work = SetupPublishesYourKey.work
+    session_files = SetupPublishesYourKey.session_files
+    fake_claude = SetupPublishesYourKey.fake_claude
+
+    def test_missing_age_after_trusting_a_teammate(self):
+        cory = self.join("cory")
+        self.join("dana")
+        self.work(cory)
+        self.baton(cory, "keys", "trust", "dana")
+        with mock.patch.object(self, "path", SetupPublishesYourKey.git_only(self)):
+            out = self.baton(cory, "push", "--session", self.SID, "--to", "dana", "--yes", ok=False)
+        self.assertIn(baton.NOT_IN_THE_OPEN, out)
+        self.assertIn("age isn't installed", out)
+
+    def test_wrong_ending_doesnt_approve_a_teammate(self):
+        cory = self.join("cory")
+        self.join("dana")
+        self.baton(cory, "keys", "trust", "dana", "q" * baton.KEY_ENDING, ok=False)
+        self.assertNotIn("dana", self.baton(cory, "keys"))
+
+    def test_changed_key_with_another_trusted_teammate(self):
+        cory = self.join("cory")
+        dana = self.join("dana")
+        self.join("eli")
+        self.work(cory)
+        for who in ("dana", "eli"):
+            self.baton(cory, "keys", "trust", who)
+        key = dana.parent / ".baton" / "age-key.txt"
+        key.rename(key.with_name("age-key-retired-20260101-000000.txt"))
+        self.baton(dana, "setup", "--name", "dana")
+        out = self.baton(cory, "push", "--session", self.SID, "--yes", ok=False)
+        self.assertIn("dana's encryption key CHANGED", out)
+
+    def test_damaged_keys(self):
+        cory = self.join("cory", "dana")
+        self.join("dana", "cory")
+        self.work(cory)
+        f = cory.parent / ".baton" / "known-keys.json"
+        f.write_bytes(b"{")
+        push = ("push", "--session", self.SID, "--to", "dana", "--yes")
+        before = self.git(self.remote, "show-ref")
+        out = self.baton(cory, *push, ok=False)
+        self.assertIn("baton keys trust <name>", out)
+        self.assertIn(str(f), out)
+        self.assertEqual(before, self.git(self.remote, "show-ref"))
+        for args in (("keys",), ("keys", "trust", "dana")):
+            out = self.baton(cory, *args, ok=False)
+            self.assertIn(str(f), out)
+            self.assertIn("your list of trusted keys", out)
+            if args == ("keys",):
+                self.assertIn("your key:", out)
+        self.assertEqual(f.read_bytes(), b"{")
+        f.rename(self.d / "broken")
+        self.baton(cory, "keys", "trust", "dana")
+        self.baton(cory, *push)
+        self.assertTrue(any(p.endswith(".age") for p in self.session_files("cory")))
+        f.write_bytes(b"{")
+        self.baton(cory, *push, BATON_ENCRYPT="off")
+        self.assertFalse(any(p.endswith(".age") for p in self.session_files("cory")))
+
+    @unittest.skipIf(os.name == "nt", "baton watch needs macOS or Linux")
+    def test_messages(self):
+        cory, dana = self.join("cory", "dana"), self.join("dana", "cory")
+        self.join("eve", "cory")
+        self.work(cory)
+        said = self.fake_claude()
+
+        def watch():
+            self.baton(dana, "watch", "--once", "--repo", str(dana))
+            if not said.exists():
+                return ""
+            text = said.read_text()
+            said.unlink()
+            return text
+
+        def limit(n):
+            self.baton(dana, "lend", "cory", "--runs-per-day", str(n), "--weekly", "100", "--session", "100")
+
+        limit(5)
+        self.baton(cory, "push", "--session", self.SID, "--wake", "--yes")
+        self.assertTrue(watch())
+        self.baton(cory, "ask", "dana", "check apples")
+        self.baton(cory, "ask", "dana", "check pears")
+        out = watch()
+        self.assertLess(out.index("check apples"), out.index("check pears"))
+        self.assertEqual(watch(), "")
+        self.baton(cory, "ask", "dana", "check plums")
+        self.baton(cory, "ask", "eve", "check lemons")
+        self.assertIn("check plums", watch())
+        self.baton(cory, "ask", "dana", "check grapes")
+        self.baton(cory, "ask", "dana", "check dates")
+        out = watch()
+        self.assertIn("check grapes", out)
+        self.assertNotIn("check dates", out)
+        limit(10)
+        self.assertIn("check dates", watch())
+
+    @unittest.skipIf(os.name == "nt", "baton watch needs macOS or Linux")
+    def test_new_watcher(self):
+        cory, dana = self.join("cory", "dana"), self.join("dana", "cory")
+        self.work(cory)
+        said = self.fake_claude()
+        self.baton(cory, "push", "--session", self.SID, "--wake", "--yes")
+        self.baton(cory, "ask", "dana", "old question")
+        self.baton(cory, "ask", "dana", "new question")
+        out = self.baton(dana, "watch", "--once", "--repo", str(dana))
+        self.assertTrue(said.exists(), out + next((dana.parent / ".baton" / "runs").glob("*.log")).read_text())
+        self.assertIn("new question", said.read_text())
+        self.assertNotIn("old question", said.read_text())
+
+    @unittest.skipIf(os.name == "nt", "baton watch needs macOS or Linux")
+    def test_older_ask_never_starts_on_someone_elses_code(self):
+        cory, dana = self.join("cory", "dana"), self.join("dana", "cory")
+        self.join("eve", "cory")
+        self.work(cory)
+        said = self.fake_claude()
+        self.baton(cory, "push", "--session", self.SID, "--to", "eve", "--yes")
+        self.baton(dana, "lend", "cory", "--runs-per-day", "5", "--weekly", "100", "--session", "100")
+        self.baton(cory, "ask", "dana", "check apples")
+        self.baton(dana, "watch", "--once", "--repo", str(dana))
+        said.unlink()
+        for wt in (dana.parent / ".baton" / "worktrees").iterdir():
+            shutil.rmtree(str(wt))
+        self.baton(cory, "ask", "dana", "check pears")
+        self.baton(cory, "ask", "eve", "check lemons")
+        out = self.baton(dana, "watch", "--once", "--repo", str(dana))
+        self.assertFalse(said.exists(), out)
+        self.assertIn("is for eve", out)
+
+    def test_undo_other_agents(self):
+        cory, dana = self.join("cory", "dana"), self.join("dana", "cory")
+        self.work(cory)
+        for agent, pattern in (("codex", "rollout-*.jsonl"), ("gemini", "session-*.jsonl")):
+            with self.subTest(agent=agent):
+                for i in range(2):
+                    (cory / "wip.txt").write_text(agent + str(i))
+                    self.baton(cory, "push", "--session", self.SID, "--yes")
+                    self.baton(dana, *SetupPublishesYourKey.PULL, "--into", agent, "--force")
+                    path = next((dana.parent / ("." + agent)).rglob(pattern))
+                    if not i:
+                        path.write_bytes(b"local edits\r\n")
+                self.assertNotEqual(path.read_bytes(), b"local edits\r\n")
+                path.write_bytes(b"continued")
+                out = self.baton(dana, "undo")
+                self.assertEqual(path.read_bytes(), b"local edits\r\n")
+                saved = out.split("before this undo is saved at ")[1].splitlines()[0]
+                self.assertEqual(Path(saved).read_bytes(), b"continued")
+
+
+@unittest.skipUnless(os.name != "nt" and shutil.which("age") and shutil.which("age-keygen"), "needs watch and age")
+class WatchRecovery(unittest.TestCase):
+    setUp = SetupPublishesYourKey.setUp
+    git = SetupPublishesYourKey.git
+    clone = SetupPublishesYourKey.clone
+    baton = SetupPublishesYourKey.baton
+    join = SetupPublishesYourKey.join
+
+    def prepare(self):
+        self.path += os.pathsep + self.git(self.d, "--exec-path").strip()
+        self.root = self.join("eve", "cory")
+        self.cory = self.join("cory", "eve")
+        self.baton(self.cory, *SetupPublishesYourKey.WAKE)
+        for key, value in (("HOME", self.root.parent), ("BATON_HOME", self.root.parent / ".baton"),
+                           ("publish_status", mock.Mock()), ("system_busy", mock.Mock(return_value=None)),
+                           ("notify", mock.Mock())):
+            patch = mock.patch.object(baton, key, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def watch(self, run):
+        args = argparse.Namespace(interval=30, once=True, dry_run=False)
+        with mock.patch.object(baton, "run_night_shift", run):
+            baton._watch_loop(args, baton.load_config(), [self.root], ["cory"], "claude")
+
+    def test_restart_picks_up_the_message_waiting_behind_a_run(self):
+        self.prepare()
+        self.baton(self.cory, "ask", "eve", "also check the docs")
+        with self.assertRaises(KeyboardInterrupt):
+            self.watch(mock.Mock(side_effect=KeyboardInterrupt))
+        run = mock.Mock(return_value=(None, "log"))
+        self.watch(run)
+        run.assert_called_once()
+        self.assertIn("also check the docs", run.call_args.kwargs["message"])
+
+    def test_full_disk_doesnt_repeat_a_run(self):
+        self.prepare()
+        run = mock.Mock(return_value=(None, "log"))
+        self.watch(run)
+        self.baton(self.cory, "ask", "eve", "check the docs")
+        state = baton.watch_state_file(self.root)
+        write = Path.write_text
+
+        def full(path, data, **kwargs):
+            if path.name == state.name:
+                write(path, "", **kwargs)
+                raise OSError(28, "No space left on device")
+            return write(path, data, **kwargs)
+
+        with mock.patch.object(Path, "write_text", full), self.assertRaises(OSError):
+            self.watch(run)
+        self.watch(run)
+        self.assertEqual(run.call_count, 2)
+        self.assertIn("check the docs", run.call_args.kwargs["message"])
+
+    def test_full_disk_doesnt_leave_the_watcher_locked(self):
+        with mock.patch.object(baton, "BATON_HOME", self.d), mock.patch.object(
+                os, "write", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(OSError), baton.Lock("watcher"):
+                self.fail("watch started")
+            self.assertFalse(baton.Lock("watcher").path.exists())
 
 
 if __name__ == "__main__":

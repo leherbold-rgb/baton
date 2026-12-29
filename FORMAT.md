@@ -14,7 +14,7 @@ handoff/
 ```
 
 `transcript.format` names the source tool's own format. baton reads and writes three, and converts
-between them through a neutral list of turns (role, text, tool calls with input and output):
+between them through a neutral list of turns (role, then text and tool calls with input and output, in order):
 
 | format | tool | where it lives |
 |---|---|---|
