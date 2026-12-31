@@ -7206,8 +7206,11 @@ def cmd_repo(args):
     steps.append(["gh", "repo", "create", name, "--private", "--source", ".", "--remote", "origin", "--push"])
     for user in args.invite or []:
         steps.append(["gh", "api", "-X", "PUT", "repos/{owner}/%s/collaborators/%s" % (name, user), "-f", "permission=push"])
+    first_commit = not root or not git_ok("rev-parse", "--verify", "-q", "HEAD", cwd=cwd)
     if args.dry_run:
-        if not (cwd / ".gitignore").exists():
+        if not first_commit:
+            say("  would push existing history, including any committed secrets. Review it first with `git log --name-only`.")
+        elif not (cwd / ".gitignore").exists():
             say("  would write a .gitignore (.env*, keys, node_modules/, .venv/, build output)")
         found = []
         for dp, dns, fns in os.walk(str(cwd)):
@@ -7217,7 +7220,8 @@ def cmd_repo(args):
                 if is_secret_path(rel, load_config()):
                     found.append(rel)
         if found:
-            say("  would keep out (look like secrets): %s" % ", ".join(sorted(found)[:10]))
+            say("  %s (look like secrets): %s" % ("would keep out" if first_commit else "check before pushing",
+                                                   ", ".join(sorted(found)[:10])))
         for st in steps:
             say("  " + " ".join(shlex.quote(x) for x in st))
         return 0
@@ -7226,7 +7230,7 @@ def cmd_repo(args):
     owner = gh_login()
     if not owner:
         die("couldn't verify your GitHub login. Run `gh auth login`, then retry `baton repo create` with the same options.")
-    if not root or not git_ok("rev-parse", "--verify", "-q", "HEAD", cwd=cwd):
+    if first_commit:
         if not root:
             git("init", "-q", cwd=cwd)
         if not any(x for x in cwd.iterdir() if x.name != ".git"):
@@ -7251,14 +7255,18 @@ def cmd_repo(args):
     for user in args.invite or []:
         q = subprocess.run(["gh", "api", "-X", "PUT", "repos/%s/%s/collaborators/%s" % (owner, name, user),
                             "-f", "permission=push"], capture_output=True, text=True, encoding="utf-8", errors="replace")
-        say("  %s invited %s%s" % ("✓" if q.returncode == 0 else "!", user,
-                                   "" if q.returncode == 0 else ": " + scrub(q.stderr.strip())[:120]))
+        if q.returncode:
+            say("  ! couldn't invite %s: %s" % (user, scrub(q.stderr.strip())[:120]))
+            say("    after fixing that, retry here:  baton invite --github %s" % shell_quote(user))
+        else:
+            say("  ✓ invited %s. Once they accept, send them the line from `baton invite`." % user)
     if args.handoff:
         cfg = load_config()
         cfg["handoff_repo"] = str(find_git_root(cwd))
         save_config(cfg)
         say("  ✓ sessions outside any repo now hand off through it")
-    say("  → your teammate: accept the invite, clone it, and run `baton pull` there")
+    if not args.invite:
+        say("  → once your teammate has access, send them the line from `baton invite`.")
     return 0
 
 
@@ -7810,7 +7818,7 @@ def cmd_setup(args):
     pick = None
     if getattr(args, "pickup", None) and not args.cloud:
         pick = parse_pickup_link(args.pickup)       # a bad link fails here, before anything is written
-        pick["who"] = link_sender(pick)
+        pick["who"] = link_sender(pick) or (cfg["partner"] if args.partner else None)
         if pick["who"] and not cfg.get("partner"):
             cfg["partner"] = slug(pick["who"])
     if args.cloud or os.environ.get("CLAUDE_CODE_REMOTE") == "true":
@@ -7924,8 +7932,8 @@ def setup_pickup(cfg, pick, root):
         die("set up, but couldn't read handoffs in %s: %s" % (root, str(e).splitlines()[0]))
     others = [k for k in handoffs if base_name(k) != base_name(cfg["name"])]
     if (who and who not in handoffs) or not others:
-        say("baton ▸ ready in %s. Nothing from %s to pick up yet; when there is, run there:  baton pull"
-            % (root, who or "your teammate"))
+        say("baton ▸ ready in %s. Nothing from %s to pick up yet; when there is, run there:  baton pull%s"
+            % (root, who or "your teammate", " --from " + who if who else ""))
         return 0
     return main(["pull", "--cwd", str(root)] + (["--from", who] if who else []))
 
@@ -8547,7 +8555,7 @@ def cmd_invite(args):
         say(line)
         say(windows_join_line(cfg), err=True)        # stdout stays the one line a shell can run
         if here:
-            say("  (it installs baton, clones %s if they don't have it, and picks up your latest handoff)" % here.name,
+            say("  (it installs baton, clones %s if needed, and picks up your latest handoff if available)" % here.name,
                 err=True)
         return 0
     root = here
@@ -8563,7 +8571,7 @@ def cmd_invite(args):
     say("baton ▸ invited %s to %s" % (user, slug_))
     say("  1. They accept at https://github.com/%s/invitations (check spam, or open that link while signed in as %s)"
         % (slug_, user))
-    say("  2. They run one line: it installs baton, clones the repo and picks up your work:\n       %s" % line)
+    say("  2. They run one line: it installs baton, clones the repo and picks up your work if available:\n       %s" % line)
     say("       " + windows_join_line(cfg))
     try:
         states = json.loads(pr_state_file().read_text(encoding="utf-8"))

@@ -1309,6 +1309,24 @@ class OrdinaryMistakes(unittest.TestCase):
         self.assertIn("--force", str(err.exception))
         self.assertIn("backup branch", str(err.exception))
 
+    def test_repo_preview_distinguishes_committed_secrets(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "sample.pem").write_text("example")
+            baton.git("init", "-q", cwd=root)
+            for committed in (False, True):
+                if committed:
+                    baton.git("add", "sample.pem", cwd=root)
+                    baton.git("commit", "-qm", "first", cwd=root, env=baton.git_env(root))
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                    self.assertEqual(baton.main(["repo", "create", "--dry-run", "--path", d]), 0)
+                preview = out.getvalue()
+                self.assertIn("sample.pem", preview)
+                self.assertEqual("would keep out" in preview, not committed, preview)
+                self.assertEqual("would write a .gitignore" in preview, not committed, preview)
+                self.assertEqual("committed secrets" in preview, committed, preview)
+                self.assertFalse((root / ".gitignore").exists())
+
     def test_logged_out_before_repo_init(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(baton, "find_git_root", return_value=None), \
                 mock.patch.object(shutil, "which", return_value="gh"), mock.patch.object(baton, "gh_login", return_value=None), \
@@ -6613,6 +6631,28 @@ class RemoteFailures(unittest.TestCase):
     join = SetupPublishesYourKey.join
     work = SetupPublishesYourKey.work
 
+    def test_repo_create_doesnt_claim_a_rejected_invitation(self):
+        app = self.clone("cory")
+        self.git(app, "remote", "remove", "origin")
+        gh = self.bin / "gh"
+        gh.write_text('#!/bin/sh\ncase "$1 $2" in\n'
+                      '  "api user") echo cory ;;\n'
+                      '  "repo create") git remote add origin "$REMOTE" && git push -q origin HEAD:main ;;\n'
+                      '  "api -X") if [ "$4" = repos/cory/app/collaborators/dana ] && [ "$ALLOW" = yes ]; then echo "{}";\n'
+                      '            else echo "permission denied" >&2; exit 1; fi ;;\n'
+                      'esac\n')
+        gh.chmod(0o755)
+        self.path += os.pathsep + self.git(self.d, "--exec-path").strip()
+        out = self.baton(app, "repo", "create", "--invite", "dana", REMOTE=str(self.remote))
+        self.assertIn("created private repo", out)
+        self.assertIn("permission denied", out)
+        self.assertNotIn("invited dana", out)
+        self.assertNotIn("accept the invite", out)
+        self.assertIn("baton invite --github dana", out)
+        retry = shlex.split(out.split("baton invite ")[1].splitlines()[0])
+        out = self.baton(app, "invite", *retry, BATON_GH_SLUG="cory/app", ALLOW="yes")
+        self.assertIn("invited dana to cory/app", out)
+
     def test_rejected_code_leaves_no_session(self):
         self.path += os.pathsep + self.git(self.d, "--exec-path").strip()
         cory = self.join("cory", "dana")
@@ -6664,6 +6704,20 @@ class HandoffRecovery(unittest.TestCase):
     work = SetupPublishesYourKey.work
     session_files = SetupPublishesYourKey.session_files
     fake_claude = SetupPublishesYourKey.fake_claude
+
+    def test_invite_waits_for_the_named_partner(self):
+        cory, dana, eve = self.join("cory"), self.clone("dana"), self.join("eve")
+        (eve / "other.txt").write_text("another handoff")
+        self.baton(eve, "push", "--no-session", "--yes", "--note", "other work")
+        line = self.baton(cory, "invite").splitlines()[0]
+        args = shlex.split(line.split("bash -s -- ")[1])
+        out = self.baton(dana, "setup", "--name", "dana", *args)
+        self.assertFalse((dana / "other.txt").exists(), out)
+        self.assertIn("Nothing from cory", out)
+        self.assertIn("baton pull --from cory", out)
+        self.baton(cory, "push", "--no-session", "--yes", "--note", "ready")
+        pull = shlex.split(out.split("baton pull ")[1].splitlines()[0])
+        self.assertIn("took over from cory", self.baton(dana, "pull", *pull))
 
     def test_missing_age_after_trusting_a_teammate(self):
         cory = self.join("cory")
