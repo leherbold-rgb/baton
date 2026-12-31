@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The retry shown outside a repo keeps the session, recipient and `--preview`, so previewing won't send a different conversation.
+- Push, preview and snapshot report secrets removed from notes and briefs. Preview also says when redaction is off.
+- If a push with just code and a brief fails, baton tells you where it saved the brief.
+
 ## 0.13.1
 
 Pull and undo keep your own work in many more cases, conversations keep their order when they move between tools, and

@@ -574,17 +574,30 @@ def child_repos(cwd, transcript=None):
     return touched or kids
 
 
-def not_in_repo(cwd, transcript, local):
+def not_in_repo(cwd, transcript, local, args, agent):
     """Why a manual push from outside any repo sent nothing, and the exact way out."""
     kids = child_repos(cwd, transcript)
-    repo = shell_quote(str(kids[0])) if len(kids) == 1 else "<repo>"
     msg = ("not sent: %s isn't inside a git repo (a Claude session started in a parent folder?), "
            "so the conversation is only backed up locally:\n  %s\n" % (cwd, local))
+    session = (" --transcript " + shell_quote(str(transcript.absolute())) if args.transcript or agent == "gemini"
+               else " --session " + shell_quote(session_id_of(agent, transcript)))
+    extra = "" if args.transcript or (args.session and agent != "gemini") else session
+    if not kids:
+        return msg + "  Repeat your command here, adding%s --cwd followed by the path to your git repo." % extra
     if len(kids) > 1:
-        msg += "  Repos here: %s\n" % ", ".join(d.name for d in kids)
-    return msg + ("  Send it through the repo:  cd %s && baton push\n"
-                  "  Or always hand off sessions started outside a repo through it:  baton init --repo %s"
-                  % (repo, repo))
+        return msg + "  Repeat your command here, adding one of these:\n" + "\n".join(
+            "    --cwd %s%s" % (shell_quote(str(d)), extra) for d in kids)
+    repo = shell_quote(str(kids[0]))
+    if args.note or args.brief or args.relay or args.wake or args.share or args.auto_brief or args.as_name or args.force:
+        msg += "  Repeat your command here, adding:  --cwd %s%s\n" % (repo, extra)
+    else:
+        retry = "baton push" + (" --preview" if args.preview else "")
+        if args.agent or agent != "claude":
+            retry += " --agent " + shell_quote(agent)
+        if args.to:
+            retry += " --to " + shell_quote(args.to)
+        msg += "  %s it through the repo:  cd %s && %s%s\n" % ("Preview" if args.preview else "Send", repo, retry, session)
+    return msg + "  Or always hand off sessions started outside a repo through it:  baton init --repo %s" % repo
 
 
 def find_git_root(path):
@@ -2719,11 +2732,12 @@ def cmd_push(args, push=True):
         if transcript else None
     if root and scwd and not within(scwd, root) and not args.auto:
         say("baton: note - session %s was started in %s, outside this repo.\n"
-            "  It will be handed over anyway (it lands in the repo root on the other side)." % (short(sid), scwd), err=True)
+            "  If handed off, it lands in the repo root on the other side." % (short(sid), scwd), err=True)
     to = args.to or cfg.get("partner")
     reason = args.reason or ("auto" if args.auto else "manual")
+    red_stats = {}
     if cfg["redact"]:
-        reason = redact(reason, cfg)[0]
+        reason = redact(reason, cfg, stats=red_stats)[0]
 
     st = load_state(sid)
     if args.auto:
@@ -2801,25 +2815,25 @@ def cmd_push(args, push=True):
                 relay_said = "your relay step is still open. When it's done: baton push --to %s" % then
     if relay:
         if cfg["redact"]:       # the steps also travel in meta.json
-            relay = [dict(x, task=redact(x.get("task") or "", cfg)[0]) for x in relay]
+            relay = [dict(x, task=redact(x.get("task") or "", cfg, stats=red_stats)[0]) for x in relay]
         nxt = next((x for x in relay if x.get("status") == "active"), None)
         del CONTINUE_FLAG[:]
         if nxt and nxt["kind"] == "agent":
             CONTINUE_FLAG.append(True)
         brief = relay_step_note(relay) + ("\n" + brief if brief else "")
     if brief and cfg["redact"]:     # last, so it covers everything put in above, wherever it came from
-        brief = redact(brief, cfg)[0]
+        brief = redact(brief, cfg, stats=red_stats)[0]
     del RELAY_META[:]
     if relay:
         RELAY_META.extend([relay, relay_id, relay_owner])
     with Lock(sid):
         # 1. Conversation backup first: needs no git, so it survives a broken/iCloud repo.
-        red_stats = {}
         raw, extras, redactions = bundle_session(transcript, cfg, red_stats, agent) if transcript else ("", {}, 0)
         nbytes = len(raw)
         files = local_files(raw, extras, brief)
         stamp = "%s-%s-%s" % (snap_stamp(), slug(reason), short(sid))
         local = save_local(project_key(root or cwd), stamp, files, cfg["keep_backups"])
+        saved = "The conversation is backed up" if transcript else "The brief is backed up" if brief else "Local backup created"
         enforce_backup_cap(cfg, keep_dir=local)
         crash_point("push:after-backup")
 
@@ -2846,8 +2860,8 @@ def cmd_push(args, push=True):
             st.update({"last_backup": time.time(), "last_error": time.time(), "error": error})
             save_state(sid, st)
             if args.auto:
-                notify("baton couldn't hand off", "Repo looks stuck in iCloud. Conversation saved locally; run `baton doctor --fix`.")
-            die("%s\n  The conversation itself is backed up: %s" % (error, local))
+                notify("baton couldn't hand off", "Repo looks stuck in iCloud. %s. Run `baton doctor --fix`." % saved)
+            die("%s\n  %s: %s" % (error, saved, local))
 
         # 3. Skip a redundant auto push (same transcript + same code as last time).
         tsig = (transcript.stat().st_size, transcript.stat().st_mtime) if transcript else (0, 0)
@@ -2897,7 +2911,7 @@ def cmd_push(args, push=True):
             (local / "meta.json").write_bytes(meta_bytes)
         if push and not root:
             if not args.auto:
-                die(not_in_repo(cwd, transcript, local))
+                die(not_in_repo(cwd, transcript, local, args, agent))
             say("baton: %s isn't a git repo, so this is a local backup only." % cwd, err=True)
         enc_keys, enc_info, enc_classic = (None, None, [])
         if push and root and transcript:
@@ -2941,16 +2955,17 @@ def cmd_push(args, push=True):
                 pf.append("  relay         " + relay_said + (" (for someone else: --to <name>)" if relay_done else ""))
             (local / "preflight.txt").write_text("\n".join(pf) + "\n", encoding="utf-8")
             if getattr(args, "preview", False):
-                say("baton ▸ preview: this is what `baton push` would send%s (nothing sent)" % (" to " + to if to else ""))
+                say("baton ▸ preview: this is what your command would send%s (nothing sent)" % (" to " + to if to else ""))
                 for line in pf:
                     say(line)
+                say("  To send, repeat the same command without --preview.")
                 return 0
             if tty() and not args.auto and not getattr(args, "yes", False):
                 say("baton ▸ about to send%s:" % (" to " + to if to else ""))
                 for line in pf:
                     say(line)
                 if not confirm("  Send it?", default=True):
-                    die("not sent. The conversation is backed up: %s" % local)
+                    die("not sent. %s: %s" % (saved, local))
         if push and root:
             try:
                 check_visibility(root, cfg)
@@ -2986,8 +3001,8 @@ def cmd_push(args, push=True):
                 st.update({"last_backup": time.time(), "last_error": time.time(), "error": str(e)})
                 save_state(sid, st)
                 if args.auto:
-                    notify("baton couldn't hand off", "Push failed; conversation saved locally. Run `baton doctor`.")
-                die("%s\n  The conversation itself is backed up: %s" % (e, local))
+                    notify("baton couldn't hand off", "Push failed. %s. Run `baton doctor`." % saved)
+                die("%s\n  %s: %s" % (e, saved, local))
             if relay_done:
                 try:                                        # only now: a step is done once its handoff went out
                     if json.loads(relay_carry_file(root).read_text(encoding="utf-8")) == carry:     # not one picked up since
@@ -3022,7 +3037,7 @@ def cmd_push(args, push=True):
              "can't open it (a cloud agent), add --note \"...\"", mark="·")
     if pushed and relay_said:
         tick("relay", relay_said, mark="→")
-    if redactions:
+    if red_stats:
         tick("redacted", ", ".join("%s ×%d" % (k, v) for k, v in sorted(red_stats.items(), key=lambda kv: -kv[1])))
     if code:
         dirty = "+ %d uncommitted file(s)" % len(code["changed"]) if code["changed"] else "clean tree"
@@ -3111,9 +3126,11 @@ def preflight_lines(cfg, code, stats, nbytes, transcript, brief, enc_keys, enc_i
         out.append("  conversation  %s, %s" % (human(nbytes), "encrypted so only %s can read it (%s)" % (
             " and ".join(enc_info), enc_strength(enc_info, list(enc_classic), base_name(cfg["name"])))
             if enc_keys else "NOT encrypted: %s" % enc_info))
-    total = sum(stats.values()) if stats else 0
-    out.append("  redacted      %s" % (", ".join("%s ×%d" % (k, v) for k, v in sorted(stats.items(), key=lambda kv: -kv[1]))
-                                       if total else "nothing matched a secret pattern"))
+    if not cfg.get("redact", True):
+        out.append("  redacted      none (redaction is off)")
+    else:
+        out.append("  redacted      %s" % (", ".join("%s ×%d" % (k, v) for k, v in sorted(stats.items(), key=lambda kv: -kv[1]))
+                                           if stats else "nothing matched a secret pattern"))
     if brief:
         first = next((l.strip("#*- ").strip() for l in brief.splitlines() if l.strip("#*- ").strip()), "")
         first = re.sub(r"^(Note from [^\s*]+:)\*\* ", r"\1 ", first)       # only the ** baton put there itself

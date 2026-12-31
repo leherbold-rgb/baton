@@ -390,6 +390,92 @@ class ParentFolder(unittest.TestCase):
             self.assertEqual(baton.child_repos(d / "notes", None), [])
 
 
+class PushMessages(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(baton.rmtree, self.home)
+        self.env = dict(baton.try_env(self.home), BATON_GH_LOGIN="cory")
+        self.app = self.home / "my app"
+        self.git("init", "-q", "--bare", "app.git")
+        self.git("clone", "-q", "app.git", self.app)
+        self.git("-C", self.app, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init", "--allow-empty")
+        self.baton("init", "--name", "cory")
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.home, env=self.env, capture_output=True, text=True, check=True).stdout
+
+    def baton(self, *args, cwd=None, ok=True):
+        p = subprocess.run([sys.executable, str(HERE.parent / "baton"), *args], cwd=cwd or self.app, env=self.env,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=120)
+        self.assertEqual(p.returncode == 0, ok, p.stdout + p.stderr)
+        return p.stdout + p.stderr
+
+    def test_the_retry_from_a_parent_folder_keeps_the_session_and_preview(self):
+        sid = "11111111-0000-0000-0000-000000000100"
+        for cwd, name in ((self.home, sid), (self.app, sid.replace("1111", "2222"))):
+            path = self.home / ".claude" / "projects" / baton.encode_project(str(cwd)) / (name + ".jsonl")
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({"type": "user", "cwd": str(cwd), "sessionId": name,
+                                        "message": {"role": "user", "content": "hello"}}) + "\n", encoding="utf-8")
+        with self.subTest(command="snapshot"):
+            out = self.baton("snapshot", "--session", sid)
+            self.assertIn("outside this repo", out)
+            self.assertNotIn("will be handed over", out)
+        for flags in (["--preview", "--relay", "human:dana:check", "--note", baton.TRY_SECRET],
+                      ["--preview", "--to", "dana"], ["--to", "dana"]):
+            args = ["push", "--session", sid, *flags]
+            out = self.baton(*args, cwd=self.home, ok=False)
+            self.assertNotIn(baton.TRY_SECRET, out)
+            if "--cwd " in out:
+                extra = next(l[l.index("--cwd "):] for l in out.splitlines() if "--cwd " in l)
+                retry = self.baton(*args, *shlex.split(extra), cwd=self.home)
+            else:
+                line = next(l for l in out.splitlines() if "&& baton push" in l)
+                cmd = shlex.split(line[line.index("cd "):])
+                self.assertEqual(cmd[:4], ["cd", str(self.app), "&&", "baton"])
+                retry = self.baton(*cmd[4:], cwd=cmd[1])
+            if "--preview" in flags:
+                self.assertIn("nothing sent", retry)
+                self.assertEqual(self.git("--git-dir=app.git", "for-each-ref"), "")
+                self.assertIn("send to dana", retry)
+                self.assertIn(sid[:8], retry)
+                self.assertNotIn("will be handed over", retry)
+                self.assertNotIn("`baton push` would send", retry)
+            else:
+                meta = json.loads(self.git("--git-dir=app.git", "show", "refs/baton/cory/session:meta.json"))
+                self.assertEqual((meta["session"]["id"], meta["to"]), (sid, "dana"))
+        self.git("clone", "-q", "app.git", "other clone")
+        args = ["push", "--session", sid, "--preview"]
+        out = self.baton(*args, cwd=self.home, ok=False)
+        self.assertNotIn("<repo>", out)
+        extra = next(l[l.index("--cwd "):] for l in out.splitlines() if "--cwd " in l and str(self.app) in l)
+        self.assertIn("nothing sent", self.baton(*args, *shlex.split(extra), cwd=self.home))
+
+    def test_redactions_in_a_note_are_reported_even_without_a_conversation(self):
+        for command in (["push", "--preview"], ["push"], ["snapshot"]):
+            with self.subTest(command=command):
+                out = self.baton(*command, "--agent", "cursor", "--note", "test " + baton.TRY_SECRET)
+                self.assertNotIn(baton.TRY_SECRET, out)
+                self.assertNotIn("nothing matched", out)
+                self.assertIn("anthropic key ×1", out)
+
+    def test_preview_says_when_redaction_is_off(self):
+        cfg = self.home / ".baton" / "config.json"
+        cfg.write_text(json.dumps(dict(json.loads(cfg.read_text(encoding="utf-8")), redact=False)), encoding="utf-8")
+        out = self.baton("push", "--preview", "--agent", "cursor", "--note", "test")
+        self.assertNotIn("nothing matched", out)
+        self.assertIn("redaction is off", out)
+
+    def test_a_failed_push_without_a_conversation_names_the_brief_it_saved(self):
+        self.git("-C", self.app, "remote", "remove", "origin")
+        out = self.baton("push", "--agent", "cursor", "--note", "ship it", ok=False)
+        self.assertIn("no git remote", out)
+        self.assertNotIn("conversation", out)
+        backup = next((self.home / ".baton" / "backups").glob("*/*/HANDOFF.md"))
+        self.assertIn("ship it", backup.read_text(encoding="utf-8"))
+        self.assertIn("brief is backed up: " + str(backup.parent), out)
+
+
 class Security(unittest.TestCase):
     def meta(self, **over):
         m = {"from": "alice", "created_ts": 1000.0, "reason": "manual",
