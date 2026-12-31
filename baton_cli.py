@@ -57,7 +57,7 @@ gzip, tarfile, tempfile = _Lazy("gzip"), _Lazy("tarfile"), _Lazy("tempfile")
 queue, threading, difflib = _Lazy("queue"), _Lazy("threading"), _Lazy("difflib")
 urllib = _LazyPackage("urllib")
 
-VERSION = "0.13.1"
+VERSION = "0.13.2"
 REPO_SLUG = "leherbold-rgb/baton"
 INSTALL_URL = "https://raw.githubusercontent.com/%s/main/install.sh" % REPO_SLUG
 HOME = Path.home()
@@ -574,17 +574,30 @@ def child_repos(cwd, transcript=None):
     return touched or kids
 
 
-def not_in_repo(cwd, transcript, local):
+def not_in_repo(cwd, transcript, local, args, agent):
     """Why a manual push from outside any repo sent nothing, and the exact way out."""
     kids = child_repos(cwd, transcript)
-    repo = shell_quote(str(kids[0])) if len(kids) == 1 else "<repo>"
     msg = ("not sent: %s isn't inside a git repo (a Claude session started in a parent folder?), "
            "so the conversation is only backed up locally:\n  %s\n" % (cwd, local))
+    session = (" --transcript " + shell_quote(str(transcript.absolute())) if args.transcript or agent == "gemini"
+               else " --session " + shell_quote(session_id_of(agent, transcript)))
+    extra = "" if args.transcript or (args.session and agent != "gemini") else session
+    if not kids:
+        return msg + "  Repeat your command here, adding%s --cwd followed by the path to your git repo." % extra
     if len(kids) > 1:
-        msg += "  Repos here: %s\n" % ", ".join(d.name for d in kids)
-    return msg + ("  Send it through the repo:  cd %s && baton push\n"
-                  "  Or always hand off sessions started outside a repo through it:  baton init --repo %s"
-                  % (repo, repo))
+        return msg + "  Repeat your command here, adding one of these:\n" + "\n".join(
+            "    --cwd %s%s" % (shell_quote(str(d)), extra) for d in kids)
+    repo = shell_quote(str(kids[0]))
+    if args.note or args.brief or args.relay or args.wake or args.share or args.auto_brief or args.as_name or args.force:
+        msg += "  Repeat your command here, adding:  --cwd %s%s\n" % (repo, extra)
+    else:
+        retry = "baton push" + (" --preview" if args.preview else "")
+        if args.agent or agent != "claude":
+            retry += " --agent " + shell_quote(agent)
+        if args.to:
+            retry += " --to " + shell_quote(args.to)
+        msg += "  %s it through the repo:  cd %s && %s%s\n" % ("Preview" if args.preview else "Send", repo, retry, session)
+    return msg + "  Or always hand off sessions started outside a repo through it:  baton init --repo %s" % repo
 
 
 def find_git_root(path):
@@ -2719,11 +2732,12 @@ def cmd_push(args, push=True):
         if transcript else None
     if root and scwd and not within(scwd, root) and not args.auto:
         say("baton: note - session %s was started in %s, outside this repo.\n"
-            "  It will be handed over anyway (it lands in the repo root on the other side)." % (short(sid), scwd), err=True)
+            "  If handed off, it lands in the repo root on the other side." % (short(sid), scwd), err=True)
     to = args.to or cfg.get("partner")
     reason = args.reason or ("auto" if args.auto else "manual")
+    red_stats = {}
     if cfg["redact"]:
-        reason = redact(reason, cfg)[0]
+        reason = redact(reason, cfg, stats=red_stats)[0]
 
     st = load_state(sid)
     if args.auto:
@@ -2801,25 +2815,25 @@ def cmd_push(args, push=True):
                 relay_said = "your relay step is still open. When it's done: baton push --to %s" % then
     if relay:
         if cfg["redact"]:       # the steps also travel in meta.json
-            relay = [dict(x, task=redact(x.get("task") or "", cfg)[0]) for x in relay]
+            relay = [dict(x, task=redact(x.get("task") or "", cfg, stats=red_stats)[0]) for x in relay]
         nxt = next((x for x in relay if x.get("status") == "active"), None)
         del CONTINUE_FLAG[:]
         if nxt and nxt["kind"] == "agent":
             CONTINUE_FLAG.append(True)
         brief = relay_step_note(relay) + ("\n" + brief if brief else "")
     if brief and cfg["redact"]:     # last, so it covers everything put in above, wherever it came from
-        brief = redact(brief, cfg)[0]
+        brief = redact(brief, cfg, stats=red_stats)[0]
     del RELAY_META[:]
     if relay:
         RELAY_META.extend([relay, relay_id, relay_owner])
     with Lock(sid):
         # 1. Conversation backup first: needs no git, so it survives a broken/iCloud repo.
-        red_stats = {}
         raw, extras, redactions = bundle_session(transcript, cfg, red_stats, agent) if transcript else ("", {}, 0)
         nbytes = len(raw)
         files = local_files(raw, extras, brief)
         stamp = "%s-%s-%s" % (snap_stamp(), slug(reason), short(sid))
         local = save_local(project_key(root or cwd), stamp, files, cfg["keep_backups"])
+        saved = "The conversation is backed up" if transcript else "The brief is backed up" if brief else "Local backup created"
         enforce_backup_cap(cfg, keep_dir=local)
         crash_point("push:after-backup")
 
@@ -2846,8 +2860,8 @@ def cmd_push(args, push=True):
             st.update({"last_backup": time.time(), "last_error": time.time(), "error": error})
             save_state(sid, st)
             if args.auto:
-                notify("baton couldn't hand off", "Repo looks stuck in iCloud. Conversation saved locally; run `baton doctor --fix`.")
-            die("%s\n  The conversation itself is backed up: %s" % (error, local))
+                notify("baton couldn't hand off", "Repo looks stuck in iCloud. %s. Run `baton doctor --fix`." % saved)
+            die("%s\n  %s: %s" % (error, saved, local))
 
         # 3. Skip a redundant auto push (same transcript + same code as last time).
         tsig = (transcript.stat().st_size, transcript.stat().st_mtime) if transcript else (0, 0)
@@ -2897,7 +2911,7 @@ def cmd_push(args, push=True):
             (local / "meta.json").write_bytes(meta_bytes)
         if push and not root:
             if not args.auto:
-                die(not_in_repo(cwd, transcript, local))
+                die(not_in_repo(cwd, transcript, local, args, agent))
             say("baton: %s isn't a git repo, so this is a local backup only." % cwd, err=True)
         enc_keys, enc_info, enc_classic = (None, None, [])
         if push and root and transcript:
@@ -2941,16 +2955,17 @@ def cmd_push(args, push=True):
                 pf.append("  relay         " + relay_said + (" (for someone else: --to <name>)" if relay_done else ""))
             (local / "preflight.txt").write_text("\n".join(pf) + "\n", encoding="utf-8")
             if getattr(args, "preview", False):
-                say("baton ▸ preview: this is what `baton push` would send%s (nothing sent)" % (" to " + to if to else ""))
+                say("baton ▸ preview: this is what your command would send%s (nothing sent)" % (" to " + to if to else ""))
                 for line in pf:
                     say(line)
+                say("  To send, repeat the same command without --preview.")
                 return 0
             if tty() and not args.auto and not getattr(args, "yes", False):
                 say("baton ▸ about to send%s:" % (" to " + to if to else ""))
                 for line in pf:
                     say(line)
                 if not confirm("  Send it?", default=True):
-                    die("not sent. The conversation is backed up: %s" % local)
+                    die("not sent. %s: %s" % (saved, local))
         if push and root:
             try:
                 check_visibility(root, cfg)
@@ -2986,8 +3001,8 @@ def cmd_push(args, push=True):
                 st.update({"last_backup": time.time(), "last_error": time.time(), "error": str(e)})
                 save_state(sid, st)
                 if args.auto:
-                    notify("baton couldn't hand off", "Push failed; conversation saved locally. Run `baton doctor`.")
-                die("%s\n  The conversation itself is backed up: %s" % (e, local))
+                    notify("baton couldn't hand off", "Push failed. %s. Run `baton doctor`." % saved)
+                die("%s\n  %s: %s" % (e, saved, local))
             if relay_done:
                 try:                                        # only now: a step is done once its handoff went out
                     if json.loads(relay_carry_file(root).read_text(encoding="utf-8")) == carry:     # not one picked up since
@@ -3022,7 +3037,7 @@ def cmd_push(args, push=True):
              "can't open it (a cloud agent), add --note \"...\"", mark="·")
     if pushed and relay_said:
         tick("relay", relay_said, mark="→")
-    if redactions:
+    if red_stats:
         tick("redacted", ", ".join("%s ×%d" % (k, v) for k, v in sorted(red_stats.items(), key=lambda kv: -kv[1])))
     if code:
         dirty = "+ %d uncommitted file(s)" % len(code["changed"]) if code["changed"] else "clean tree"
@@ -3111,9 +3126,11 @@ def preflight_lines(cfg, code, stats, nbytes, transcript, brief, enc_keys, enc_i
         out.append("  conversation  %s, %s" % (human(nbytes), "encrypted so only %s can read it (%s)" % (
             " and ".join(enc_info), enc_strength(enc_info, list(enc_classic), base_name(cfg["name"])))
             if enc_keys else "NOT encrypted: %s" % enc_info))
-    total = sum(stats.values()) if stats else 0
-    out.append("  redacted      %s" % (", ".join("%s ×%d" % (k, v) for k, v in sorted(stats.items(), key=lambda kv: -kv[1]))
-                                       if total else "nothing matched a secret pattern"))
+    if not cfg.get("redact", True):
+        out.append("  redacted      none (redaction is off)")
+    else:
+        out.append("  redacted      %s" % (", ".join("%s ×%d" % (k, v) for k, v in sorted(stats.items(), key=lambda kv: -kv[1]))
+                                           if stats else "nothing matched a secret pattern"))
     if brief:
         first = next((l.strip("#*- ").strip() for l in brief.splitlines() if l.strip("#*- ").strip()), "")
         first = re.sub(r"^(Note from [^\s*]+:)\*\* ", r"\1 ", first)       # only the ** baton put there itself
@@ -7189,8 +7206,11 @@ def cmd_repo(args):
     steps.append(["gh", "repo", "create", name, "--private", "--source", ".", "--remote", "origin", "--push"])
     for user in args.invite or []:
         steps.append(["gh", "api", "-X", "PUT", "repos/{owner}/%s/collaborators/%s" % (name, user), "-f", "permission=push"])
+    first_commit = not root or not git_ok("rev-parse", "--verify", "-q", "HEAD", cwd=cwd)
     if args.dry_run:
-        if not (cwd / ".gitignore").exists():
+        if not first_commit:
+            say("  would push existing history, including any committed secrets. Review it first with `git log --name-only`.")
+        elif not (cwd / ".gitignore").exists():
             say("  would write a .gitignore (.env*, keys, node_modules/, .venv/, build output)")
         found = []
         for dp, dns, fns in os.walk(str(cwd)):
@@ -7200,7 +7220,8 @@ def cmd_repo(args):
                 if is_secret_path(rel, load_config()):
                     found.append(rel)
         if found:
-            say("  would keep out (look like secrets): %s" % ", ".join(sorted(found)[:10]))
+            say("  %s (look like secrets): %s" % ("would keep out" if first_commit else "check before pushing",
+                                                   ", ".join(sorted(found)[:10])))
         for st in steps:
             say("  " + " ".join(shlex.quote(x) for x in st))
         return 0
@@ -7209,7 +7230,7 @@ def cmd_repo(args):
     owner = gh_login()
     if not owner:
         die("couldn't verify your GitHub login. Run `gh auth login`, then retry `baton repo create` with the same options.")
-    if not root or not git_ok("rev-parse", "--verify", "-q", "HEAD", cwd=cwd):
+    if first_commit:
         if not root:
             git("init", "-q", cwd=cwd)
         if not any(x for x in cwd.iterdir() if x.name != ".git"):
@@ -7234,14 +7255,18 @@ def cmd_repo(args):
     for user in args.invite or []:
         q = subprocess.run(["gh", "api", "-X", "PUT", "repos/%s/%s/collaborators/%s" % (owner, name, user),
                             "-f", "permission=push"], capture_output=True, text=True, encoding="utf-8", errors="replace")
-        say("  %s invited %s%s" % ("✓" if q.returncode == 0 else "!", user,
-                                   "" if q.returncode == 0 else ": " + scrub(q.stderr.strip())[:120]))
+        if q.returncode:
+            say("  ! couldn't invite %s: %s" % (user, scrub(q.stderr.strip())[:120]))
+            say("    after fixing that, retry here:  baton invite --github %s" % shell_quote(user))
+        else:
+            say("  ✓ invited %s. Once they accept, send them the line from `baton invite`." % user)
     if args.handoff:
         cfg = load_config()
         cfg["handoff_repo"] = str(find_git_root(cwd))
         save_config(cfg)
         say("  ✓ sessions outside any repo now hand off through it")
-    say("  → your teammate: accept the invite, clone it, and run `baton pull` there")
+    if not args.invite:
+        say("  → once your teammate has access, send them the line from `baton invite`.")
     return 0
 
 
@@ -7793,7 +7818,7 @@ def cmd_setup(args):
     pick = None
     if getattr(args, "pickup", None) and not args.cloud:
         pick = parse_pickup_link(args.pickup)       # a bad link fails here, before anything is written
-        pick["who"] = link_sender(pick)
+        pick["who"] = link_sender(pick) or (cfg["partner"] if args.partner else None)
         if pick["who"] and not cfg.get("partner"):
             cfg["partner"] = slug(pick["who"])
     if args.cloud or os.environ.get("CLAUDE_CODE_REMOTE") == "true":
@@ -7907,8 +7932,8 @@ def setup_pickup(cfg, pick, root):
         die("set up, but couldn't read handoffs in %s: %s" % (root, str(e).splitlines()[0]))
     others = [k for k in handoffs if base_name(k) != base_name(cfg["name"])]
     if (who and who not in handoffs) or not others:
-        say("baton ▸ ready in %s. Nothing from %s to pick up yet; when there is, run there:  baton pull"
-            % (root, who or "your teammate"))
+        say("baton ▸ ready in %s. Nothing from %s to pick up yet; when there is, run there:  baton pull%s"
+            % (root, who or "your teammate", " --from " + who if who else ""))
         return 0
     return main(["pull", "--cwd", str(root)] + (["--from", who] if who else []))
 
@@ -8530,7 +8555,7 @@ def cmd_invite(args):
         say(line)
         say(windows_join_line(cfg), err=True)        # stdout stays the one line a shell can run
         if here:
-            say("  (it installs baton, clones %s if they don't have it, and picks up your latest handoff)" % here.name,
+            say("  (it installs baton, clones %s if needed, and picks up your latest handoff if available)" % here.name,
                 err=True)
         return 0
     root = here
@@ -8546,7 +8571,7 @@ def cmd_invite(args):
     say("baton ▸ invited %s to %s" % (user, slug_))
     say("  1. They accept at https://github.com/%s/invitations (check spam, or open that link while signed in as %s)"
         % (slug_, user))
-    say("  2. They run one line: it installs baton, clones the repo and picks up your work:\n       %s" % line)
+    say("  2. They run one line: it installs baton, clones the repo and picks up your work if available:\n       %s" % line)
     say("       " + windows_join_line(cfg))
     try:
         states = json.loads(pr_state_file().read_text(encoding="utf-8"))

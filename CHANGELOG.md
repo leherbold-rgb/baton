@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.13.2
+
+Two fixes for handoffs reaching the wrong place: the retry command a push prints, and joining a repo as a new teammate.
+
+- The retry shown outside a repo keeps the session, recipient and `--preview`, so previewing won't send a different conversation.
+- Push, preview and snapshot report secrets removed from notes and briefs. Preview also says when redaction is off.
+- If a push with just code and a brief fails, baton tells you where it saved the brief.
+- `baton repo create --dry-run` warns that a push includes any secrets in existing commits.
+- `baton setup` skips other people's handoffs when the person who invited you hasn't sent one yet. It shows the command to pick theirs up later.
+- `baton repo create` tells you when an invitation fails and how to retry it without creating the repo again.
+
 ## 0.13.1
 
 Pull and undo keep your own work in many more cases, conversations keep their order when they move between tools, and
